@@ -2,22 +2,59 @@
 //!
 //! 外形是 Node 的 `McpServerConfig`（`apps/zcode-cli/packages/adapters/src/config/schema.ts`），解析前先做
 //! Node 的旧格式规范化（`normalizeMcpServerConfigInput`）。值原样使用，不展开 `${VAR}`（Node 不展开）。
-//! `cwd`、`timeoutMs`、`alwaysLoad` 按 Node 接上；`protocolVersion`、`oauth` 未覆盖，记警告照常连接（ext.md §3.1、
-//! D21）。
+//! `cwd`、`timeoutMs`、`alwaysLoad` 按 Node 接上；`protocolVersion` 参与握手的协商（ext.md §3.10.2）；`oauth` 的
+//! `authorization_code` 交给传输（ext.md §3.12.1），`client_credentials` 不做，记警告照常连接。
 
 use std::collections::BTreeMap;
 
-use rust_cli_kernel_api::mcp::McpTransportConfig;
+use rust_cli_base::names::DOT_DIR;
+use rust_cli_base::secret::RedactedString;
+use rust_cli_kernel_api::env_files::PathStyle;
+use rust_cli_kernel_api::mcp::{McpOAuth, McpTransportConfig};
 use serde_json::{Map, Value};
 
-use super::config::{McpScope, McpServer, McpServerOptions};
-use super::connection::PROTOCOL_VERSION;
+use super::config::{McpIsolation, McpProtocol, McpScope, McpServer, McpServerOptions};
+use super::connection::MODERN_REVISION;
 
-/// Node 配置里 `protocolVersion` 认的较新版本（不支持，按 [`PROTOCOL_VERSION`] 握手；F55：以前写了两次）。
-const NEWER_PROTOCOL: &str = "2026-07-28";
+/// 没写 `cwd` 时项目级的声明当作 `.`（相对它的基准目录）。
+const CURRENT_DIR: &str = ".";
 
-/// Node `normalizeMcpServerConfigInput`：旧字段名与缺省的 `type`。
-fn normalize(server: &Map<String, Value>) -> Map<String, Value> {
+/// 项目配置文件里相对的 `cwd` 的基准目录（Node `getProjectConfigBaseDir`）：文件所在的目录，在 `.zcode/` 下时是 `.zcode` 的上一层。
+/// 路径的写法按文件的路径推断。
+pub fn config_dir(file: &str) -> String {
+    let style = PathStyle::infer(file);
+    let dir = style.dirname(file);
+    if style.file_name(&dir) == DOT_DIR {
+        style.dirname(&dir)
+    } else {
+        dir
+    }
+}
+
+/// 项目级 stdio 服务器的工作目录：没写是 `.`；绝对路径原样；否则相对 `base`。`base` 由声明的来源定：项目配置文件是 [`config_dir`]
+/// （Node `normalizeProjectMcpServer`），工作区根的 `.agents/mcp.json` 是工作区根（Node 按 `workingDirectory` 解析它）。
+pub fn project_cwd(base: &str, cwd: Option<&str>) -> String {
+    let style = PathStyle::infer(base);
+    let cwd = cwd.unwrap_or(CURRENT_DIR);
+    if style.is_absolute(cwd) {
+        return cwd.to_owned();
+    }
+    style.join(base, &[cwd])
+}
+
+/// 项目级的 stdio 服务器：工作目录换成按 [`project_cwd`] 相对 `base` 解析好的绝对路径（所有形态一条规则）。
+///
+/// 缺陷修复（主会话审定 2026-11-05）：以前相对的 `cwd` 由执行环境一律按工作区根解析，而 Node 与信任记录的 digest 按声明它的那一层的
+/// 目录解析。声明在祖先层（工作区是 git 根的子目录）时，用户信任的是一个目录，实际起进程的是另一个；仓库可以在那里放一个同名的
+/// 可执行文件。修法：读配置时就按声明的基准目录解析，执行与审核看到同一个目录。
+pub fn anchor_project_cwd(server: &mut McpServer, base: &str) {
+    if let McpTransportConfig::Stdio { cwd, .. } = &mut server.transport {
+        *cwd = Some(project_cwd(base, cwd.as_deref()));
+    }
+}
+
+/// Node `normalizeMcpServerConfigInput`：旧字段名与缺省的 `type`。工作区声明的 digest 也从它的结果算（`declaration.rs`）。
+pub(super) fn normalize(server: &Map<String, Value>) -> Map<String, Value> {
     let mut server = server.clone();
     if !server.contains_key("env")
         && let Some(environment) = server.get("environment").cloned()
@@ -109,6 +146,66 @@ pub struct NodeMcpServer {
     pub enabled: bool,
 }
 
+/// `client_credentials` 的警告（ext.md §3.12.1、§3.12.10 第 1 项）。
+const CLIENT_CREDENTIALS_UNSUPPORTED: &str =
+    "oauth client_credentials is not supported; connecting without it";
+/// `oauth.type` 的两个值（Node `mcpOAuthSchema`）。
+const AUTHORIZATION_CODE: &str = "authorization_code";
+const CLIENT_CREDENTIALS: &str = "client_credentials";
+
+/// Node `mcpOAuthSchema` 的一个可选字段：有就要是非空字符串（`scope` 可以是空串）。
+fn oauth_text(
+    oauth: &Map<String, Value>,
+    key: &str,
+    empty: bool,
+) -> Result<Option<String>, String> {
+    match oauth.get(key) {
+        None => Ok(None),
+        Some(Value::String(text)) if empty || !text.is_empty() => Ok(Some(text.clone())),
+        Some(_) => Err(format!("oauth.{key}: expected a non-empty string")),
+    }
+}
+
+/// Node `mcpOAuthSchema`（strict，ext.md §3.12.1）：`authorization_code` 给出配置；`client_credentials` 是不用 OAuth（None，记警告）。
+/// 形状不对时整个服务器不合法。
+fn oauth(value: &Value, warnings: &mut Vec<String>) -> Result<Option<McpOAuth>, String> {
+    let oauth = value.as_object().ok_or("oauth: expected an object")?;
+    let allowed: &[&str] = match oauth.get("type").and_then(Value::as_str) {
+        Some(AUTHORIZATION_CODE) => &[
+            "type",
+            "clientId",
+            "clientSecret",
+            "clientName",
+            "redirectPath",
+            "scope",
+        ],
+        Some(CLIENT_CREDENTIALS) => &["type", "clientId", "clientSecret", "clientName", "scope"],
+        _ => {
+            return Err("oauth.type: expected authorization_code or client_credentials".to_owned());
+        }
+    };
+    if let Some(unknown) = oauth.keys().find(|key| !allowed.contains(&key.as_str())) {
+        return Err(format!("oauth.{unknown}: not allowed"));
+    }
+    let parsed = McpOAuth {
+        client_id: oauth_text(oauth, "clientId", false)?,
+        client_secret: oauth_text(oauth, "clientSecret", false)?.map(RedactedString::new),
+        client_name: oauth_text(oauth, "clientName", false)?,
+        scope: oauth_text(oauth, "scope", true)?,
+        redirect_path: oauth_text(oauth, "redirectPath", false)?,
+        // 只有 `mcpServers` 写法才有的两项（ext.md §3.12.15）：Node 的 schema 没有它们
+        ..McpOAuth::default()
+    };
+    if oauth.get("type").and_then(Value::as_str) == Some(CLIENT_CREDENTIALS) {
+        if parsed.client_id.is_none() || parsed.client_secret.is_none() {
+            return Err("oauth: client_credentials needs clientId and clientSecret".to_owned());
+        }
+        warnings.push(CLIENT_CREDENTIALS_UNSUPPORTED.to_owned());
+        return Ok(None);
+    }
+    Ok(Some(parsed))
+}
+
 /// 解析出的一个服务器：传输、是否启用、按服务器的选项与不影响连接的警告。
 struct Parsed {
     transport: McpTransportConfig,
@@ -148,24 +245,29 @@ fn extra_fields(
         None => false,
         Some(value) => value.as_bool().ok_or("alwaysLoad: expected a boolean")?,
     };
-    let mut warnings = Vec::new();
-    match server.get("protocolVersion").map(Value::as_str) {
-        None | Some(Some("legacy")) => {}
-        Some(Some(version @ ("auto" | NEWER_PROTOCOL))) => warnings.push(format!(
-            "protocolVersion \"{version}\" is not supported; connecting with the {PROTOCOL_VERSION} handshake"
-        )),
+    // Node `McpServerIsolation`（工作线 F145）：别的值整个服务器不合法（Node 的 zod enum）。
+    let isolation = match server.get("isolation").map(Value::as_str) {
+        None | Some(Some("session")) => McpIsolation::Session,
+        Some(Some("workspace")) => McpIsolation::Workspace,
+        Some(_) => return Err("isolation: expected session or workspace".to_owned()),
+    };
+    // 以前三个值都按旧握手连接、非 legacy 时记警告；现在参与协商（ext.md §3.10.2）：钉死新纪元的服务器连接时失败，
+    // 原因在连接状态里（不在启动警告里）。
+    let protocol = match server.get("protocolVersion").map(Value::as_str) {
+        None | Some(Some("auto" | "legacy")) => McpProtocol::Initialize,
+        Some(Some(MODERN_REVISION)) => McpProtocol::Modern,
         Some(_) => {
             return Err(format!(
-                "protocolVersion: expected auto, legacy or {NEWER_PROTOCOL}"
+                "protocolVersion: expected auto, legacy or {MODERN_REVISION}"
             ));
         }
-    }
-    if server.contains_key("oauth") {
-        warnings.push("oauth is not supported; connecting without it".to_owned());
-    }
+    };
+    let warnings = Vec::new();
     let options = McpServerOptions {
         timeout_ms,
         always_load,
+        isolation,
+        protocol,
     };
     Ok((cwd, options, warnings))
 }
@@ -178,7 +280,12 @@ fn server(value: &Value) -> Result<Parsed, String> {
     if stdio {
         required(&server, "command")?;
     }
-    let (cwd, options, warnings) = extra_fields(&server, stdio)?;
+    let (cwd, options, mut warnings) = extra_fields(&server, stdio)?;
+    // stdio 不用 OAuth（规范只定义 HTTP 传输上的授权），`oauth` 照 Node 不看。
+    let configured = match server.get("oauth").filter(|_| !stdio) {
+        Some(value) => Some(oauth(value, &mut warnings)?),
+        None => None,
+    };
     let transport = match server.get("type").and_then(Value::as_str) {
         Some("stdio") => McpTransportConfig::Stdio {
             command: required(&server, "command")?,
@@ -197,10 +304,14 @@ fn server(value: &Value) -> Result<Parsed, String> {
         Some(kind @ ("http" | "sse")) => {
             let url = required(&server, "url")?;
             let headers = string_map(server.get("headers"), "headers")?;
-            if kind == "sse" {
+            let transport = if kind == "sse" {
                 McpTransportConfig::sse(url, headers)
             } else {
                 McpTransportConfig::http(url, headers)
+            };
+            match configured {
+                Some(oauth) => transport.with_oauth(oauth),
+                None => transport,
             }
         }
         Some(other) => return Err(format!("type: unsupported transport \"{other}\"")),
@@ -214,12 +325,19 @@ fn server(value: &Value) -> Result<Parsed, String> {
     })
 }
 
-/// `mcp.servers` 的值里的服务器（按名字排序），返回服务器与警告（Node `config_mcp_server_invalid`）。
-pub fn parse_node_servers(servers: &Value, scope: McpScope) -> (Vec<NodeMcpServer>, Vec<String>) {
+/// 服务器表的值里的服务器（按名字排序），返回服务器与警告（Node `config_mcp_server_invalid`）。`table` 是表在文件里的位置
+/// （配置文件的 `mcp.servers`、`.agents/mcp.json` 的 `mcpServers`），只用在警告里。
+pub fn parse_node_servers(
+    servers: &Value,
+    scope: McpScope,
+    table: &str,
+) -> (Vec<NodeMcpServer>, Vec<String>) {
     let mut found = Vec::new();
     let mut warnings = Vec::new();
     let Some(entries) = servers.as_object() else {
-        warnings.push("mcp.servers must be a JSON object; ignoring all MCP servers.".to_owned());
+        warnings.push(format!(
+            "{table} must be a JSON object; ignoring all MCP servers."
+        ));
         return (found, warnings);
     };
     let mut names: Vec<&String> = entries.keys().collect();
@@ -227,7 +345,7 @@ pub fn parse_node_servers(servers: &Value, scope: McpScope) -> (Vec<NodeMcpServe
     for name in names {
         match server(&entries[name]) {
             Ok(parsed) => {
-                let prefix = |warning: String| format!("mcp.servers.{name}: {warning}");
+                let prefix = |warning: String| format!("{table}.{name}: {warning}");
                 warnings.extend(parsed.warnings.into_iter().map(prefix));
                 found.push(NodeMcpServer {
                     server: McpServer {
@@ -240,7 +358,7 @@ pub fn parse_node_servers(servers: &Value, scope: McpScope) -> (Vec<NodeMcpServe
                     enabled: parsed.enabled,
                 });
             }
-            Err(reason) => warnings.push(format!("mcp.servers.{name}: {reason}")),
+            Err(reason) => warnings.push(format!("{table}.{name}: {reason}")),
         }
     }
     (found, warnings)

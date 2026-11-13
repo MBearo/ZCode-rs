@@ -16,11 +16,10 @@ pub enum Manage {
     ClearNamed(String),
     /// `/plan 描述`：切到 plan 后发出这条输入。
     PlanPrompt(String),
-    /// `/usage all` 与计划的页之后的 ⇥：取会话的 API 时长与全时段的统计后打开「This computer」页（usage_local.rs，
-    /// docs/specs/rust-cli/usage.md §4、§5）。
-    Usage,
-    /// 「This computer」页按 ←→ 换到这个范围：`seq` 是页的请求序号，回执按它丢旧。
-    UsageRange {
+    /// 设置的 Stats 段显示了：取会话的 API 时长与全时段的统计（stats_local.rs，docs/specs/rust-cli/tui-panels.md §4.6）。
+    Stats,
+    /// Stats 段上 ⇥ 换到这个范围：`seq` 是段的请求序号，回执按它丢旧。
+    StatsRange {
         range: rust_cli_kernel_api::metering::ActivityRange,
         seq: u64,
     },
@@ -30,8 +29,14 @@ pub enum Manage {
     PlanOpen,
     /// `/cd <path>`（tui-manage.md §7）：参数原文。
     ChangeDirectory(String),
+    /// `/add-dir <path>`（session-dirs.md §5）：参数原文；内核先检查，能加时弹确认框（permission-updates.md §6.1）。
+    AddDirectory(String),
+    /// 确认框里选了加：参数原文与是否「记住」。
+    ConfirmDirectory { path: String, remember: bool },
     /// `/mcp reconnect|enable|disable …`（tui-manage.md §6）：参数原文。
     McpControl(String),
+    /// 设置页上 Sign in 一个远程 MCP 服务器（tui-manage.md §6.5）。
+    McpSignIn(String),
     /// `/diff`：页面已打开，现取未提交的改动（tui-manage.md §4）。
     Diff,
     /// `/export <文件名>`：渲染会话文字后经内核写文件（tui-manage.md §3）。

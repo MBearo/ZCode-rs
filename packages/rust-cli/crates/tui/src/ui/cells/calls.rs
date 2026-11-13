@@ -3,6 +3,7 @@
 //!
 //! Puffin 的投影在 host 里算的事实（名字、摘要、改动的 diff），旧界面的视图没有，在这里按同一规则从输入与输出算：
 //! [`display_name`]、[`summary_of`]、[`diff_of`] 照 Puffin `host/fold/tools.rs`（两套界面不能互相依赖，§4.4）。
+use rust_cli_base::line_diff::common_ends;
 use rust_cli_tui_kit::app::widgets::gather::{Member, Thought};
 use rust_cli_tui_kit::app::widgets::tools::{
     Call, Changes, Current, Facts, NumberedLine, Sign, Status, mcp_of_name,
@@ -214,13 +215,7 @@ pub(crate) fn summary_of(tool: &str, input: &Value) -> String {
 fn diff_text(old: &str, new: &str, out: &mut Vec<NumberedLine>) {
     let old: Vec<&str> = old.lines().collect();
     let new: Vec<&str> = new.lines().collect();
-    let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
-    let suffix = old[prefix..]
-        .iter()
-        .rev()
-        .zip(new[prefix..].iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
+    let (prefix, suffix) = common_ends(&old, &new);
     let mut push = |sign, text: &str, at: usize| {
         out.push(NumberedLine {
             sign,

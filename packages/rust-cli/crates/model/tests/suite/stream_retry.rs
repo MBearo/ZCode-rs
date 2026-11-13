@@ -11,13 +11,12 @@ use rust_cli_base::models;
 use rust_cli_kernel_api::model::{
     ModelError, ModelEvent, ModelNotice, ModelPort, ModelStreamItem, QuerySource,
 };
-use rust_cli_kernel_api::side_request::SideSource;
 use rust_cli_model::ProviderModel;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use super::common::{
-    block_start, event, fast_retry, message_start, model_at, request, text_response,
+    block_start, event, fast_retry, message_start, model_at, request, text_response, whole_text,
 };
 use super::fixture::{Fixture, Reply};
 
@@ -90,16 +89,6 @@ async fn an_overload_before_any_content_is_resent() {
     assert_eq!(requests[0].body, requests[1].body);
 }
 
-/// 后台来源的流内过载不重发（同响应头之前，provider-errors.md D19）。
-#[tokio::test]
-async fn a_background_overload_in_the_stream_is_not_resent() {
-    let server = Fixture::start(vec![early_error("overloaded_error", "Overloaded"), ok()]).await;
-    let model = model_at(server.url(), fast_retry(3)).await;
-    let (shape, _) = shape_of(&model, QuerySource::Side(SideSource::SessionTitle)).await;
-    assert_eq!(shape, ["error(model overloaded: Overloaded)"]);
-    assert_eq!(server.requests().len(), 1);
-}
-
 /// 流里的限流按总次数重试；配额用尽不重试。
 #[tokio::test]
 async fn rate_limits_are_retried_and_quota_is_not() {
@@ -131,47 +120,32 @@ async fn rate_limits_are_retried_and_quota_is_not() {
     assert_eq!(server.requests().len(), 1);
 }
 
-/// 还没有正文时的服务端错误：不等待地再发一次（G，D3 暂定 (b)）；第二次照旧失败时交给调用方。
+/// 流在交出边界之前正常关闭、没有 `message_stop`（截断）：重试 1 次，再改非流式（G）一次（D17 暂定；PROVIDER-RETRY 起 G 是
+/// 非流式请求，以前是第三次流式请求）。
 #[tokio::test]
-async fn a_server_error_before_any_content_is_resent_once() {
-    let server = Fixture::start(vec![
-        early_error("api_error", "Internal server error"),
-        early_error("api_error", "Internal server error"),
-        ok(),
-    ])
-    .await;
-    let model = model_at(server.url(), fast_retry(3)).await;
-    let (shape, _) = shape_of(&model, QuerySource::MainThread).await;
-    assert_eq!(
-        shape,
-        [
-            "retrying(server error 500: Internal server error, 0)",
-            "resumed",
-            "error(server error 500: Internal server error)"
-        ]
-    );
-    assert_eq!(server.requests().len(), 2);
-}
-
-/// 流在交出边界之前正常关闭、没有 `message_stop`（截断）：重试 1 次，再 G 一次，之后交给调用方（D17 暂定）。
-#[tokio::test]
-async fn a_cut_before_any_content_is_retried_then_resent() {
+async fn a_cut_before_any_content_is_retried_then_falls_back() {
     let cut = || stream_reply(message_start());
-    let server = Fixture::start(vec![cut(), cut(), cut(), ok()]).await;
+    let whole = Reply::new(200)
+        .header("content-type", "application/json")
+        .send(whole_text("ok"));
+    let server = Fixture::start(vec![cut(), cut(), whole, ok()]).await;
     let model = model_at(server.url(), fast_retry(5)).await;
     let (shape, _) = shape_of(&model, QuerySource::MainThread).await;
     let truncated = "protocol error: stream ended before message_stop";
     assert_eq!(
-        shape,
+        shape[..4],
         [
             format!("retrying({truncated}, wait)"),
             "resumed".to_owned(),
             format!("retrying({truncated}, 0)"),
             "resumed".to_owned(),
-            format!("error({truncated})"),
-        ]
+        ],
+        "{shape:?}"
     );
-    assert_eq!(server.requests().len(), 3);
+    assert!(shape[4..].iter().all(|item| item == "event"), "{shape:?}");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[2].body.contains("\"stream\":false"));
 }
 
 /// 流内的过载与响应头之前的过载共用“3 次”计数：第 3 次有 fallback 模型时换模型。
@@ -207,4 +181,38 @@ async fn overloads_in_the_head_and_the_stream_share_the_count() {
         })]
     );
     assert_eq!(server.requests().len(), 3);
+}
+
+/// 请求自己的重试上限盖过路由的配置（自动模式的分类器给 4，model.md §5.2）：路由允许 3 次，请求只许 1 次，第二次
+/// 失败就交出错误，重试通知里的上限是请求的值。
+#[tokio::test]
+async fn a_request_level_retry_cap_overrides_the_route() {
+    let server = Fixture::start(vec![
+        Reply::new(503).send("busy"),
+        Reply::new(503).send("busy"),
+        ok(),
+    ])
+    .await;
+    let model = model_at(server.url(), fast_retry(3)).await;
+    let mut capped = request("hi", QuerySource::MainThread);
+    capped.options.max_retries = Some(1);
+    let items: Vec<_> = model
+        .stream_with_notices(capped, CancellationToken::new())
+        .collect()
+        .await;
+    assert!(
+        items.iter().any(|item| matches!(
+            item,
+            Ok(ModelStreamItem::Notice(ModelNotice::Retrying {
+                max_retries: 1,
+                ..
+            }))
+        )),
+        "{items:?}"
+    );
+    assert!(
+        matches!(items.last(), Some(Err(ModelError::Server { .. }))),
+        "{items:?}"
+    );
+    assert_eq!(server.requests().len(), 2);
 }

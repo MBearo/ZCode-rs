@@ -64,6 +64,74 @@ async fn call(run: &Run, input: Value) -> Result<String, ToolError> {
         .map(|output| output_text(&output))
 }
 
+/// 子代理里的 WebFetch 的摘要请求带顶层会话（21 §14）：经宿主取账号凭据的来源按它找会话；以前只带子会话，子代理里取不到凭据。
+#[tokio::test]
+async fn the_side_request_in_a_subagent_names_the_root_session() {
+    let run = setup(
+        vec![(
+            "https://example.com/doc",
+            page(200, "text/html; charset=utf-8", "<p>Run make.</p>"),
+        )],
+        &["Run make."],
+    );
+    let mut context = Ctx::new(Arc::new(ScriptedInteractions::default()));
+    context.set_text_env(run.env.clone());
+    let context = ToolUseContext {
+        agent: Some(rust_cli_kernel_api::ids::AgentId::new("agent_1")),
+        root: Some(rust_cli_kernel_api::ids::SessionId::new("sess_root")),
+        ..context.build()
+    };
+    let (progress, _) = mpsc::channel(1);
+    run.tool
+        .call(
+            json!({"url": "https://example.com/doc", "prompt": "How?"}),
+            context,
+            progress,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        run.model.requests()[0].options.root,
+        Some(rust_cli_kernel_api::ids::SessionId::new("sess_root"))
+    );
+}
+
+/// 取页面照 Node 带 `ZCode-WebFetch` 的 User-Agent（tools-more.md §4.2，SMALL-6）；重定向的每一跳都带。以前不发，App 的 E2E O10 停在这一句。
+#[tokio::test]
+async fn every_fetch_carries_the_zcode_webfetch_user_agent() {
+    let run = setup(
+        vec![
+            ("https://example.com/old", moved(301, "/new")),
+            (
+                "https://example.com/new",
+                page(200, "text/markdown", "# Notes"),
+            ),
+        ],
+        &["Notes."],
+    );
+    call(
+        &run,
+        json!({"url": "https://example.com/old", "prompt": "What?"}),
+    )
+    .await
+    .unwrap();
+    let agents: Vec<Vec<String>> = run
+        .env
+        .requests()
+        .into_iter()
+        .map(|request| {
+            request
+                .headers
+                .into_iter()
+                .filter(|(name, _)| name == http::header::USER_AGENT)
+                .map(|(_, value)| value)
+                .collect()
+        })
+        .collect();
+    let expected = vec!["ZCode-WebFetch/0.1 (+https://zcode.ai; coding-agent-cli)".to_owned()];
+    assert_eq!(agents, [expected.clone(), expected]);
+}
+
 #[tokio::test]
 async fn html_is_converted_and_answered_by_the_side_model() {
     let run = setup(
@@ -273,4 +341,46 @@ fn web_fetch_is_deferred_and_read_only() {
         tool.search_hint(),
         Some("fetch and extract content from a URL")
     );
+}
+
+/// MO-2（model-options.md §4.4、§12.2，D5）：WebFetch 的摘要请求在配置路上取 provider 的第一档（Node 的辅助调用）；答不出档位时
+/// 照会话的档位。修改：以前都用会话的档位。
+#[tokio::test]
+async fn the_summary_takes_the_first_level_on_the_config_path() {
+    for (offered, expected) in [
+        (
+            Some(vec!["disabled".to_owned(), "enabled".to_owned()]),
+            Some("disabled"),
+        ),
+        (None, Some("enabled")),
+    ] {
+        let model =
+            Arc::new(ScriptedModel::new(vec![text_response(&["Run make."])]).levels(offered));
+        let side = SideModel {
+            model: model.clone(),
+            selection: rust_cli_kernel_api::model::ModelSelection {
+                reasoning: Some("enabled".to_owned()),
+                ..selection()
+            }
+            .into(),
+        };
+        let run = Run {
+            env: Arc::new(TextEnv::web(vec![(
+                "https://example.com/doc",
+                page(200, "text/html; charset=utf-8", "<p>Run make.</p>"),
+            )])),
+            tool: WebFetchTool::new(Some(side), Arc::new(FixedClock(0))),
+            model,
+        };
+        call(
+            &run,
+            json!({"url": "https://example.com/doc", "prompt": "How?"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            run.model.requests()[0].selection.reasoning.as_deref(),
+            expected
+        );
+    }
 }

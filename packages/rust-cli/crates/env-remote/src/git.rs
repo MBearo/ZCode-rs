@@ -39,10 +39,11 @@ impl Git for RemoteEnvironment {
         ws: &WorkspaceRef,
         request: GitDiffRequest,
     ) -> Result<GitDiff, EnvError> {
-        let GitDiffRequest { cwd } = request;
+        let GitDiffRequest { cwd, numstat_only } = request;
         let request = Request::GitDiff {
             workspace: to::workspace(ws),
             cwd: cwd.as_str().to_owned(),
+            numstat_only,
         };
         match self.call(request, BodyBuilder::new()).await?.0 {
             Reply::GitDiff(diff) => Ok(from::git_diff(diff)),

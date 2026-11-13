@@ -90,8 +90,9 @@ impl NodeHook {
                 timeout,
                 condition: None,
                 background: *background,
-                plugin_root: None,
+                plugin: None,
                 deny_on_error: self.deny_on_error,
+                status_message: self.status_message.clone(),
             },
             NodeHookKind::Process { args } => CommandHook {
                 command: self.command.clone(),
@@ -100,8 +101,9 @@ impl NodeHook {
                 timeout,
                 condition: None,
                 background: false,
-                plugin_root: None,
+                plugin: None,
                 deny_on_error: self.deny_on_error,
+                status_message: self.status_message.clone(),
             },
         };
         HookCommand::Command(hook)
@@ -163,7 +165,11 @@ fn non_empty(object: &Map<String, Value>, key: &str) -> Result<Option<String>, S
     }
 }
 
-fn parse_hook(value: &Value) -> Result<NodeHook, String> {
+/// Node 的 `process` 类型名（`settings.json` 写法的 hooks 也认它，hooks.md §2.2 第 4 条）。
+pub(crate) const PROCESS_TYPE: &str = "process";
+
+/// 一个 hook（`command` 或 `process`）。`settings.json` 写法的解析器经它认 `process`（插件 hooks）。
+pub(crate) fn parse_hook(value: &Value) -> Result<NodeHook, String> {
     let object = value.as_object().ok_or("hook is not an object")?;
     let command = non_empty(object, "command")?.ok_or("missing `command`")?;
     let kind = match object.get("type").and_then(Value::as_str) {
@@ -177,7 +183,7 @@ fn parse_hook(value: &Value) -> Result<NodeHook, String> {
             background: boolean(object, "async")? == Some(true),
             timeout: positive(object, "timeout")?,
         },
-        Some("process") => NodeHookKind::Process {
+        Some(PROCESS_TYPE) => NodeHookKind::Process {
             args: match object.get("args") {
                 None => Vec::new(),
                 Some(Value::Array(items)) => items

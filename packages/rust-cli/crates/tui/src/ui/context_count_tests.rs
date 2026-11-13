@@ -1,5 +1,5 @@
-//! 上下文的计数与它的页（tui-panels.md §4.1、§4.3）：卡或页开着时才问，答案只收现在看的会话的，数变了的淡入（第一次的
-//! 答案不淡），卡上 ⏎ 打开页、esc 回卡、打字关上两者，选中的行离页的边至少一行。
+//! 上下文的计数与设置的 Context、Details（tui-panels.md §4.1–§4.3）：这几页显示时才问，答案只收现在看的会话的，数变了的
+//! 淡入（第一次的答案不淡）；Context 上 ⏎ 进 Details、esc 回到 Context、再 esc 关上设置；`/context all` 直接进 Details。
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -9,10 +9,11 @@ use rust_cli_kernel_api::testing::selection;
 use rust_cli_tui_kit::render::StyledLine;
 
 use super::*;
+use crate::ui::app::Action;
 use crate::ui::context_tree::tests::sample;
 use crate::ui::i18n::Lang;
 use crate::ui::probe::{ColorLevel, Colors};
-use crate::ui::stats_page::Tab;
+use crate::ui::settings::page::Page;
 use crate::view::Transcript;
 
 fn app() -> App {
@@ -35,33 +36,16 @@ fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
 }
 
-fn page_text(app: &App) -> Vec<String> {
-    app.stats_page_body(100, 0)
-        .expect("the page")
-        .lines
+/// 设置的整屏（100 × 40），一行一个字符串。
+fn screen(app: &mut App) -> Vec<String> {
+    app.settings_frame(Instant::now(), 0, 100, 40)
+        .expect("the settings")
         .iter()
         .map(|l| StyledLine::plain(l).trim_end().to_owned())
         .collect()
 }
 
-fn page(app: &App) -> ContextPage {
-    match &app.overlay {
-        Some(Overlay::Card(Card::StatsPage(page))) => page.context.clone(),
-        other => panic!("not the page: {other:?}"),
-    }
-}
-
-/// 卡与页开着时才问，问的是主会话；卡的组成在答案到了之后才有（之前卡没有图例）。
-#[test]
-fn the_count_is_asked_while_the_card_or_page_is_open() {
-    let mut app = app();
-    assert_eq!(app.context_wanted(), None);
-    assert!(matches!(app.open_stats(), Action::CountContext));
-    assert_eq!(
-        app.context_wanted(),
-        Some(Some(SessionId::new("sess_main")))
-    );
-    assert!(app.context_breakdown().is_empty());
+fn counted(app: &mut App) {
     let stale = app.context_counted(
         Some(SessionId::new("sess_main")),
         Ok(sample()),
@@ -69,8 +53,29 @@ fn the_count_is_asked_while_the_card_or_page_is_open() {
         0,
     );
     assert!(!stale);
-    assert_eq!(app.context_breakdown().len(), 8);
-    app.overlay = None;
+}
+
+fn page(app: &App) -> Page {
+    app.settings.as_ref().expect("the settings").page()
+}
+
+/// Context、Details 与 Status 显示时才问，问的是主会话；别的段、关上设置、查看子代理时不问。
+#[test]
+fn the_count_is_asked_while_context_or_status_is_shown() {
+    let mut app = app();
+    assert_eq!(app.context_wanted(), None);
+    assert_eq!(app.slash("/context"), Some(Action::CountContext));
+    assert_eq!(
+        app.context_wanted(),
+        Some(Some(SessionId::new("sess_main")))
+    );
+    let _ = app.slash("/status");
+    assert!(app.context_wanted().is_some());
+    let _ = app.slash("/stats");
+    assert_eq!(app.context_wanted(), None);
+    let _ = app.slash("/settings");
+    assert_eq!(app.context_wanted(), None);
+    app.settings_close();
     assert_eq!(app.context_wanted(), None);
 }
 
@@ -78,7 +83,7 @@ fn the_count_is_asked_while_the_card_or_page_is_open() {
 #[test]
 fn an_answer_for_another_session_is_dropped() {
     let mut app = app();
-    let _ = app.open_stats();
+    let _ = app.slash("/context");
     let stale = app.context_counted(
         Some(SessionId::new("sess_old")),
         Ok(sample()),
@@ -89,11 +94,11 @@ fn an_answer_for_another_session_is_dropped() {
     assert!(app.context_now().is_none());
 }
 
-/// 第一次的答案不淡；之后变了的数（按路径，图例按组）淡入，没变的不淡；淡完了不再重画。
+/// 第一次的答案不淡；之后变了的数（按路径，图例按组）淡入，没变的不淡；Context 显示时设置按动画节拍重画。
 #[test]
 fn changed_numbers_fade_but_the_first_answer_does_not() {
     let mut app = app();
-    let _ = app.open_stats();
+    let _ = app.slash("/context");
     let session = Some(SessionId::new("sess_main"));
     app.context_counted(session.clone(), Ok(sample()), Instant::now(), 0);
     assert!(app.context_count.changed.is_empty());
@@ -112,23 +117,17 @@ fn changed_numbers_fade_but_the_first_answer_does_not() {
         .map(String::as_str)
         .collect();
     assert_eq!(keys, ["legend/messages", "messages", "messages/Replies"]);
-    let _ = app.open_stats_page(Tab::Context);
-    assert!(app.cards_fading());
+    assert!(app.settings_moving(Instant::now()));
 }
 
-/// 失败时页上代替 `Counting…` 写原因；答案到之前是卡的 Context 行与 `Counting…`。
+/// 答案到之前写 `Counting…`，失败时写原因，到了是方格图与图例；面包屑是 `Settings › Context`，没有以前的 `Stats › Context`。
 #[test]
-fn the_page_counts_then_fails_or_shows_the_answer() {
+fn context_counts_then_fails_or_shows_the_grid() {
     let mut app = app();
-    let _ = app.open_stats();
-    app.card_key(key(KeyCode::Enter));
-    let text = page_text(&app);
-    assert!(text[1].contains("Stats  ›  Context"), "{text:#?}");
-    assert!(
-        text.iter()
-            .any(|l| l == &format!("{}Counting…", " ".repeat(14))),
-        "{text:#?}"
-    );
+    let _ = app.slash("/context");
+    let text = screen(&mut app);
+    assert!(text[1].contains("Settings  ›  Context"), "{text:#?}");
+    assert!(text.iter().any(|l| l.ends_with("Counting…")), "{text:#?}");
     app.context_counted(
         Some(SessionId::new("sess_main")),
         Err("the kernel is busy".into()),
@@ -136,72 +135,107 @@ fn the_page_counts_then_fails_or_shows_the_answer() {
         0,
     );
     assert!(
-        page_text(&app)
+        screen(&mut app)
             .iter()
             .any(|l| l.contains("✗ the kernel is busy"))
     );
-    app.context_counted(
-        Some(SessionId::new("sess_main")),
-        Ok(sample()),
-        Instant::now(),
-        0,
-    );
-    let text = page_text(&app);
+    counted(&mut app);
+    let text = screen(&mut app);
     assert!(
         text.iter().any(|l| l.contains("126k of 200k   62%")),
         "{text:#?}"
     );
+    // 大纲不在 Context 上：它在 Details。
+    assert!(!text.iter().any(|l| l.contains("▸")), "{text:#?}");
 }
 
-/// 卡的槽是 `⏎ context`；页上的槽按选中的行：能开的 `⏎ expand`，开着的 `⏎ collapse`；esc 回卡，打字关上两者。
+/// Context 的状态栏是 `⏎ details`，没有以前的 `⇥ session`；⏎ 进 Details（面包屑多一级、大纲、`⏎ expand`），→ 打开、
+/// 状态栏换 `⏎ collapse`；esc 回到 Context，再 esc 关上设置；再进 Details 时开合还在（设置开着的期间）。
 #[test]
-fn enter_opens_the_page_and_esc_goes_back_to_the_card() {
+fn enter_opens_the_details_and_esc_goes_back() {
     let mut app = app();
-    let _ = app.open_stats();
-    let slot: String = app
-        .card_layer(100, 0, 0)
-        .expect("the card")
-        .1
-        .iter()
-        .map(|s| s.text.as_ref())
-        .collect();
-    assert!(slot.contains("context"), "{slot}");
-    app.context_counted(
-        Some(SessionId::new("sess_main")),
-        Ok(sample()),
-        Instant::now(),
-        0,
+    let _ = app.slash("/context");
+    counted(&mut app);
+    // 状态栏第 1 行（这一页的键）是倒数第 2 行，最后一行是目录与标题（tui-display.md §2.6）。
+    let last = |app: &mut App| screen(app).iter().rev().nth(1).cloned().unwrap_or_default();
+    let keys = last(&mut app);
+    assert!(keys.contains("⏎ details"), "{keys}");
+    assert!(!keys.contains("session"), "{keys}");
+    app.settings_key(key(KeyCode::Enter));
+    assert_eq!(page(&app), Page::ContextDetails);
+    let text = screen(&mut app);
+    assert!(
+        text[1].contains("Settings  ›  Context  ›  Details"),
+        "{text:#?}"
     );
-    app.card_key(key(KeyCode::Enter));
-    let slot = |app: &App| -> String {
-        app.stats_page_body(100, 0)
-            .and_then(|b| b.slot)
-            .unwrap_or_default()
-            .iter()
-            .map(|s| s.text.as_ref())
-            .collect()
-    };
-    assert!(slot(&app).contains("expand"), "{}", slot(&app));
-    app.card_key(key(KeyCode::Right));
-    assert!(slot(&app).contains("collapse"), "{}", slot(&app));
-    assert_eq!(page(&app).open.len(), 1);
-    app.card_key(key(KeyCode::Esc));
-    assert!(matches!(app.overlay, Some(Overlay::Card(Card::Stats(_)))));
-    app.card_key(key(KeyCode::Enter));
-    assert!(page(&app).open.is_empty(), "the page opens closed");
-    // 页不拿字：键去草稿，打了字卡与页一起关上。
-    assert!(app.card_key(key(KeyCode::Char('x'))).is_none());
-    app.composer.set_text("x");
-    app.settle_card();
-    assert!(app.overlay.is_none());
+    assert!(text.iter().any(|l| l.contains("▸")), "{text:#?}");
+    assert!(last(&mut app).contains("⏎ expand"));
+    app.settings_key(key(KeyCode::Right));
+    assert!(last(&mut app).contains("⏎ collapse"));
+    // ← 在开着的行上合上它，不回段目录。
+    app.settings_key(key(KeyCode::Left));
+    assert!(last(&mut app).contains("⏎ expand"));
+    assert!(!app.settings.as_ref().unwrap().in_list);
+    app.settings_key(key(KeyCode::Right));
+    app.settings_key(key(KeyCode::Esc));
+    assert_eq!(page(&app), Page::Top("context"));
+    app.settings_key(key(KeyCode::Enter));
+    assert_eq!(app.settings.as_ref().unwrap().context.open.len(), 1);
+    app.settings_key(key(KeyCode::Esc));
+    app.settings_key(key(KeyCode::Esc));
+    assert!(app.settings.is_none());
 }
 
-/// 页跟着选中滚：选中的行离一屏的上下边至少一行，夹到最后一屏。
+/// `/context all` 直接进 Details（展开明细）；esc 回到 Context。
 #[test]
-fn the_page_follows_the_choice_with_a_margin() {
-    assert_eq!(follow(0, 5, 10, 40), 0);
-    assert_eq!(follow(0, 9, 10, 40), 1);
-    assert_eq!(follow(10, 10, 10, 40), 9);
-    assert_eq!(follow(0, 39, 10, 40), 30);
-    assert_eq!(follow(20, 0, 10, 40), 0);
+fn context_all_opens_the_details() {
+    let mut app = app();
+    assert_eq!(app.slash("/context all"), Some(Action::CountContext));
+    assert_eq!(page(&app), Page::ContextDetails);
+    app.settings_key(key(KeyCode::Esc));
+    assert_eq!(page(&app), Page::Top("context"));
+}
+
+/// 查看子代理时 Context 只说一句，⏎ 不进 Details。
+#[test]
+fn context_while_viewing_a_subagent_is_one_sentence() {
+    let mut app = app();
+    app.viewing = Some(crate::ui::agents::Viewing {
+        agent: rust_cli_kernel_api::ids::AgentId::new("a1"),
+        kind: "explore".into(),
+        description: "look around".into(),
+        version: 0,
+        status: rust_cli_kernel_api::panels::SubagentStatus::Running,
+        view: Transcript::new(
+            selection(),
+            PermissionMode::Default,
+            crate::view::test_workspace(),
+        ),
+        messages: Vec::new(),
+        owner: None,
+    });
+    let _ = app.slash("/context");
+    assert_eq!(app.context_wanted(), None);
+    let text = screen(&mut app);
+    assert!(
+        text.iter()
+            .any(|l| l.ends_with("Context is counted for the main session only.")),
+        "{text:#?}"
+    );
+    app.settings_key(key(KeyCode::Enter));
+    assert_eq!(page(&app), Page::Top("context"));
+}
+
+/// 要不要再画一帧按画出的那一帧的时刻判断（tui.md §4.1）：Context 上刚变的数在那一帧里还在淡入，墙上时钟已过去 1 秒。
+#[test]
+fn a_context_figure_still_fading_in_the_drawn_frame_is_drawn_again() {
+    let mut app = app();
+    let _ = app.slash("/context");
+    let changed = Instant::now() - std::time::Duration::from_secs(1);
+    app.context_count
+        .changed
+        .insert("messages".to_owned(), (0, changed));
+    let tick = std::time::Duration::from_millis(TICK_MS);
+    assert!(app.animating(changed + tick));
+    assert!(!app.animating(changed + tick * fade::TICKS.unsigned_abs() as u32));
 }

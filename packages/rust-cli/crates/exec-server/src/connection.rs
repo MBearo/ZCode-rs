@@ -105,6 +105,7 @@ pub(crate) async fn serve(inner: Arc<Inner>, link: Box<dyn Link>) -> Result<(), 
                 Route {
                     epoch: hello.epoch,
                     data,
+                    capabilities: hello.capabilities.clone(),
                 },
             );
         }

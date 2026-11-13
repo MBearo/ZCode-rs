@@ -1,6 +1,7 @@
 // rust-cli 与 App 的个人套餐登录互操作（docs/specs/rust-cli/platform.md §5.2–§5.7，工作线 F50）。
 // node-interop-check.mjs 的第十五段。全部是本地假服务与临时 HOME，凭据密钥是测试值，不连任何真实服务。App 一侧是 App
-// 的真实代码（`OAuthService` 的轮询登录、`createCredentialService` 的加密读写、请求期的个人换取
+// 的真实代码（`OAuthService` 的轮询登录、`createCredentialService` 的加密读写（CRED-V2 起照 staging 的 App 写 `enc:v2`，
+// 受管密钥）、请求期的个人换取
 // `createAccountProjectTokenClient` + `AccountProviderApiKeyResolver` + `createAccountProviderCredentialService`），网络经
 // 注入的 ApiClient 走同一份假回复；rust-cli 一侧是真实的 `zcode` 进程。只用 bigmodel：App 的 bigmodel 地址在调用时
 // 读环境变量（zai 的地址在模块加载时就定了，同一进程里前面的段可能已经加载过）。
@@ -28,7 +29,7 @@ const SSE = [
 ].join("");
 
 /** 假服务：ZCode 的 CLI 轮询登录、bigmodel 的个人项目与订阅、模型。记下每个请求是谁发的（app / rust）。 */
-function createService() {
+export function createService() {
   const seen = [];
   let issued = 0;
   const now = () => Math.floor(Date.now() / 1000);
@@ -96,7 +97,7 @@ function createService() {
   return { seen, reply };
 }
 
-async function listen(service) {
+export async function listen(service) {
   const server = createServer((request, response) => {
     let body = "";
     request.on("data", (chunk) => (body += chunk));
@@ -142,7 +143,7 @@ function appClient(service) {
   };
 }
 
-async function builtinConfig(repoRoot, url, file) {
+export async function builtinConfig(repoRoot, url, file) {
   const builtin = JSON.parse(
     await readFile(
       join(repoRoot, "packages/rust-cli/crates/platform/assets/zcode-builtin.json"),
@@ -157,7 +158,7 @@ async function builtinConfig(repoRoot, url, file) {
   return file;
 }
 
-function run(binary, args, env, cwd) {
+export function run(binary, args, env, cwd, stdin = "") {
   return new Promise((resolve, reject) => {
     const child = spawn(binary, args, { env, cwd });
     let stdout = "";
@@ -166,8 +167,86 @@ function run(binary, args, env, cwd) {
     child.stderr.on("data", (chunk) => (stderr += chunk));
     child.on("error", reject);
     child.on("close", (code) => resolve({ code, stdout, stderr }));
-    child.stdin.end();
+    child.stdin.end(stdin);
   });
+}
+
+/** 凭据文件的位置（App 的 `<dataBaseDir>/.zcode/v2/credentials.json`）。 */
+export function credentialsFile(home) {
+  return join(home, ".zcode/v2/credentials.json");
+}
+
+/**
+ * App 一侧的账号栈（真实代码）：凭据仓库、轮询登录、请求期的个人换取。`cipher` 是这个 home 的凭据加解密（App 的
+ * `cipherProvider`），由调用方决定格式与密钥来源（第十五段是受管密钥，第三十七段是假的系统凭据库）。
+ */
+export async function appAccount({ nodeRoot, service, url }) {
+  const services = (path) =>
+    import(pathToFileURL(join(nodeRoot, "packages/services/src", path)).href);
+  const { setDataBaseDir } = await services("paths.ts");
+  const { createCredentialService } = await services("credential/credentialService.ts");
+  const { OAuthService } = await services("oauth/oauthService.ts");
+  const { OAuthCredentialRepo } = await services("oauth/repo/oauthCredentialRepo.ts");
+  const { createAccountProjectTokenClient } = await services(
+    "model-provider/accountProjectTokenClient.ts",
+  );
+  const { AccountProviderApiKeyResolver } = await services(
+    "model-provider/accountProviderApiKeyResolver.ts",
+  );
+  const { createAccountProviderCredentialService } = await services(
+    "model-provider/accountProviderCredentialService.ts",
+  );
+  const { createSystemCredentialCipher, createLegacyCredentialCipher } = await import(
+    pathToFileURL(
+      join(nodeRoot, "packages/shared/src/credential-security/systemCredentialCipher.ts"),
+    ).href
+  );
+  const apiClient = appClient(service);
+  // App 的凭据仓库指向这个 home（`setDataBaseDir` 改 App 的数据根，只在本进程里）。
+  const credentials = (home, cipherProvider) => {
+    setDataBaseDir(home);
+    return createCredentialService({ cipherProvider });
+  };
+  const login = async (home, cipher) => {
+    const oauth = new OAuthService(credentials(home, cipher), {
+      apiClient,
+      env: { ...process.env, ZCODE_BASE_URL: url },
+    });
+    await oauth.startOAuthWithPolling("bigmodel");
+    const result = await oauth.pollPendingOAuth();
+    if (result?.kind !== "session") throw new Error("App login did not finish");
+  };
+  // App 请求期的个人换取（`packages/services/src/node.ts` 的 `loadIndividualPlanMaterial`），每次一个新客户端（新进程）。
+  // staging 把账号材料改成一次读出（`loadOAuthAccountMaterial` = `OAuthCredentialRepo.loadFamilyMaterial`，node.ts 1624 行），
+  // 旧的 `loadOAuthAccessToken` 不再被调用；这里照 staging 的 App 接。
+  const individual = async (home, cipher) => {
+    const credentialService = credentials(home, cipher);
+    const repo = new OAuthCredentialRepo(credentialService);
+    const tokenClient = createAccountProjectTokenClient(apiClient, credentialService);
+    const resolver = new AccountProviderApiKeyResolver(async () => null, tokenClient);
+    const accounts = createAccountProviderCredentialService({
+      loadOAuthAccountMaterial: (family) => repo.loadFamilyMaterial(family),
+      resolveProviderMaterial: (family, token, identity, rejected) =>
+        resolver.resolveProviderMaterial(family, token, identity, rejected),
+    });
+    const accountIdentity = (await repo.loadFamilyMaterial("bigmodel"))?.accountIdentity;
+    const material = await accounts.loadCodingPlanMaterial({
+      providerId: "account:bigmodel-individual-coding-plan",
+      family: "bigmodel",
+      accountIdentity,
+    });
+    return { material, profileId: accountIdentity };
+  };
+  const reset = () => setDataBaseDir(null);
+  return {
+    credentials,
+    login,
+    individual,
+    reset,
+    OAuthCredentialRepo,
+    createSystemCredentialCipher,
+    createLegacyCredentialCipher,
+  };
 }
 
 const LOCATION = "project-key-location:v1:";
@@ -181,67 +260,21 @@ export async function checkAppLogin({ nodeRoot, repoRoot, base, expectEqual, zco
   const saved = process.env.BIGMODEL_API_BASE_URL;
   process.env.BIGMODEL_API_BASE_URL = url;
   try {
-    const services = (path) =>
-      import(pathToFileURL(join(nodeRoot, "packages/services/src", path)).href);
-    const { setDataBaseDir } = await services("paths.ts");
-    const { createCredentialService } = await services("credential/credentialService.ts");
-    const { createCredentialCipherProvider } = await services(
-      "credential/providers/credentialCipherProvider.ts",
-    );
-    const { OAuthService } = await services("oauth/oauthService.ts");
-    const { OAuthCredentialRepo } = await services("oauth/repo/oauthCredentialRepo.ts");
-    const { createAccountProjectTokenClient } = await services(
-      "model-provider/accountProjectTokenClient.ts",
-    );
-    const { AccountProviderApiKeyResolver } = await services(
-      "model-provider/accountProviderApiKeyResolver.ts",
-    );
-    const { createAccountProviderCredentialService } = await services(
-      "model-provider/accountProviderCredentialService.ts",
-    );
+    const app = await appAccount({ nodeRoot, service, url });
+    const { OAuthCredentialRepo } = app;
     const { hasConfiguredStandaloneCodingPlan } = await importNode(
       nodeRoot,
       "bootstrap/src/auth-login.ts",
     );
-    const apiClient = appClient(service);
-    const cipherProvider = createCredentialCipherProvider({
-      env: { ZCODE_CREDENTIAL_SECRET: SECRET },
-    });
-    // App 的凭据仓库指向这个 home（`setDataBaseDir` 改 App 的数据根，只在本进程里）。
-    const appCredentials = (home) => {
-      setDataBaseDir(home);
-      return createCredentialService({ cipherProvider });
-    };
-    const appLogin = async (home) => {
-      const credentialService = appCredentials(home);
-      const oauth = new OAuthService(credentialService, {
-        apiClient,
-        env: { ...process.env, ZCODE_BASE_URL: url },
+    // staging 的 App 写 `enc:v2`：受管密钥是测试值（来源 env，platform.md §13.2）。rust-cli 一侧给同一个 ZCODE_CREDENTIAL_SECRET。
+    const cipher = (home) =>
+      app.createSystemCredentialCipher({
+        filePath: credentialsFile(home),
+        env: { ZCODE_CREDENTIAL_SECRET: SECRET },
       });
-      await oauth.startOAuthWithPolling("bigmodel");
-      const result = await oauth.pollPendingOAuth();
-      if (result?.kind !== "session") throw new Error("App login did not finish");
-    };
-    // App 请求期的个人换取（`packages/services/src/node.ts` 的 `loadIndividualPlanMaterial`），每次一个新客户端（新进程）。
-    const appIndividual = async (home) => {
-      const credentialService = appCredentials(home);
-      const repo = new OAuthCredentialRepo(credentialService);
-      const tokenClient = createAccountProjectTokenClient(apiClient, credentialService);
-      const resolver = new AccountProviderApiKeyResolver(async () => null, tokenClient);
-      const accounts = createAccountProviderCredentialService({
-        loadOAuthAccessToken: async (family) =>
-          (await repo.loadTokenSet(family))?.accessToken ?? null,
-        resolveProviderMaterial: (family, token, identity, rejected) =>
-          resolver.resolveProviderMaterial(family, token, identity, rejected),
-      });
-      const accountIdentity = (await repo.loadUserProfile("bigmodel"))?.id;
-      const material = await accounts.loadCodingPlanMaterial({
-        providerId: "account:bigmodel-individual-coding-plan",
-        family: "bigmodel",
-        accountIdentity,
-      });
-      return { material, profileId: accountIdentity };
-    };
+    const appCredentials = (home) => app.credentials(home, cipher(home));
+    const appLogin = (home) => app.login(home, cipher(home));
+    const appIndividual = (home) => app.individual(home, cipher(home));
     const homeEnv = async (name) => {
       const home = join(base, name);
       await mkdir(join(home, "work/.git"), { recursive: true });
@@ -265,7 +298,7 @@ export async function checkAppLogin({ nodeRoot, repoRoot, base, expectEqual, zco
       };
     };
     const locations = async (home) =>
-      Object.keys(JSON.parse(await readFile(join(home, ".zcode/v2/credentials.json"), "utf8")))
+      Object.keys(JSON.parse(await readFile(credentialsFile(home), "utf8")))
         .filter((key) => key.startsWith(LOCATION))
         .sort();
     const since = (mark, who) => service.seen.slice(mark).filter((r) => r.who === who);

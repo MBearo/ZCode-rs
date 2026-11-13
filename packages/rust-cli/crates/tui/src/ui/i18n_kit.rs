@@ -8,6 +8,7 @@ use rust_cli_tui_kit::app::widgets::gather::{GATHER_WORDS, GatherWords};
 use rust_cli_tui_kit::app::widgets::notices::{NOTICE_WORDS, NoticeWords};
 use rust_cli_tui_kit::app::widgets::rewind_rows::{REWIND_WORDS, RewindWords};
 use rust_cli_tui_kit::app::widgets::welcome;
+use rust_cli_tui_kit::markdown::render::{MARKDOWN_WORDS, MarkdownWords};
 
 use super::i18n::Lang;
 
@@ -26,6 +27,20 @@ pub(crate) fn is_out(lang: Lang) -> fn(&str) -> String {
         Lang::Zh => |v| format!("   {v} 已发布 · "),
     }
 }
+
+/// 回答里随界面语言变的字：画不出的 Mermaid 图的原因（tui-kit.md §3.5「Mermaid」）。
+pub(crate) fn markdown(lang: Lang) -> &'static MarkdownWords {
+    match lang {
+        Lang::En => &MARKDOWN_WORDS,
+        Lang::Zh => &ZH_MARKDOWN,
+    }
+}
+
+const ZH_MARKDOWN: MarkdownWords = MarkdownWords {
+    mermaid_unsupported: "这张 Mermaid 图用到了终端里画不了的语法。",
+    mermaid_too_wide: "这张 Mermaid 图在当前终端的宽度里放不下。",
+    mermaid_limit: "这张 Mermaid 图超出了终端里能画的大小。",
+};
 
 pub(crate) fn notices(lang: Lang) -> &'static NoticeWords {
     match lang {

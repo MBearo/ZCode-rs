@@ -6,6 +6,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKi
 
 use super::*;
 use crate::ui::i18n::Lang;
+use crate::ui::mouse::{Link, paint_hover};
 use crate::ui::task_line::tests::app;
 
 const SPOT: Rect = Rect::new(10, 5, 6, 1);
@@ -96,4 +97,56 @@ fn a_block_pushed_under_a_still_pointer_keeps_its_dim() {
     assert_eq!(app.hovered_block(), None);
     moved(&mut app, 3, 3);
     assert_eq!(app.hovered_block(), Some(9));
+}
+
+/// 展开的块点了会收起，也是能点的：同样有悬停（tui-select.md §9.1，2026-11-12；以前展开的块没有悬停）。
+#[test]
+fn an_expanded_block_is_hovered_too() {
+    let mut app = app(Lang::En);
+    block(&mut app, 3, 7);
+    app.port.expanded_cells.insert(7);
+    moved(&mut app, 2, 3);
+    assert_eq!(app.hovered_block(), Some(7));
+}
+
+/// 链接（§10）：鼠标在一段上时这个链接的每一段都铺；链接在块里时只铺链接，不算块；入口没给打开方式（或远程 shell）时
+/// 链接不能点、不铺，块照旧。
+#[test]
+fn a_link_is_hovered_on_every_piece_and_wins_over_its_block() {
+    let mut app = app(Lang::En);
+    block(&mut app, 3, 7);
+    app.pointer.hits.rows[4] = ((7, 1), "more".to_owned());
+    let url = "https://example.com/a".to_owned();
+    app.pointer.hits.links = vec![
+        Link {
+            rect: Rect::new(1, 3, 4, 1),
+            url: url.clone(),
+            key: 7,
+        },
+        Link {
+            rect: Rect::new(0, 4, 4, 1),
+            url: url.clone(),
+            key: 7,
+        },
+    ];
+    app.links_open = true;
+    moved(&mut app, 2, 3);
+    assert_eq!(app.hovered_link(), Some((url, 7)));
+    assert_eq!(app.hovered_block(), None);
+    let mut lines = vec![rust_cli_tui_kit::render::StyledLine::default(); 6];
+    paint_hover(&mut lines, &app, 40);
+    // rich 主题是悬停的底，plain 是下划线。
+    let lit = |line: &rust_cli_tui_kit::render::StyledLine| {
+        line.spans.iter().any(|span| {
+            span.style
+                .has_attr(rust_cli_tui_kit::render::attr::UNDERLINE)
+                || span.style.bg_color() != rust_cli_tui_kit::render::Color::Default
+        })
+    };
+    assert!(lit(&lines[3]) && lit(&lines[4]), "both pieces are lit");
+    // 不能打开时：链接不算能点，鼠标下面是块。
+    app.links_open = false;
+    moved(&mut app, 2, 3);
+    assert_eq!(app.hovered_link(), None);
+    assert_eq!(app.hovered_block(), Some(7));
 }

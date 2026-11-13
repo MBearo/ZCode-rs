@@ -68,6 +68,9 @@ fn paths(request: &Request) -> Vec<&str> {
         | Request::PathFacts { workspace }
         | Request::ShellState { workspace, .. } => vec![&workspace.root],
         Request::ReadFile { workspace, path }
+        | Request::ReadTail {
+            workspace, path, ..
+        }
         | Request::Stat { workspace, path }
         | Request::ListDir { workspace, path }
         | Request::WriteFile {
@@ -95,7 +98,7 @@ fn paths(request: &Request) -> Vec<&str> {
             .collect(),
         Request::RenderPdfPages { workspace, request } => vec![&workspace.root, &request.path],
         // git 的仓库目录、worktree 的位置（F110）。
-        Request::GitStatus { workspace, cwd } | Request::GitDiff { workspace, cwd } => {
+        Request::GitStatus { workspace, cwd } | Request::GitDiff { workspace, cwd, .. } => {
             vec![&workspace.root, cwd]
         }
         Request::WorktreeCreate { request, .. } => vec![&request.cwd],

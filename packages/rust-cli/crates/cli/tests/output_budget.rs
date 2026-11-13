@@ -137,9 +137,11 @@ impl Sandbox {
                 client_version: "0.0.0-test".to_owned(),
                 usage_quota_url: None,
             },
+            keys: std::sync::Arc::new(rust_cli_platform::testing::MemoryKeyStore::default()),
         };
         let secret = CredentialSecret {
             explicit: Some(RedactedString::new("test-secret")),
+            explicit_file: None,
             platform: rust_cli_platform::node_platform().to_owned(),
             home: self.home.to_string_lossy().into_owned(),
             username: "dev".to_owned(),
@@ -169,6 +171,7 @@ impl Sandbox {
             search_tools: false,
             task_tools: None,
             limits: Default::default(),
+            additional_directories: Vec::new(),
         };
         let limits: Arc<dyn ModelLimits> = platform;
         let compact = CompactConfig {
@@ -191,6 +194,9 @@ impl Sandbox {
                 selection: selection(),
                 mode: PermissionMode::BypassPermissions,
                 plan: false,
+                persistence: rust_cli_kernel_api::session_api::Persistence::Immediate,
+                additional_directories: Vec::new(),
+                preferences: Default::default(),
             })
             .await
             .unwrap();
@@ -201,8 +207,9 @@ impl Sandbox {
                 id: CommandId::new("cmd_budget"),
                 command: Command::Submit {
                     text: "read a.txt".to_owned(),
-                    attachments: Vec::new(),
+                    extras: Default::default(),
                     delivery: Delivery::Queue,
+                    target: None,
                 },
             })
             .await;

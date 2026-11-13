@@ -3,7 +3,7 @@
 //! 字段顺序：
 //!
 //! ```text
-//! model, messages, system, tools, tool_choice?, metadata?, max_tokens, thinking?, temperature?,
+//! model, messages, system, tools, tool_choice?, metadata?, max_tokens, stop_sequences?, thinking?, temperature?,
 //! context_management?, output_config?, diagnostics?, stream
 //! ```
 //!
@@ -11,12 +11,15 @@
 //! `JSON.stringify` 输出（`rust_cli_base::js::json`），与 Node 发出的字节一致。`betas` 不进请求体，
 //! 走 `anthropic-beta` header（`betas`）。Provider 的 option map 补丁最后合并（`patch`）。
 
+use std::sync::Arc;
+
 use rust_cli_base::js::json::{self, stringify};
 use rust_cli_base::units;
 use rust_cli_kernel_api::model::{
     CacheControl, ContextEdit, ModelError, ModelRequest, ServerTool, SystemBlock, ThinkingConfig,
     ToolChoice, ToolDefinition, ToolFlags,
 };
+use rust_cli_kernel_api::request_prefix::WirePrefix;
 use serde_json::{Map, Value};
 
 use super::write;
@@ -25,14 +28,55 @@ use crate::patch;
 use crate::profiles::Profile;
 
 /// 编码好的请求体与它要发的 `anthropic-beta`（model.md §3、§3.1）：`betas` 按请求用到的特性（一方），`node_betas` 照
-/// Node（兼容端点，工作线 F64）；协议层按方案选一个。
+/// Node（兼容端点，工作线 F64）；协议层按方案选一个。拼了前缀时 `wire` 是下一步的前缀（request-prefix.md §6）。
 pub(crate) struct Encoded {
     pub(crate) body: String,
     pub(crate) betas: Vec<String>,
     pub(crate) node_betas: Vec<String>,
+    pub(crate) wire: Option<WirePrefix>,
 }
 
-/// 编码成请求体文本，见 [`encode`]。`first_party` 为真时按 Anthropic 官方方案，否则按“其他 Anthropic 兼容”
+/// 拼前缀（request-prefix.md §6）：`wire` 是这次请求的消息之前已经写好的前缀（没有时消息是整段），消息的前 `settle` 条
+/// 并入下一步的前缀，`identity` 是这次端点的编码身份。
+pub(crate) struct Splice<'a> {
+    pub(crate) wire: Option<&'a WirePrefix>,
+    pub(crate) settle: usize,
+    pub(crate) identity: u32,
+}
+
+/// 请求体里 `messages` 的文本：几段按顺序用 `,` 接起来，外面是 `[`、`]`。
+struct MessagesText<'a> {
+    pieces: Vec<&'a str>,
+}
+
+impl MessagesText<'_> {
+    fn len(&self) -> usize {
+        self.pieces
+            .iter()
+            .map(|piece| piece.len() + 1)
+            .sum::<usize>()
+            + 1
+    }
+
+    fn write_to(&self, out: &mut String) {
+        out.push('[');
+        for (index, piece) in self.pieces.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            out.push_str(piece);
+        }
+        out.push(']');
+    }
+
+    fn joined(&self) -> String {
+        let mut out = String::with_capacity(self.len());
+        self.write_to(&mut out);
+        out
+    }
+}
+
+/// 编码成请求体文本，见 [`encode_spliced`]。`first_party` 为真时按 Anthropic 官方方案，否则按“其他 Anthropic 兼容”
 /// （这一层只差 `diagnostics`；system 形状与卡片字段在 `shape` 里改）。
 #[cfg(test)]
 pub(crate) fn body(
@@ -43,15 +87,28 @@ pub(crate) fn body(
     encode(request, tests::profile(first_party), patches, &[]).map(|encoded| encoded.body)
 }
 
-/// 编码成请求体与 beta 列表。消费请求：顶层的小字段移入对象，消息直接写成文本，不复制历史。
-///
-/// `profile`：请求方案（决定是否写 `diagnostics`，model.md §3.2）；`patches`：Provider 的
-/// option map 补丁；`explicit`：调用方显式要的 beta。
+/// 测试用：不拼前缀的 [`encode_spliced`]。
+#[cfg(test)]
 pub(crate) fn encode(
     request: ModelRequest,
     profile: &Profile,
     patches: &[Value],
     explicit: &[String],
+) -> Result<Encoded, ModelError> {
+    encode_spliced(request, profile, patches, explicit, None)
+}
+
+/// 编码成请求体与 beta 列表。消费请求：顶层的小字段移入对象，消息直接写成文本，不复制历史。
+///
+/// `profile`：请求方案（决定是否写 `diagnostics`，model.md §3.2）；`patches`：Provider 的
+/// option map 补丁；`explicit`：调用方显式要的 beta；`splice` 给出时拼上已编码的前缀，另交回下一步的前缀
+/// （request-prefix.md §6）。
+pub(crate) fn encode_spliced(
+    request: ModelRequest,
+    profile: &Profile,
+    patches: &[Value],
+    explicit: &[String],
+    splice: Option<Splice<'_>>,
 ) -> Result<Encoded, ModelError> {
     let ModelRequest {
         selection,
@@ -60,6 +117,7 @@ pub(crate) fn encode(
         tools,
         tool_choice,
         max_tokens,
+        stop_sequences,
         thinking,
         temperature,
         betas: _,
@@ -68,10 +126,45 @@ pub(crate) fn encode(
     } = request;
     // 性能修复（修复线 F6，审查 R5-6）：消息是请求体的大头，从类型化消息直接写成文本（`write`），不再先建
     // `serde_json::Value`；其余字段很小，仍建成对象以便合并补丁，写出时把消息文本放回 `messages` 的位置。
-    let flags = MessageFlags::of(&messages);
-    let mut messages_text = String::new();
-    write::messages(&mut messages_text, &messages)?;
+    // 拼前缀（request-prefix.md §6）：每条消息的编码只看它自己，前缀的文本段、并入下一步前缀的那几条与其余的消息按顺序接起来，
+    // 与整段一次写出的字节相同。没有前缀时只有一段。
+    let mut flags = MessageFlags::of(&messages);
+    let settle = splice
+        .as_ref()
+        .map_or(0, |splice| splice.settle.min(messages.len()));
+    let mut settled = String::new();
+    write::run(&mut settled, &messages[..settle])?;
+    let mut rest = String::new();
+    write::run(&mut rest, &messages[settle..])?;
+    let wire = match &splice {
+        Some(splice) => {
+            let mut wire = WirePrefix {
+                identity: splice.identity,
+                ..splice.wire.cloned().unwrap_or_default()
+            };
+            flags = flags.or(MessageFlags::from_bits(wire.flags));
+            if settle > 0 {
+                wire.chunks.push(Arc::from(settled.as_str()));
+                wire.messages += settle;
+                wire.flags |= MessageFlags::of(&messages[..settle]).bits();
+            }
+            Some(wire)
+        }
+        None => None,
+    };
     drop(messages);
+    let prefix_chunks = splice
+        .as_ref()
+        .and_then(|splice| splice.wire)
+        .map_or(&[][..], |wire| wire.chunks.as_slice());
+    let messages_text = MessagesText {
+        pieces: prefix_chunks
+            .iter()
+            .map(AsRef::as_ref)
+            .chain([settled.as_str(), rest.as_str()])
+            .filter(|piece: &&str| !piece.is_empty())
+            .collect(),
+    };
     let mut body = Map::new();
     body.insert("model".into(), Value::String(selection.model));
     // 占位：补丁不碰这个键时它留在原位，写出时换成 `messages_text`。
@@ -99,6 +192,9 @@ pub(crate) fn encode(
         body.insert("metadata".into(), Value::Object(metadata));
     }
     body.insert("max_tokens".into(), Value::from(max_tokens));
+    if !stop_sequences.is_empty() {
+        body.insert("stop_sequences".into(), strings(stop_sequences));
+    }
     if let Some(thinking) = thinking {
         body.insert("thinking".into(), self::thinking(thinking));
     }
@@ -134,16 +230,18 @@ pub(crate) fn encode(
         .iter()
         .any(|patch| !patch.is_object() || patch.get("messages").is_some())
     {
-        body["messages"] =
-            serde_json::from_str(&messages_text).map_err(|error| ModelError::InvalidRequest {
+        body["messages"] = serde_json::from_str(&messages_text.joined()).map_err(|error| {
+            ModelError::InvalidRequest {
                 message: format!("encoding the messages: {error}"),
-            })?;
+            }
+        })?;
         patch::apply(&mut body, patches);
         let flags = MessageFlags::of_values(&body["messages"]);
         return Ok(Encoded {
             betas: betas::betas(&body, flags, explicit),
             node_betas: betas::node_betas(&body, flags),
             body: stringify(&body),
+            wire,
         });
     }
     patch::apply(&mut body, patches);
@@ -151,6 +249,7 @@ pub(crate) fn encode(
         betas: betas::betas(&body, flags, explicit),
         node_betas: betas::node_betas(&body, flags),
         body: write_body(&body, &messages_text),
+        wire,
     })
 }
 
@@ -158,7 +257,7 @@ pub(crate) fn encode(
 const BODY_RESERVE: usize = 64 * units::KIB;
 
 /// 按 `JSON.stringify` 写出请求体，`messages` 的占位换成写好的消息文本。
-fn write_body(body: &Value, messages: &str) -> String {
+fn write_body(body: &Value, messages: &MessagesText<'_>) -> String {
     let Value::Object(fields) = body else {
         return stringify(body);
     };
@@ -171,7 +270,7 @@ fn write_body(body: &Value, messages: &str) -> String {
         json::write_str(&mut out, key);
         out.push(':');
         if key == "messages" {
-            out.push_str(messages);
+            messages.write_to(&mut out);
         } else {
             json::write(&mut out, value);
         }
@@ -284,6 +383,11 @@ fn tool_choice(choice: ToolChoice) -> Value {
 }
 
 /// 构造 enabled 时先写 `budget_tokens` 再写 `type`。
+/// 字符串数组（`stop_sequences`）。
+pub(crate) fn strings(items: Vec<String>) -> Value {
+    Value::Array(items.into_iter().map(Value::String).collect())
+}
+
 fn thinking(thinking: ThinkingConfig) -> Value {
     Value::Object(match thinking {
         ThinkingConfig::Enabled { budget_tokens } => object([

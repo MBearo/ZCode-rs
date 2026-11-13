@@ -3,6 +3,7 @@
 
 // `<system-reminder>` 包装只定义在 base（F58：以前这里手写一份）。
 use rust_cli_base::reminder::wrap;
+use rust_cli_base::shell::quote;
 use rust_cli_kernel_api::message::{ATTACHMENT_BLOCKS, ContentBlock, ToolResultContent};
 use rust_cli_kernel_api::user_input::InputAttachment;
 use serde_json::{Value, json};
@@ -146,20 +147,6 @@ pub fn parse_lines(mention: &str) -> Mention {
     }
 }
 
-/// shell 引号。
-pub fn shell_quote(text: &str) -> String {
-    if text.is_empty() {
-        return "''".to_owned();
-    }
-    let safe = text
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || "_./:=@+,-".contains(c));
-    if safe {
-        return text.to_owned();
-    }
-    format!("'{}'", text.replace('\'', "'\"'\"'"))
-}
-
 /// 尖括号写成 `&lt;` `&gt;`，控制字符与 U+2028 / U+2029
 /// 写成 `&#N;`。
 fn escape_path(path: &str) -> String {
@@ -233,6 +220,7 @@ pub fn media(path: &str, display: &str, content: &[ToolResultContent]) -> InputA
             ToolResultContent::Text { text } => Some(ContentBlock::Text { text: wrap(text) }),
             ToolResultContent::Image { source } => Some(ContentBlock::Image {
                 source: source.clone(),
+                origin: None,
             }),
             // 提及不附 PDF 内容（tui-input.md §1.3），Read 的 notebook 与图片结果里也没有 document。
             ToolResultContent::Document { .. } | ToolResultContent::ToolReference { .. } => None,
@@ -269,7 +257,7 @@ pub fn pdf_reference(path: &str, display: &str, size: u64, size_text: &str) -> I
 /// `directory` attachment：一次 `ls` 的调用说明与结果。
 pub fn directory(path: &str, display: &str, names: &[String]) -> InputAttachment {
     let call = json!({
-        "command": format!("ls {}", shell_quote(path)),
+        "command": format!("ls {}", quote(path)),
         "description": format!("Lists files in {path}"),
     });
     InputAttachment {

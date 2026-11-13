@@ -11,7 +11,9 @@ use crate::theme::theme::Theme;
 use super::hints::{self, Asking, Chosen, Enter, Keys, Space};
 use super::rules::{self, Behavior, Rule, Source};
 use super::view::{self, Mode, Page, PageCtx, Search};
-use super::{Action, Applies, Ink, Item, Opt, Part, Row, Text, mcp_status_parts, size};
+use super::{
+    Action, Applies, Ink, Item, Opt, Part, Row, SETTINGS_WORDS, Text, mcp_status_parts, size,
+};
 use super::{McpStatus, tokens_short, wrap};
 
 fn rich() -> Theme {
@@ -28,6 +30,7 @@ fn plain(lines: &[StyledLine]) -> Vec<String> {
 fn ctx<'a>(theme: &'a Theme, mode: Mode<'a>, age: &'a dyn Fn(usize) -> i64) -> PageCtx<'a> {
     PageCtx {
         theme,
+        words: &SETTINGS_WORDS,
         editor: "",
         mode,
         sign_in: None,
@@ -202,6 +205,7 @@ fn the_body_has_the_head_the_directory_from_col_3_and_the_page_from_col_16() {
         crumbs: &crumbs,
         desc: "How the agent works.",
         rows: &rows,
+        top: None,
     };
     let out = plain(&view::body(&page, None, None, 100, 20, &c, true));
     assert_eq!(out[1], "   Settings  ›  General  ›  Machines  ›  gpu-1");
@@ -230,7 +234,7 @@ fn a_long_page_says_how_many_lines_are_above_and_below() {
     let lines: Vec<StyledLine> = (0..20)
         .map(|i| StyledLine::new(vec![Span::plain(format!("row {i}"))]))
         .collect();
-    let shown = plain(&view::windowed(&t, lines, 6, 10, 10));
+    let shown = plain(&view::windowed(&t, &SETTINGS_WORDS, lines, 6, 10, 10));
     assert_eq!(shown.first().map(String::as_str), Some("↑ 8 more"));
     assert_eq!(shown.last().map(String::as_str), Some("↓ 7 more"));
     assert_eq!(shown.len(), 6);
@@ -239,7 +243,7 @@ fn a_long_page_says_how_many_lines_are_above_and_below() {
 #[test]
 fn the_keys_follow_what_the_page_is_doing() {
     let keys = |m, c| {
-        hints::keys(m, c, false, "vim", false)
+        hints::keys(&SETTINGS_WORDS, m, c, false, "vim", false)
             .into_iter()
             .map(|(k, v)| format!("{k} {v}"))
             .collect::<Vec<_>>()
@@ -288,32 +292,42 @@ fn the_said_line_is_the_ask_a_failure_or_when_a_change_applies() {
             .flat_map(|e| plain(&Layout::lay(e, 80)))
             .collect::<Vec<_>>()
     };
-    let asking = hints::asking_line(Asking::Permission);
+    let asking = hints::asking_line(Asking::Permission, &SETTINGS_WORDS);
     assert_eq!(
-        text(hints::said(&t, None, Some(asking))),
+        text(hints::said(&t, &SETTINGS_WORDS, None, Some(asking))),
         [
             "",
             " ● The agent is asking for permission. esc goes back to answer it."
         ]
     );
     assert_eq!(
-        text(hints::said(&t, Some(Err("Could not save: no")), None)),
+        text(hints::said(
+            &t,
+            &SETTINGS_WORDS,
+            Some(Err("Could not save: no")),
+            None
+        )),
         ["", " ✗ Could not save: no"]
     );
     assert_eq!(
-        text(hints::said(&t, Some(Ok(Applies::Next.saved())), None)),
+        text(hints::said(
+            &t,
+            &SETTINGS_WORDS,
+            Some(Ok(Applies::Next.saved())),
+            None
+        )),
         [
             "",
             "   Saved. New sessions use it; this one keeps the old setting."
         ]
     );
-    let grown: String = hints::editing_row(&t, "API key", true, "")
+    let grown: String = hints::editing_row(&t, &SETTINGS_WORDS, "API key", true, "")
         .iter()
         .map(|s| s.text.as_ref())
         .collect();
     assert_eq!(grown, "API key  hidden as you type");
     assert_eq!(
-        hints::value_placeholder(true, true, ""),
+        hints::value_placeholder(&SETTINGS_WORDS, true, true, ""),
         "Type or paste the key"
     );
 }
@@ -354,7 +368,67 @@ fn rules_are_said_as_their_phrase_kind_and_meaning() {
         "the tool get_issue of github"
     );
     assert_eq!(
-        mcp_status_parts(McpStatus::Connected { tools: 1 })[1].text,
+        mcp_status_parts(McpStatus::Connected { tools: 1 }, &SETTINGS_WORDS)[1].text,
         " · 1 tool"
     );
+}
+
+/// 只读的段（tui-panels.md §4）：`Row::Lines` 原样画在窗格里、不能选；页按 `top` 滚，夹到最后一屏，截掉的边上写 `↑/↓ n more`；
+/// 窗格的宽是屏宽减去目录与两边、至多 84 列。
+#[test]
+fn read_only_lines_are_drawn_as_they_are_and_scroll_from_a_top() {
+    let t = rich();
+    let lines: Vec<StyledLine> = (0..30)
+        .map(|n| StyledLine::new(vec![Span::new(format!("line {n:02}"), Style::DEFAULT)]))
+        .collect();
+    let rows = [Row::Lines(&lines)];
+    assert!(!rows[0].selectable());
+    let age = settled;
+    let c = ctx(&t, Mode::Browse, &age);
+    let page = |top: Option<usize>| Page {
+        section: 0,
+        crumbs: &[],
+        desc: "",
+        rows: &rows,
+        top,
+    };
+    // 20 行高：头三行之后窗格有 17 行。
+    let at = |top| plain(&view::body(&page(top), None, None, 100, 20, &c, false));
+    let first = at(Some(0));
+    // 窗格从第 16 列起（目录之后）。
+    assert_eq!(first[3].find("line 00"), Some(16), "{first:#?}");
+    assert!(first[19].ends_with("↓ 14 more"), "{first:#?}");
+    let later = at(Some(5));
+    assert!(later[3].ends_with("↑ 5 more"), "{later:#?}");
+    assert!(later[4].ends_with("line 06"), "{later:#?}");
+    // 顶行超过最后一屏时夹住。
+    let last = at(Some(99));
+    assert!(last[19].ends_with("line 29"), "{last:#?}");
+    assert_eq!(view::pane_rows(20), 17);
+    assert_eq!(view::pane_width(100), 82);
+    assert_eq!(view::pane_width(200), 84);
+    assert_eq!(view::pane_width(70), 65);
+    assert_eq!(view::lead_rows("", 80), 0);
+    assert_eq!(view::lead_rows("A short note.", 80), 2);
+}
+
+/// 中文没有空格（tui-kit.md §4.5「语言」）：含宽字符的词按格折行，不从前面截；不含宽字符的长词（路径）照旧留结尾。
+#[test]
+fn wide_words_wrap_by_cells() {
+    let text = "代理每次请求都发给模型的内容，以及它占了上下文窗口的多少。";
+    let lines = wrap(text, 20);
+    assert!(lines.len() > 1, "{lines:?}");
+    assert!(
+        lines
+            .iter()
+            .all(|l| crate::render::width::string_width(l) <= 20),
+        "{lines:?}"
+    );
+    assert_eq!(lines.concat(), text);
+    // 混着英文：英文词不拆开，空格照旧。
+    let mixed = wrap("每个是一个 Markdown 文件，它的文字就是代理收到的。", 16);
+    assert!(mixed.iter().any(|l| l.contains("Markdown")), "{mixed:?}");
+    assert!(mixed.iter().all(|l| !l.contains('…')), "{mixed:?}");
+    // 路径照旧从前面截。
+    assert_eq!(wrap("/a/very/long/path/to/file.md", 10), ["…o/file.md"]);
 }

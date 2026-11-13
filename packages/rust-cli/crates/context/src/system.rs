@@ -14,7 +14,6 @@ use rust_cli_prompts::models;
 use rust_cli_prompts::texts::{self, render};
 
 use crate::analysis::PromptSection;
-use crate::config::{OutputStyle, Surface};
 use crate::render::{Bullet, bullets};
 use rust_cli_kernel_api::tool_names;
 
@@ -26,16 +25,23 @@ pub(crate) const BASH_TOOL: &str = tool_names::BASH;
 /// `<total_tokens>` 的预算（padded-countdown 模式的默认值）。
 pub(crate) const TOTAL_TOKENS_BUDGET: u64 = 15_000_000;
 
-/// 组装 system prompt 所需的事实。
-pub(crate) struct PromptFacts<'a> {
-    pub surface: Surface,
+/// 静态段（`scope: global`，跨会话共用的前缀）的全部输入（context.md §15.10，F9）：只有闭集的开关，类型上拿不到 custom、追加、
+/// 记忆目录、工具名这些随会话或外来的文字。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StaticFacts {
     /// 模型接受对话中间的 system 消息（生效配置，答不出时按卡片回退：[`facts_system_turns`]，model.md §11）。
     pub system_turns: bool,
+}
+
+/// 组装 system prompt 所需的事实。只由 [`crate::PromptAssembler::prompt_facts`] 构造（发请求与 `/context` 共用，F8）。
+pub(crate) struct PromptFacts<'a> {
+    pub statics: StaticFacts,
+    /// 会话钉住的 `!` 提示（`SystemPin.shell_escape`，context.md §15.5）：前端认 `!` 开头的 bash 模式。
+    pub shell_escape: bool,
     pub tool_names: &'a [String],
     /// 这一步有可宣布的 skill。
     pub has_skills: bool,
     pub memory_dir: Option<&'a str>,
-    pub output_style: Option<&'a OutputStyle>,
     /// `--system-prompt` 的文字（cli-args.md §4）：有它时缺省段落不出现。
     pub custom: Option<&'a str>,
     /// `--append-system-prompt` 的文字。
@@ -71,17 +77,12 @@ fn reminders(system_turns: bool) -> &'static str {
     }
 }
 
-/// 静态段：所有会话共用、可跨会话缓存（`scope: global`）。
-fn lean_body(facts: &PromptFacts<'_>) -> String {
-    let intro = if facts.output_style.is_some() {
-        texts::intro_output_style()
-    } else {
-        texts::intro()
-    };
+/// 静态段：所有会话共用、可跨会话缓存（`scope: global`）。输出风格的 intro 变体随半成品删掉（context.md §15.10），输出风格整体做时再加。
+fn lean_body(facts: StaticFacts) -> String {
     render(
         texts::lean_body(),
         &[
-            ("intro", intro),
+            ("intro", texts::intro()),
             ("security", texts::security()),
             ("reminders", reminders(facts.system_turns)),
         ],
@@ -91,7 +92,7 @@ fn lean_body(facts: &PromptFacts<'_>) -> String {
 /// `# Session-specific guidance`（lean 时不提 Agent 工具的用法）。
 fn guidance(facts: &PromptFacts<'_>) -> Option<String> {
     let mut lines = Vec::new();
-    if facts.surface == Surface::Interactive {
+    if facts.shell_escape {
         lines.push(Bullet::Line(texts::guidance_shell().to_owned()));
     }
     if facts.has_skills && facts.tool_names.iter().any(|name| name == SKILL_TOOL) {
@@ -142,7 +143,10 @@ pub(crate) fn sections(facts: &PromptFacts<'_>) -> Vec<PromptSection> {
     let mut sections = match facts.custom {
         Some(custom) => vec![PromptSection::new("Custom prompt", custom.to_owned())],
         None => {
-            let mut sections = vec![PromptSection::new("Core instructions", lean_body(facts))];
+            let mut sections = vec![PromptSection::new(
+                "Core instructions",
+                lean_body(facts.statics),
+            )];
             sections.extend(session_sections(facts));
             sections
         }
@@ -188,7 +192,7 @@ pub(crate) fn system_blocks(facts: &PromptFacts<'_>) -> Vec<SystemBlock> {
             cache_control: None,
         },
         SystemBlock {
-            text: lean_body(facts),
+            text: lean_body(facts.statics),
             cache_control: cache(Some("global")),
         },
         SystemBlock {

@@ -172,3 +172,49 @@ fn writer_notices_use_the_same_shape() {
     assert_eq!(line["module"], module_path!().trim_end_matches("::tests"));
     assert_eq!(line["context"]["dropped"], 3);
 }
+
+/// 依赖库的日志按本工程的规则收住（logging.md §3）：rmcp 的 info（连接的生命周期）与 warn（回 `-32601` 这类正常情况）
+/// 当作 debug，发布构建的缺省级别（info）下不写出；error 照原级别写。别的 target 不受影响。
+#[test]
+fn library_lifecycle_lines_are_written_as_debug() {
+    let emit = || {
+        tracing::info!(target: "rmcp::service", "Service initialized as client");
+        tracing::warn!(target: "rmcp::service", "response error");
+        tracing::error!(target: "rmcp::service", "send request task encounter a tokio join error");
+        tracing::info!(target: "rmcpx", "not the library");
+        tracing::info!("our own lifecycle line");
+    };
+    let messages = |lines: Vec<Value>| -> Vec<(String, String)> {
+        lines
+            .iter()
+            .map(|line| {
+                (
+                    line["level"].as_str().unwrap().to_owned(),
+                    line["message"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+    let (release, _) = capture(LevelFilter::INFO, 8, emit);
+    assert_eq!(
+        messages(release),
+        [
+            ("error", "send request task encounter a tokio join error"),
+            ("info", "not the library"),
+            ("info", "our own lifecycle line"),
+        ]
+        .map(|(level, message)| (level.to_owned(), message.to_owned()))
+    );
+    let (development, _) = capture(LevelFilter::DEBUG, 8, emit);
+    assert_eq!(
+        messages(development),
+        [
+            ("debug", "Service initialized as client"),
+            ("debug", "response error"),
+            ("error", "send request task encounter a tokio join error"),
+            ("info", "not the library"),
+            ("info", "our own lifecycle line"),
+        ]
+        .map(|(level, message)| (level.to_owned(), message.to_owned()))
+    );
+}

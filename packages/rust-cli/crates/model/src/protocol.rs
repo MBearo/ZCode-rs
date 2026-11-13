@@ -10,6 +10,7 @@ use rust_cli_kernel_api::model::{ModelError, ModelEvent, ModelRequest};
 use rust_cli_kernel_api::provider::{Credential, ModelEndpoint, WireProtocol};
 use rust_cli_net::sse::SseEvent;
 use rust_cli_net::{HeaderValue, HttpRequest};
+use serde_json::Value;
 
 use crate::anthropic::Anthropic;
 use crate::errors::{Vendor, Verdict};
@@ -32,6 +33,12 @@ pub(crate) trait Protocol: Send + Sync {
 
     /// 这次响应流的解码器。`vendor`：错误块与结束原因先经这个厂商的分类器（provider-errors.md §2.2，修复线 F113）。
     fn decoder(&self, vendor: Vendor) -> Box<dyn StreamDecoder>;
+
+    /// G（provider-errors.md §3.6）：已编码的流式请求改写成非流式请求。请求体不是 JSON 对象时为 None（不改非流式）。
+    fn unstreamed(&self, request: &HttpRequest) -> Option<HttpRequest>;
+
+    /// 非流式回复的正文（已解析）换成同一次流式响应会产生的 SSE 文本，交给 [`Self::decoder`] 的解码器。
+    fn replay(&self, response: Value) -> String;
 }
 
 pub(crate) trait StreamDecoder: Send {

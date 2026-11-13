@@ -126,6 +126,7 @@ impl App {
     pub(super) fn find_key(&mut self, key: KeyEvent) -> Option<Action> {
         let ctrl = keyboard::ctrl(&key);
         let typed = keyboard::is_plain_text(&key);
+        let word_kill = keyboard::word_kill(&key);
         let page = self.page_rows();
         let find = self.port.find.as_mut()?;
         let swallow = std::mem::take(&mut find.swallow_slash);
@@ -134,6 +135,13 @@ impl App {
             KeyCode::Down => find.step(1),
             KeyCode::Char('p') if ctrl => find.step(-1),
             KeyCode::Char('n') if ctrl => find.step(1),
+            // 按词删除（tui-input.md §5）：以前 ctrl / alt 加 ⌫ 只删一个字素。查询空了时 ctrl / alt 加 ⌫ 落到下面，同 ⌫
+            // 退出；查询只在末尾编辑，删后一个词什么都不做。
+            _ if word_kill == Some(keyboard::WordKill::Left) && !find.query.is_empty() => {
+                crate::ui::line_edit::kill_word(&mut find.query);
+                find.pick.nearest = true;
+            }
+            _ if word_kill.is_some() && key.code != KeyCode::Backspace => {}
             KeyCode::Backspace if !find.query.is_empty() => {
                 crate::ui::line_edit::backspace(&mut find.query);
                 find.pick.nearest = true;

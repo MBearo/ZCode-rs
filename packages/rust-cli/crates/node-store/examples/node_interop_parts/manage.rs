@@ -16,18 +16,21 @@ pub(super) async fn write(dir: &str) -> Result<()> {
     ] {
         let id = ids().session();
         store
-            .create(SessionMeta {
-                id: id.clone(),
-                kind: SessionKind::Interactive,
-                parent: None,
-                workspace: WorkspaceRef {
-                    environment: EnvironmentId::new(LOCAL_ENVIRONMENT),
-                    root: EnvPath::new(root),
+            .create(
+                SessionMeta {
+                    id: id.clone(),
+                    kind: SessionKind::Interactive,
+                    parent: None,
+                    workspace: WorkspaceRef {
+                        environment: EnvironmentId::new(LOCAL_ENVIRONMENT),
+                        root: EnvPath::new(root),
+                    },
+                    title: String::new(),
+                    trace: TraceId::new(id.as_str()),
+                    created_at_ms: now_ms(),
                 },
-                title: String::new(),
-                trace: TraceId::new(id.as_str()),
-                created_at_ms: now_ms(),
-            })
+                crate::empty(),
+            )
             .await?;
         store
             .commit(&id, batch(None, vec![user(&message_id(), prompt)]))

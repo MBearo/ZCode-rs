@@ -56,7 +56,7 @@ async fn ten_rounds_without_task_tools_bring_the_reminder() {
         .env("ZCODE_MODEL_BASE_URL", &fixture.url)
         .env("ZCODE_API_KEY", "test-key")
         .env("ZCODE_MODEL", GLM_5)
-        // 有卡片形状的模型（GLM 按 opus）缺省不开任务工具（agents.md §7.1），这里显式打开。
+        // 有卡片内核行为的模型（GLM 借 opus 的）缺省不开任务工具（agents.md §7.1），这里显式打开。
         .env("ZCODE_ENABLE_TODO_TOOLS", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

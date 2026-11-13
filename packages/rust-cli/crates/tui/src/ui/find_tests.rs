@@ -220,3 +220,25 @@ fn clearing_the_session_ends_the_search() {
     app.reset();
     assert!(app.port.find.is_none() && app.port.restore_bottom.is_none());
 }
+
+/// 按词删除（tui-input.md §5）：修前 ctrl / alt 加 ⌫ 只删一个字素。查询空了时 ctrl / alt 加 ⌫ 同 ⌫ 退出；ctrl+w 与删后一个
+/// 词什么都不做。
+#[test]
+fn ctrl_backspace_kills_a_word_and_leaves_like_backspace_when_empty() {
+    let word = |app: &mut App, code: KeyCode, modifiers: KeyModifiers| {
+        app.on_key(KeyEvent::new(code, modifiers), Instant::now())
+    };
+    let mut app = app_with("//panic at main");
+    word(&mut app, KeyCode::Backspace, KeyModifiers::CONTROL);
+    assert_eq!(query(&app), Some("panic at "));
+    word(&mut app, KeyCode::Delete, KeyModifiers::CONTROL);
+    word(&mut app, KeyCode::Char('d'), KeyModifiers::ALT);
+    assert_eq!(query(&app), Some("panic at "));
+    word(&mut app, KeyCode::Backspace, KeyModifiers::ALT);
+    ctrl(&mut app, 'w');
+    assert_eq!(query(&app), Some(""));
+    ctrl(&mut app, 'w');
+    assert_eq!(query(&app), Some(""));
+    word(&mut app, KeyCode::Backspace, KeyModifiers::CONTROL);
+    assert!(app.port.find.is_none());
+}

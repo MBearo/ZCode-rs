@@ -2,7 +2,9 @@
 
 use rust_cli_kernel_api::message::StopReason;
 use rust_cli_kernel_api::model::ModelError;
-use rust_cli_net::NetError;
+use rust_cli_kernel_api::provider::WireProtocol;
+use rust_cli_net::{NetError, ResponseHeaders};
+use std::time::SystemTime;
 
 use super::*;
 
@@ -61,4 +63,27 @@ fn stream_violations_keep_the_protocol_shape() {
     );
     assert_eq!(Verdict::truncated().class, Class::Truncated);
     assert_eq!(Verdict::malformed("x").class, Class::Malformed);
+}
+
+/// 智谱的端点上表外的业务码也照原样带上（model.md §5.2）：分类仍由协议层定（400 是参数错误），码给执行覆盖的退回规则判。
+#[test]
+fn a_zhipu_code_outside_the_table_is_kept() {
+    let body = r#"{"error":{"code":"3402","message":"highspeed card is invalid"}}"#;
+    let verdict = classify_response(
+        Vendor::Zhipu,
+        WireProtocol::AnthropicMessages,
+        (400, &ResponseHeaders::default()),
+        body,
+        SystemTime::UNIX_EPOCH,
+    );
+    assert_eq!(verdict.class, Class::InvalidRequest);
+    assert_eq!(verdict.code.as_deref(), Some("3402"));
+    let generic = classify_response(
+        Vendor::Generic,
+        WireProtocol::AnthropicMessages,
+        (400, &ResponseHeaders::default()),
+        body,
+        SystemTime::UNIX_EPOCH,
+    );
+    assert_eq!(generic.code, None);
 }

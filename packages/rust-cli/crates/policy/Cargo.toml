@@ -22,6 +22,8 @@ rust-cli-base.workspace = true
 rust-cli-kernel-api.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+# 自动语义下的快速放行与到上限（auto-classifier.md §16.2）。
+tracing.workspace = true
 # WebFetch 预批准域名的 URL 解析（WHATWG URL 规则）。
 url.workspace = true
 

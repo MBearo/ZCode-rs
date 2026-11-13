@@ -88,11 +88,15 @@ async fn a_text_turn_ends_with_one_turn_fact() {
     built.session.send(submit("c1", "hi")).await;
     until(&mut events, finished).await;
     let facts = built.store.facts(&SessionId::new("sess_1"));
+    // 回合结束的一批：回合的计量，与带着结局再写的回合记录（session-lifecycle.md §10.17）。
     assert!(matches!(
-        facts.last(),
-        Some(Fact::TurnEnded {
-            status: CallStatus::Completed
-        })
+        &facts[facts.len() - 2..],
+        [
+            Fact::TurnEnded {
+                status: CallStatus::Completed
+            },
+            Fact::Entry { .. }
+        ]
     ));
 }
 
@@ -158,6 +162,54 @@ async fn completed_main_requests_report_their_output_speed() {
         })
         .collect();
     assert_eq!(firsts, [None, Some(0)]);
+}
+
+/// 每个计量落了库的模型请求，actor 都发一次 `ModelCalled`（session-lifecycle.md §10.44）：带同一份计量（含只在内存的首个内容时刻），
+/// v5 的开发者面板据它记请求。旧代码没有这个事件。
+#[tokio::test]
+async fn stored_model_calls_are_reported_with_their_metering() {
+    use rust_cli_kernel_api::session_api::KernelEvent;
+
+    let model = Arc::new(ScriptedModel::new(vec![
+        with_output(tool_use_response("toolu_1", "Echo", &json!({})), 7),
+        with_output(text_response(&["done"]), 3),
+    ]));
+    let mut setup = Setup::new(model);
+    setup.tools = vec![Arc::new(FakeTool::new("Echo", true, "ok"))];
+    let built = setup.build().await;
+    let mut events = built.session.subscribe(None);
+    built.session.send(submit("c1", "hi")).await;
+    let seen = until(&mut events, finished).await;
+    let reported: Vec<_> = seen
+        .iter()
+        .filter_map(|event| match event {
+            KernelEvent::ModelCalled { call } => Some(call.clone()),
+            _ => None,
+        })
+        .collect();
+    let stored: Vec<_> = built
+        .store
+        .facts(&SessionId::new("sess_1"))
+        .into_iter()
+        .filter_map(|fact| match fact {
+            Fact::ModelCalled { call } => Some(call),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reported.len(), 2, "{seen:?}");
+    let ids = |calls: &[rust_cli_kernel_api::metering::ModelCall]| {
+        calls
+            .iter()
+            .map(|call| (call.message.clone(), call.usage))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&reported), ids(&stored));
+    assert!(
+        reported
+            .iter()
+            .all(|call| call.first_content_at_ms == Some(0)),
+        "{reported:?}"
+    );
 }
 
 /// 只有完成的主回合请求更新速度：中断、失败、子代理、旁路与压缩请求都不更新。

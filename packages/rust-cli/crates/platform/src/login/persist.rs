@@ -63,7 +63,7 @@ pub(crate) async fn save_login(
             }
             for (key, value) in writes {
                 match value {
-                    Some(value) => credentials.set(key, value)?,
+                    Some(value) => credentials.set(key, value),
                     None => credentials.remove(key),
                 }
             }
@@ -82,9 +82,10 @@ pub(crate) async fn save_manual(
     let provider = &provider.provider;
     store
         .mutate(|credentials| {
-            credentials.set(&account::identity_key(provider), identity)?;
-            credentials.set(&account::source_key(provider), "manual")?;
-            credentials.set(&account::manual_key(provider, identity), key)
+            credentials.set(&account::identity_key(provider), identity);
+            credentials.set(&account::source_key(provider), "manual");
+            credentials.set(&account::manual_key(provider, identity), key);
+            Ok(())
         })
         .await
 }

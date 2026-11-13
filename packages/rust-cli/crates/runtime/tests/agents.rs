@@ -101,6 +101,7 @@ mod agents {
                     fork_subagent: Some(false),
                     ..Default::default()
                 },
+                additional_directories: Vec::new(),
             },
         );
         let id = kernel
@@ -110,6 +111,9 @@ mod agents {
                 selection: selection(),
                 mode: PermissionMode::DontAsk,
                 plan: false,
+                persistence: rust_cli_kernel_api::session_api::Persistence::Immediate,
+                additional_directories: Vec::new(),
+                preferences: Default::default(),
             })
             .await
             .unwrap();
@@ -120,8 +124,9 @@ mod agents {
                 id: CommandId::new("c1"),
                 command: Command::Submit {
                     text: "Run the scripted agent checks.".to_owned(),
-                    attachments: Vec::new(),
+                    extras: Default::default(),
                     delivery: Delivery::Queue,
+                    target: None,
                 },
             })
             .await;
@@ -318,6 +323,6 @@ mod agents {
             "{last}"
         );
         let view = session.view().await.unwrap();
-        assert!(!view.running && view.background.is_empty());
+        assert!(view.running.is_none() && view.background.is_empty());
     }
 }

@@ -181,6 +181,7 @@ async fn inspect_workspace(context: &TrustContext<'_>, options: &Options) -> Wor
         flag: None,
         // `zcode hooks trust` 只看本机的项目。
         project_is_local: true,
+        shared_process: false,
     };
     let files = read_files(&inputs).await;
     let mut warnings = Vec::new();
@@ -201,7 +202,7 @@ async fn inspect_workspace(context: &TrustContext<'_>, options: &Options) -> Wor
 #[path = "hooks_trust_status.rs"]
 mod status;
 
-pub(crate) use status::run;
+pub(crate) use status::{pretrust, run};
 
 #[cfg(test)]
 #[path = "hooks_trust_tests.rs"]

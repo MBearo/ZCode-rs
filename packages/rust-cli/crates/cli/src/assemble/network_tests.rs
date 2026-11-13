@@ -178,22 +178,32 @@ async fn the_agent_file_replaces_the_roots() {
     let network = network_in(&files, &[("ZCODE_AGENT_CA_CERT", "ca.pem")])
         .await
         .unwrap();
-    assert!(matches!(&network.policy.roots, TrustRoots::Only(bundle) if bundle.len() == 1));
+    assert!(
+        matches!(&network.policy.unwrap().roots, TrustRoots::Only(bundle) if bundle.len() == 1)
+    );
     assert!(network.warnings.is_empty());
     // 没有可用证书：照常，HTTPS 在证书校验时失败（Node 相同），不写 stderr。
     let network = network_in(&files, &[("ZCODE_AGENT_CA_CERT", "junk.pem")])
         .await
         .unwrap();
-    assert!(matches!(&network.policy.roots, TrustRoots::Only(bundle) if bundle.is_empty()));
+    assert!(
+        matches!(&network.policy.unwrap().roots, TrustRoots::Only(bundle) if bundle.is_empty())
+    );
     assert!(network.warnings.is_empty());
-    // 读不出：报错（config.md D14）。
-    let error = network_in(&files, &[("ZCODE_AGENT_CA_CERT", "missing.pem")])
+    // 读不出：没有策略，交给入口（config.md §2.4.1）：终端里启动退出的文字写变量名（D14），App 每个请求报的文字写「CA 证书文件」。
+    let unreadable = network_in(&files, &[("ZCODE_AGENT_CA_CERT", "missing.pem")])
         .await
+        .unwrap()
+        .policy
         .err()
         .unwrap();
     assert_eq!(
-        error.to_string(),
+        unreadable.startup_error(),
         "ZCODE_AGENT_CA_CERT: cannot read missing.pem: No such file or directory"
+    );
+    assert_eq!(
+        unreadable.request_error(),
+        "cannot read the CA certificate file missing.pem: No such file or directory"
     );
 }
 
@@ -208,7 +218,9 @@ async fn an_unusable_extra_file_is_a_warning() {
     let network = network_in(&files, &[("NODE_EXTRA_CA_CERTS", "ca.pem")])
         .await
         .unwrap();
-    assert!(matches!(&network.policy.roots, TrustRoots::Extra(bundle) if bundle.len() == 1));
+    assert!(
+        matches!(&network.policy.unwrap().roots, TrustRoots::Extra(bundle) if bundle.len() == 1)
+    );
     assert!(network.warnings.is_empty());
     let cases = [
         (
@@ -224,14 +236,20 @@ async fn an_unusable_extra_file_is_a_warning() {
         let network = network_in(&files, &[("NODE_EXTRA_CA_CERTS", file)])
             .await
             .unwrap();
-        assert_eq!(network.policy.roots, TrustRoots::Platform, "{file}");
+        assert_eq!(
+            network.policy.unwrap().roots,
+            TrustRoots::Platform,
+            "{file}"
+        );
         assert_eq!(network.warnings, vec![warning.to_owned()]);
     }
     // 坏块之前的证书照用，同时写警告。
     let network = network_in(&files, &[("NODE_EXTRA_CA_CERTS", "half.pem")])
         .await
         .unwrap();
-    assert!(matches!(&network.policy.roots, TrustRoots::Extra(bundle) if bundle.len() == 1));
+    assert!(
+        matches!(&network.policy.unwrap().roots, TrustRoots::Extra(bundle) if bundle.len() == 1)
+    );
     assert_eq!(
         network.warnings,
         vec!["warn: ignoring extra certs from half.pem, load failed: invalid certificate\n"]
@@ -249,15 +267,10 @@ async fn the_policy_carries_all_three_parts() {
     )
     .await
     .unwrap();
-    assert_eq!(
-        network.policy.proxy.as_deref(),
-        Some("http://proxy.example:3128/")
-    );
-    assert_eq!(
-        network.policy.no_proxy,
-        NoProxy::Standard("localhost".to_owned())
-    );
-    assert_eq!(network.policy.roots, TrustRoots::Platform);
+    let policy = network.policy.unwrap();
+    assert_eq!(policy.proxy.as_deref(), Some("http://proxy.example:3128/"));
+    assert_eq!(policy.no_proxy, NoProxy::Standard("localhost".to_owned()));
+    assert_eq!(policy.roots, TrustRoots::Platform);
     let error = network_in(&[], &[("HTTPS_PROXY", "proxy.example.com:8080")])
         .await
         .err()

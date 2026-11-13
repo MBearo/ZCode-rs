@@ -14,7 +14,7 @@ use rust_cli_kernel_api::testing::TokioClock;
 
 use crate::clock_tests::clock;
 use crate::mcp::config::McpSettings;
-use crate::mcp::{McpScope, McpServer};
+use crate::mcp::{McpManager, McpScope, McpServer};
 use crate::test_support::{FakeMcp, held, server, tool_context, workspace};
 
 fn config(name: &str) -> McpServer {
@@ -57,7 +57,8 @@ fn rig(fake: FakeMcp, servers: &[&str]) -> Rig {
 }
 
 async fn call(rig: &Rig, input: serde_json::Value) -> (ToolOutput, u64) {
-    let tool = WaitForMcpServers::new(Arc::downgrade(&rig.manager));
+    let connections: Arc<dyn McpConnections> = rig.manager.clone();
+    let tool = WaitForMcpServers::new(Arc::downgrade(&connections));
     let context = tool_context(
         Arc::new(MemoryEnvironment::new(crate::test_support::facts())),
         PermissionMode::Default,
@@ -81,7 +82,7 @@ fn ready() -> Arc<crate::test_support::Handler> {
 
 #[test]
 fn the_definition_comes_from_the_prompt_data() {
-    let tool = WaitForMcpServers::new(std::sync::Weak::new());
+    let tool = WaitForMcpServers::new(std::sync::Weak::<McpManager>::new());
     let prompt = PromptContext {
         tool_names: Vec::new(),
         mode: PermissionMode::Default,
@@ -181,4 +182,20 @@ async fn disabled_servers_are_not_ready() {
     // 什么都没有要等的：ready。
     let (output, _) = call(&rig, json!({})).await;
     assert_eq!(text(&output), "ready: true");
+}
+
+/// MCP-OAUTH（ext.md §3.12.7）：要授权的服务器不等、不算 ready，单独一行。
+#[tokio::test(start_paused = true)]
+async fn servers_that_need_authorization_are_listed_and_not_ready() {
+    let fake = FakeMcp::default().with("docs", ready());
+    fake.require_auth("docs", None);
+    let rig = rig(fake, &["docs"]);
+    rig.manager.wait_ready().await;
+    let (output, waited) = call(&rig, json!({"servers": ["docs"]})).await;
+    assert_eq!(waited, 0);
+    assert!(output.is_error);
+    assert_eq!(
+        text(&output),
+        "ready: false\nNeeds authentication (ask the user to run /mcp): docs"
+    );
 }

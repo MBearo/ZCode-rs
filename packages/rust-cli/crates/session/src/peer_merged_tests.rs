@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use rust_cli_kernel_api::ids::{MessageId, OwnerEpoch, SessionId};
+use rust_cli_kernel_api::ids::{MessageId, SessionId};
 use rust_cli_kernel_api::message::{
     AssistantMessage, CompactBoundary, CompactTrigger, ContentBlock, Message, StopReason,
     SystemMessage, UserMessage, UserOrigin,
@@ -134,13 +134,15 @@ fn sent(model: &ScriptedModel, needle: &str) -> bool {
 
 async fn stored() -> Arc<MemoryStore> {
     let store = Arc::new(MemoryStore::default());
-    store.create(meta()).await.unwrap();
+    store
+        .create(meta(), rust_cli_kernel_api::testing::no_facts())
+        .await
+        .unwrap();
     store
 }
 
 async fn seed(store: &MemoryStore, facts: Vec<Fact>) {
     let batch = FactBatch {
-        owner_epoch: OwnerEpoch::LOCAL,
         command: None,
         facts,
         turn: None,
@@ -226,7 +228,7 @@ async fn answer_after_reopen(built: &Built, text: &str) -> SessionView {
         let answered = user_texts(&view.messages)
             .iter()
             .any(|(_, said)| said == text);
-        if answered && !view.running && view.queue.is_empty() {
+        if answered && view.running.is_none() && view.queue.is_empty() {
             return view;
         }
     }

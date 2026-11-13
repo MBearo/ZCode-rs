@@ -2,6 +2,7 @@
 
 use rust_cli_hooks::HooksConfig;
 use rust_cli_kernel_api::permission::PermissionRules;
+use rust_cli_kernel_api::session_prompt::SessionPrompt;
 use rust_cli_session::TitleModel;
 
 use crate::LocalKernel;
@@ -12,6 +13,13 @@ impl LocalKernel {
     #[must_use]
     pub fn with_titles(mut self, titles: TitleModel) -> Self {
         self.titles = Some(titles);
+        self
+    }
+
+    /// 新会话钉的模型可见输入（docs/specs/rust-cli/context.md §15.3、§15.5）：入口按命令行与前端能力组装。在建会话之前调用。
+    #[must_use]
+    pub fn with_prompt(mut self, prompt: SessionPrompt) -> Self {
+        self.prompt = std::sync::Arc::new(prompt);
         self
     }
 

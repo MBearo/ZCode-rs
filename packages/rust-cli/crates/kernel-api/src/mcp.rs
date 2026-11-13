@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::env::WorkspaceRef;
+pub use crate::mcp_auth::{McpAuthTarget, McpOAuth};
 
 /// 一个服务器的传输配置（stdio / sse / http 三种）。
 /// 本机的服务器：`${VAR}` 已由入口层按来源的规则处理（`--mcp-config` 展开，配置文件原样）。绑定到远端机器的
@@ -36,11 +37,17 @@ pub enum McpTransportConfig {
         url: String,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         headers: BTreeMap<String, String>,
+        /// 用 OAuth 时的配置（docs/specs/rust-cli/ext.md §3.12.1）；None 是不用（配置了 `Authorization` 头、`client_credentials`、
+        /// 执行器那一侧）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        oauth: Option<McpOAuth>,
     },
     Http {
         url: String,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         headers: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        oauth: Option<McpOAuth>,
     },
 }
 
@@ -55,17 +62,53 @@ impl McpTransportConfig {
         }
     }
 
+    /// SSE 服务器：没有 `Authorization` 头时用缺省的 OAuth（ext.md §3.12.1；判定只在这里与 [`Self::with_oauth`]）。
     pub fn sse(url: impl Into<String>, headers: BTreeMap<String, String>) -> Self {
+        let oauth = McpOAuth::applies_to(headers.keys()).then(McpOAuth::default);
         Self::Sse {
             url: url.into(),
             headers,
+            oauth,
         }
     }
 
+    /// streamable HTTP 服务器：OAuth 同 [`Self::sse`]。
     pub fn http(url: impl Into<String>, headers: BTreeMap<String, String>) -> Self {
+        let oauth = McpOAuth::applies_to(headers.keys()).then(McpOAuth::default);
         Self::Http {
             url: url.into(),
             headers,
+            oauth,
+        }
+    }
+
+    /// 换成配置写的 OAuth（None：不用，例如 `client_credentials`）；配置了 `Authorization` 头时仍不用。stdio 不变。
+    #[must_use]
+    pub fn with_oauth(mut self, configured: Option<McpOAuth>) -> Self {
+        if let Self::Sse { headers, oauth, .. } | Self::Http { headers, oauth, .. } = &mut self {
+            *oauth = configured.filter(|_| McpOAuth::applies_to(headers.keys()));
+        }
+        self
+    }
+
+    /// 用 OAuth 时这个服务器的授权目标（ext.md §3.12.1）。
+    pub fn auth_target(&self, server: &str) -> Option<McpAuthTarget> {
+        match self {
+            Self::Sse {
+                url,
+                oauth: Some(oauth),
+                ..
+            }
+            | Self::Http {
+                url,
+                oauth: Some(oauth),
+                ..
+            } => Some(McpAuthTarget {
+                server: server.to_owned(),
+                url: url.clone(),
+                oauth: oauth.clone(),
+            }),
+            _ => None,
         }
     }
 }
@@ -92,12 +135,19 @@ impl McpConnectionId {
     }
 }
 
-/// 连接上的事件：收到的一条 JSON-RPC 消息，或连接已关闭（之后不再有事件）。
+/// 连接上的事件：收到的一条 JSON-RPC 消息，一个请求的回复不会来了，或连接已关闭（之后不再有事件）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum McpTransportEvent {
     Message {
         message: Value,
+    },
+    /// 这条连接上不会再有请求 `id`（发出的 JSON-RPC 请求 ID，原样）的回复，连接照常：传输明确知道它的流断了、续不上，
+    /// 或 POST 的响应里没有回复（streamable HTTP，docs/specs/rust-cli/ext.md §3.10.6 的“续不上时”与“POST 的响应里没有
+    /// 回复”）。等它的请求立即以 `reason` 失败。
+    ReplyLost {
+        id: Value,
+        reason: String,
     },
     Closed {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -121,6 +171,13 @@ pub enum McpError {
     Io { message: String },
     #[error("not implemented: {what}")]
     Unsupported { what: String },
+    /// 服务器要（重新）授权（OAuth，ext.md §3.12.3）：401 且令牌换不了，或 403 要更多权限（`scope` 是它要的）。
+    #[error("{message}")]
+    AuthRequired {
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+    },
 }
 
 /// MCP 传输。实现方保证：一条连接的事件按到达顺序送出；`events` 只能取一次（取走缓冲的事件与之后的
@@ -171,6 +228,14 @@ impl McpTransport for NoMcpTransport {
     async fn close(&self, _connection: &McpConnectionId) -> Result<(), McpError> {
         Ok(())
     }
+}
+
+/// 工作区声明的 MCP 服务器的准入（App 形态的工作区 MCP 信任，docs/specs/rust-cli/ext.md §3.1 与 18-mcp-trust.md §12.4）：ext 的连接任务连一个
+/// 项目级服务器之前问一次，连接任务之后的重连沿用这次结论。实现按将要执行的那份声明（组装时的快照）的 digest 查现在的信任记录；
+/// 记录读不出时不准入（fail closed）。只有 App 的组装注入它；TUI 与 `-p` 没有，项目级服务器照常连（18 §10 审定第 4 条）。
+#[async_trait]
+pub trait McpAdmission: Send + Sync {
+    async fn admits(&self, server: &str) -> bool;
 }
 
 /// MCP 工具的来源（服务器信息与 `alwaysLoad`）：延迟加载与规则匹配用。

@@ -7,12 +7,14 @@ use std::sync::Arc;
 
 use rust_cli_agents::{AgentCatalog, Agents, AgentsConfig, AgentsPorts, TaskTools};
 use rust_cli_base::Spawner;
+use rust_cli_classifier::Classifier;
 use rust_cli_compact::{CompactConfig, CompactPorts, Compaction, DenyTools, Disabled};
 use rust_cli_context::{ContextConfig, ContextPorts, PromptAssembler};
 use rust_cli_ext::{Ext, ExtPorts};
 use rust_cli_hooks::{HookEngine, HookPorts};
 use rust_cli_kernel_api::agents::TaskListStore;
 use rust_cli_kernel_api::env::Operations;
+use rust_cli_kernel_api::frontend_prompt::FrontendPrompt;
 use rust_cli_kernel_api::orchestration::{Compactor, ToolRegistry};
 use rust_cli_kernel_api::peers::ModeClass;
 use rust_cli_kernel_api::tool::ReadFileStates;
@@ -51,9 +53,14 @@ impl SurfaceTraits {
 
 /// 会话侧 hooks 与回退事务的执行环境实例：hook 命令在主 env 上跑，与工具共用同一个实例（`operations` 的 generation）。配置快照由入口层
 /// 组装后经 `HookEngine::replace` 交进来（hooks.md §2.2）。
-pub(crate) fn hooks(ports: &Ports, operations: &Operations) -> Arc<HookEngine> {
+/// `plugins` 是这套内核的插件 hooks（ext.md §4.0：构造时一次给）。
+pub(crate) fn hooks(
+    ports: &Ports,
+    operations: &Operations,
+    plugins: Vec<rust_cli_hooks::PluginHooks>,
+) -> Arc<HookEngine> {
     let machine = ports.environments.primary_machine();
-    Arc::new(HookEngine::new(HookPorts {
+    let engine = HookEngine::new(HookPorts {
         commands: machine.commands().clone(),
         shell: machine.shell().clone(),
         ids: ports.ids.clone(),
@@ -62,16 +69,35 @@ pub(crate) fn hooks(ports: &Ports, operations: &Operations) -> Arc<HookEngine> {
         operations: operations.clone(),
         // 大输出与工具结果落在同一个存储（hooks.md §4.5，修复线 F15）。
         artifacts: ports.artifacts.clone(),
-    }))
+        // 每个 hook 开始与结束的时刻（hooks.md §14.2）：与会话 actor 同一个时钟
+        clock: ports.clock.clone(),
+    });
+    Arc::new(engine.with_plugins(plugins))
 }
 
 /// 一个判决链实例：工具注册（Edit / Write 的先读规则）与执行管线共用，会话内“总是允许”的规则因此对两边都生效。规则
-/// 快照由入口层接入配置后替换；“总是允许”落库后从会话存储读回 LocalSettings 层（shell-permissions.md §5）。
-pub(crate) fn gate(ports: &Ports) -> Arc<PolicyGate> {
-    Arc::new(
-        PolicyGate::default()
-            .with_local_rules(Arc::new(permissions::StoredRules(ports.store.clone()))),
-    )
+/// 快照由入口层接入配置后替换；“总是允许”落库后从会话存储读回 LocalSettings 层（shell-permissions.md §5）。会话规则
+/// 什么时候读由入口给的策略定（`SessionRulesRead`）：别的进程随时可能改它时，判决前现读（deployment.md §9）。自动语义下
+/// 交判的分类器在这里注入（auto-classifier.md §16.9）：经模型端口发请求，会话的视图给不出主模型时用内核的缺省模型。
+pub(crate) fn gate(
+    ports: &Ports,
+    defaults: &Defaults,
+    session_rules: rust_cli_kernel_api::session_policy::SessionRulesRead,
+) -> Arc<PolicyGate> {
+    use rust_cli_kernel_api::session_policy::SessionRulesRead;
+    let classifier = Classifier::new(
+        ports.model.clone(),
+        ports.clock.clone(),
+        defaults.selection.clone(),
+    );
+    let stored = Arc::new(permissions::StoredRules(ports.store.clone()));
+    let gate = PolicyGate::default()
+        .with_local_rules(stored.clone())
+        .with_classifier(Arc::new(classifier));
+    Arc::new(match session_rules {
+        SessionRulesRead::AtOpen => gate,
+        SessionRulesRead::EachDecision => gate.with_session_rules(stored),
+    })
 }
 
 /// 基础工具与它们共用的状态。
@@ -79,7 +105,7 @@ pub(crate) struct BaseTools {
     /// 文件与搜索（L3）、Bash（L4）、交互与 Web 工具（L11a）等；Skill 与 MCP 工具由 ext 加在后面（L9），Agent 等由
     /// agents 再加（L7）。
     pub(crate) registry: Arc<dyn ToolRegistry>,
-    /// ToolSearch 与延迟工具清单看的主线程注册表，建好之后绑定（tools-more.md §3.4）。
+    /// 延迟工具清单看的主线程注册表，建好之后绑定（tools-more.md §3.4）。
     pub(crate) catalog: Arc<ToolCatalog>,
     /// 会话内定时任务（L11b）：任务表在这里，触发由会话 actor 在空闲时取走。
     pub(crate) cron: CronBoard,
@@ -118,8 +144,7 @@ pub(crate) fn base_tools(
     extensions: &Extensions,
     (traits, gate): (SurfaceTraits, &Arc<PolicyGate>),
 ) -> BaseTools {
-    // `ENABLE_TOOL_SEARCH` 为关时 ToolSearch 不启用（工作线 F89，tools-more.md §3.2.1）。
-    let catalog = Arc::new(ToolCatalog::new(defaults.limits.request.tool_search));
+    let catalog = Arc::new(ToolCatalog::default());
     let cron = CronBoard::new(ports.clock.clone(), extensions.cron_store.clone());
     // Read 整读 PDF 前按会话当前模型的生效配置查 `supports_pdf`（tools-files.md §1.5，修复线 F24）。
     let side_model = || rust_cli_tools::SideModel {
@@ -144,8 +169,9 @@ pub(crate) fn base_tools(
             .with_leading(Arc::new(
                 BashTool::new(bash).with_file_state(read_files.clone()),
             ))
+            // `ENABLE_TOOL_SEARCH` 为关时 ToolSearch 不启用（工作线 F89，tools-more.md §3.2.1）。
             .with_tools(rust_cli_tools::interaction_tools(
-                &catalog,
+                defaults.limits.request.tool_search,
                 traits.interactive,
             ))
             .with_tools(rust_cli_tools::web_tools(side_model(), ports.clock.clone()))
@@ -175,12 +201,13 @@ pub(crate) fn base_tools(
 }
 
 /// skill、MCP 与插件（ext.md §1）：工具加在基础注册表之后；绑定到远端机器的 MCP 服务器经注册表取那台机器的管道（R5，
-/// remote-exec.md §22.6）。
+/// remote-exec.md §22.6）。MCP 服务器的询问（elicitation、sampling，ext.md §3.13）与工具共用 hook 引擎，sampling 经模型端口、
+/// 会话给不出主模型时用新会话的缺省模型。
 pub(crate) fn ext(
     ports: &Ports,
-    (gate, spawner): (&Arc<PolicyGate>, Spawner),
+    (gate, spawner, hooks): (&Arc<PolicyGate>, Spawner, &Arc<HookEngine>),
     base: Arc<dyn ToolRegistry>,
-    (config, traits): (rust_cli_ext::ExtConfig, SurfaceTraits),
+    (extensions, traits, defaults): (&Extensions, SurfaceTraits, &Defaults),
 ) -> Arc<Ext> {
     let machine = ports.environments.primary_machine();
     let ext = Arc::new(Ext::new(
@@ -193,21 +220,28 @@ pub(crate) fn ext(
             machines: Some(ports.environments.clone()),
             spawner,
             clock: ports.clock.clone(),
+            admission: extensions.mcp_admission.clone(),
+            sign_ins: extensions.mcp_sign_ins.clone(),
+            hooks: hooks.clone(),
+            model: ports.model.clone(),
+            default_model: defaults.selection.clone(),
+            // 全局 watcher 在另一条工作线做（ext.md §2.1.1）；接上之前 skill 发现每一步照旧 stat。
+            watch: None,
         },
         base,
-        config,
+        extensions.config.clone(),
     ));
     ext.set_print_session(traits.non_interactive);
     ext
 }
 
 /// 上下文组装（context.md）：agent 清单由 agents 给出（L7），延迟工具由 ToolCatalog 给出（L11a），skill 清单与 MCP
-/// instructions 由 ext 给出（L9）。读过的文件被改动（tools-files.md §4.1）用文件工具的同一份 readFileState，远端机器上
+/// instructions 由 ext 给出（L9）；前端层（context.md §15.5）由入口给。读过的文件被改动（tools-files.md §4.1）用文件工具的同一份 readFileState，远端机器上
 /// 读过的文件每台每步一次批量 stat（R3，remote-exec.md §20.7.4）；连上、断开远端机器时发机器清单提醒（§20.5.3）。
 pub(crate) fn context(
     ports: &Ports,
-    config: ContextConfig,
-    (agent_catalog, tools, ext): (&Arc<AgentCatalog>, &BaseTools, &Ext),
+    (config, frontend_prompt): (ContextConfig, Option<Arc<dyn FrontendPrompt>>),
+    (agent_catalog, tools, ext): (&Arc<AgentCatalog>, &BaseTools, &Arc<Ext>),
 ) -> Arc<PromptAssembler> {
     let machine = ports.environments.primary_machine();
     let assembler = PromptAssembler::new(
@@ -222,6 +256,11 @@ pub(crate) fn context(
                 agent_catalog.clone(),
                 tools.catalog.clone(),
                 ext.listings(),
+                // `plugin_reference` 的插件能力（context.md §15.11）：引用目录与 skill、agent 目录合起来。
+                Arc::new(crate::plugin_references::PluginReferenceListings {
+                    ext: ext.clone(),
+                    agents: agent_catalog.clone(),
+                }),
             ])),
         },
         config,
@@ -231,7 +270,10 @@ pub(crate) fn context(
             .with_machines(ports.environments.clone()),
     ))
     .with_machines(ports.environments.clone());
-    Arc::new(assembler)
+    Arc::new(match frontend_prompt {
+        Some(frontend_prompt) => assembler.with_frontend_prompt(frontend_prompt),
+        None => assembler,
+    })
 }
 
 /// 主循环用到的能力。工具是 ext 的注册表外面去掉整个工具被 deny 的（tools-files.md §1.1.1，工作线 F69）：主线程、子代理、
@@ -244,7 +286,11 @@ pub(crate) fn query_parts(
         &Arc<PolicyGate>,
         &Arc<HookEngine>,
     ),
-    (late, operations): (&Arc<LateCompactor>, Operations),
+    (late, operations, prefixes): (
+        &Arc<LateCompactor>,
+        Operations,
+        Option<Arc<rust_cli_query::RequestPrefixes>>,
+    ),
     (defaults, traits): (&Defaults, SurfaceTraits),
 ) -> QueryParts {
     QueryParts {
@@ -268,6 +314,7 @@ pub(crate) fn query_parts(
         operations,
         non_interactive: traits.non_interactive,
         limits: defaults.limits.request,
+        prefixes,
     }
 }
 
@@ -295,6 +342,7 @@ pub(crate) fn agents(
             spawner,
             peers: peers.port.clone(),
             operations: parts.operations.clone(),
+            model: parts.model.clone(),
         },
         parts.tools.clone(),
         AgentsConfig {
@@ -306,8 +354,10 @@ pub(crate) fn agents(
             keep_alive: traits.interactive,
             // 修复线 F67：交互界面里后台子代理也能询问（agents.md §4.1.1）。
             background_prompts: traits.interactive,
-            // 修复线 L-A：交互会话缺省打开 fork 子代理，`-p` 关；环境变量可以改（agents.md §8.1.1）。
+            // 修复线 L-A：交互会话缺省打开 fork 子代理，`-p` 关；环境变量可以改（agents.md §8.1.1）。App 的组装给定了
+            // 关（agents.md §8.2.1）。
             fork: defaults.limits.fork_subagent.unwrap_or(traits.interactive),
+            launch: defaults.limits.subagent_launch,
         },
     )
 }

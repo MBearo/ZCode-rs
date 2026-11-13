@@ -10,6 +10,7 @@
 //! [`EVENTS_CAPACITY`] 条，满了时生产方等待（stdio 停读 stdout、HTTP 停读响应流，背压到服务器，响应一条不丢）；
 //! 发往 stdio 服务器的消息最多排 [`OUTBOX_CAPACITY`] 条，满了说明服务器不读输入，发送立即报错（调用方不被卡住）。
 
+mod bearer;
 mod http;
 pub(crate) mod stdio;
 
@@ -28,6 +29,7 @@ use rust_cli_kernel_api::env_command::EnvOverrides;
 use rust_cli_kernel_api::mcp::{
     McpConnect, McpConnectionId, McpError, McpTransport, McpTransportConfig, McpTransportEvent,
 };
+use rust_cli_kernel_api::mcp_auth::McpTokens;
 use rust_cli_net::Egress;
 use rust_cli_proc::ledger::Ledger;
 use serde_json::Value;
@@ -65,6 +67,9 @@ pub struct LocalMcpTransport {
     /// 连接前用 `env` 展开配置里的 `${VAR}`（远端的执行器打开，remote-exec.md §22.7；控制面的不打开：本机的服务器
     /// 由入口按来源的规则处理）。
     expand_vars: bool,
+    /// 用 OAuth 的 HTTP / SSE 服务器的令牌（ext.md §3.12.3）：只有本机（控制面）的传输有；执行器与不装它的组装没有，
+    /// 这时 401 直接是“要授权”。
+    tokens: Option<Arc<dyn McpTokens>>,
 }
 
 impl LocalMcpTransport {
@@ -77,7 +82,23 @@ impl LocalMcpTransport {
             connections: Mutex::default(),
             next: AtomicU64::new(0),
             expand_vars: false,
+            tokens: None,
         }
+    }
+
+    /// 本机的传输带上令牌端口（ext.md §3.12.3）：用 OAuth 的服务器每个请求带 Bearer，401 之后刷新、重发一次。
+    #[must_use]
+    pub fn with_tokens(mut self, tokens: Arc<dyn McpTokens>) -> Self {
+        self.tokens = Some(tokens);
+        self
+    }
+
+    /// 这个服务器的令牌来源：配置说用 OAuth 时才有（没有令牌端口时也有，401 照样报“要授权”）。
+    fn bearer(&self, request: &McpConnect) -> Option<http::Bearer> {
+        request
+            .transport
+            .auth_target(&request.server)
+            .map(|target| http::Bearer::new(target, self.tokens.clone()))
     }
 
     /// 执行器用：连接前用这个传输自己的环境展开配置里的 `${VAR}` 与 `${VAR:-默认}`（R5，remote-exec.md §22.7）。
@@ -143,12 +164,14 @@ impl LocalMcpTransport {
                 let (outbox, task) = stdio::start(&self.ledger, launch, sender).await?;
                 (Outbox::Stdio(outbox), task)
             }
-            McpTransportConfig::Http { url, headers } => {
-                let (link, task) = http::streamable(self.egress()?, url, headers, sender);
+            McpTransportConfig::Http { url, headers, .. } => {
+                let target = http::Target::new(self.egress()?, url, headers, self.bearer(&request));
+                let (link, task) = http::streamable(target, sender);
                 (Outbox::Http(link), task)
             }
-            McpTransportConfig::Sse { url, headers } => {
-                let (link, task) = http::sse(self.egress()?, url, headers, sender).await?;
+            McpTransportConfig::Sse { url, headers, .. } => {
+                let target = http::Target::new(self.egress()?, url, headers, self.bearer(&request));
+                let (link, task) = http::sse(target, sender).await?;
                 (Outbox::Http(link), task)
             }
         };
@@ -252,3 +275,7 @@ mod bounds_tests;
 #[cfg(test)]
 #[path = "expand_tests.rs"]
 mod expand_tests;
+
+#[cfg(test)]
+#[path = "oauth_tests.rs"]
+mod oauth_tests;

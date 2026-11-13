@@ -110,6 +110,7 @@ async fn git_diff_lists_the_uncommitted_changes(kind: Kind) {
     let fixture = fixture(kind).await;
     let request = GitDiffRequest {
         cwd: env_path(&fixture.repo),
+        numstat_only: false,
     };
     let diff = fixture
         .machine

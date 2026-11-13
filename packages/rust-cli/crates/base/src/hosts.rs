@@ -45,6 +45,10 @@ pub const ZCODE_PLAN_ANTHROPIC: &str = "https://zcode.z.ai/api/v1/zcode-plan/ant
 pub const ZCODE_HIGHSPEED_ANTHROPIC: &str = "https://zcode.z.ai/api/v1/highspeed/anthropic";
 pub const ZCODE_OFF_PEAK_ANTHROPIC: &str = "https://zcode.z.ai/api/v1/off-peak/anthropic";
 
+/// ZCode 官方插件市场的清单（`packages/shared/src/plugin-marketplaces.ts` 的缺省市场，plugin-store.md §9.2）。
+pub const ZCODE_OFFICIAL_PLUGIN_CATALOG: &str =
+    "https://cdn-zcode.z.ai/zcode/official-plugin/marketplace.json";
+
 /// BigModel 账号服务的 origin。
 pub const BIGMODEL_ORIGIN: &str = "https://bigmodel.cn";
 /// BigModel 账号服务的测试环境。

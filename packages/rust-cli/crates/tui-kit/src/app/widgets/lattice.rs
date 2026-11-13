@@ -1,5 +1,5 @@
 //! 生命迹象（docs/puffin-tui.md §4.2「笔」的「手停住」）：agent 的手停住半秒之后屏幕上的东西，不论它在等什么。三列点，光在其中
-//! 滚过，再接着走过后面的那个词（[`band`]）；在等模型的地方，后面跟着 `Working` 与回合的时钟：`⋮⋮⋮ Working  7s`。
+//! 滚过，再接着走过后面的那个词（[`band`]）；在等模型的地方只有点阵（docs/specs/rust-cli/tui-kit.md §4.0「尾巴」）。
 //! 移植自 packages/tui/tui/src/zcode/tui/shell/Lattice.scala（feat/tui a2bf878b34）第 1–41 行。
 //! 从 Puffin 的壳（shell/lattice.rs）搬进 kit（docs/specs/rust-cli/tui-kit.md §4.4），两套界面都调；行为不变。
 use crate::app::widgets::fade;
@@ -28,18 +28,6 @@ pub fn sign(theme: &Theme, age: i64) -> Vec<Span> {
     fade::fade_in(theme, dots(theme, age), age, fade::TICKS, None)
 }
 
-/// 出现 `age` 个 tick 之后的工作行，回合 `turn_ms` 长。
-pub fn line(theme: &Theme, age: i64, turn_ms: f64) -> Vec<Span> {
-    let mut spans = dots(theme, age);
-    spans.push(Span::new(" ", Style::DEFAULT));
-    spans.extend(band(theme, age, Span::new("Working", theme.fg2)));
-    if turn_ms >= 1000.0 {
-        spans.push(Span::new("  ", Style::DEFAULT));
-        spans.push(Span::new(clock(turn_ms), theme.fg3));
-    }
-    fade::fade_in(theme, spans, age, fade::TICKS, None)
-}
-
 /// 第 `col` 列在 `age` 个 tick 时的亮度：峰值 1，最低 0。
 pub fn bright(col: usize, age: i64) -> f64 {
     let phase = age.rem_euclid(PERIOD_TICKS) as f64;
@@ -55,7 +43,7 @@ pub fn band_k(i: usize, age: i64) -> f64 {
     k.powi(BAND_POWER)
 }
 
-/// 点阵后面隔一格的那个词 `word`（`Working`、调用的名称、`N running`），点阵出现 `age` 个 tick：亮光离开第三列之后接着走过
+/// 点阵后面隔一格的那个词 `word`（调用的名称、`N running`），点阵出现 `age` 个 tick：亮光离开第三列之后接着走过
 /// 它，每个字从它自己此刻的颜色混向第三列的亮色；字形与字重不变。plain 模式下光带上的字去掉 dim。
 pub fn band(theme: &Theme, age: i64, word: Span) -> Vec<Span> {
     let style = word.style;

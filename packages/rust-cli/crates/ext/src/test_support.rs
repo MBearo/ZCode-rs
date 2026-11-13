@@ -2,7 +2,7 @@
 
 use rust_cli_base::sync::LockUnpoisoned;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -61,6 +61,16 @@ pub(crate) struct FakeMcp {
     released: Mutex<HashMap<String, Value>>,
     /// 每次连接的（服务器名，工作区根）。
     roots: Mutex<Vec<(String, String)>>,
+    /// 这些方法的请求不回答，传输改送 `ReplyLost{id, 原因}`（流续不上，ext.md §3.10.6）：方法 → 原因。
+    losing: Mutex<HashMap<String, String>>,
+    /// 这些方法的消息记下之后，发送一直不结束（网络不通，出口在等连接期限，ext.md §3.10.9）。
+    stalling: Mutex<Vec<String>>,
+    /// 对服务器请求的回答（没有 `method`）记下之后，发送一直不结束：服务器收下回答的 POST、不回响应头（ext.md §3.10.11）。
+    stalling_answers: AtomicBool,
+    /// 每收到一条消息通知一次：等后台发出的消息（例如取消）。
+    arrived: tokio::sync::Notify,
+    /// 要授权的服务器（OAuth，ext.md §3.12.3）：它的请求的发送报 `AuthRequired`，带这里的 scope（403 时服务器要的）。
+    unauthorized: Mutex<HashMap<String, Option<String>>>,
 }
 
 /// 一个能握手、有给定能力与 instructions 的服务器；其余请求交给 `rest`。
@@ -132,9 +142,60 @@ impl FakeMcp {
         self
     }
 
+    /// `method` 的请求都“续不上”：传输送出 `ReplyLost{id, reason}`，服务器不回答。
+    pub(crate) fn losing(self, method: &str, reason: &str) -> Self {
+        self.losing
+            .lock_unpoisoned()
+            .insert(method.to_owned(), reason.to_owned());
+        self
+    }
+
+    /// `method` 的消息的发送记下之后一直不结束。
+    pub(crate) fn stalling(self, method: &str) -> Self {
+        self.stalling.lock_unpoisoned().push(method.to_owned());
+        self
+    }
+
+    /// 对服务器请求的回答的发送记下之后一直不结束。
+    pub(crate) fn stalling_answers(self) -> Self {
+        self.stalling_answers.store(true, Ordering::Relaxed);
+        self
+    }
+
+    /// 等到收到一条满足 `wanted` 的消息并返回它（后台发出的消息，测试不知道它什么时候到）。
+    pub(crate) async fn arrival(&self, wanted: impl Fn(&Value) -> bool) -> Value {
+        loop {
+            // 先登记等待再查：消息在两者之间到达也不会漏掉通知。
+            let mut arrived = std::pin::pin!(self.arrived.notified());
+            arrived.as_mut().enable();
+            let found = self
+                .received
+                .lock_unpoisoned()
+                .iter()
+                .find(|(_, message)| wanted(message))
+                .map(|(_, message)| message.clone());
+            if let Some(found) = found {
+                return found;
+            }
+            arrived.await;
+        }
+    }
+
     pub(crate) fn refusing(self, name: &str) -> Self {
         self.refuse.lock_unpoisoned().push(name.to_owned());
         self
+    }
+
+    /// 这个服务器之后的请求都要授权（传输换不来令牌，ext.md §3.12.3）；`scope` 是 403 时要的更多权限。
+    pub(crate) fn require_auth(&self, name: &str, scope: Option<&str>) {
+        self.unauthorized
+            .lock_unpoisoned()
+            .insert(name.to_owned(), scope.map(str::to_owned));
+    }
+
+    /// 授权完成：之后的请求照常。
+    pub(crate) fn authorize(&self, name: &str) {
+        self.unauthorized.lock_unpoisoned().remove(name);
     }
 
     /// 收到的消息（服务器名，消息）。
@@ -212,12 +273,37 @@ impl McpTransport for FakeMcp {
         self.received
             .lock_unpoisoned()
             .push((server.clone(), message.clone()));
+        self.arrived.notify_waiters();
+        let method = message.get("method").and_then(Value::as_str);
+        let stalled = match method {
+            Some(method) => self
+                .stalling
+                .lock_unpoisoned()
+                .iter()
+                .any(|stalled| stalled == method),
+            None => self.stalling_answers.load(Ordering::Relaxed),
+        };
+        if stalled {
+            std::future::pending::<()>().await;
+        }
+        if message.get("id").is_some()
+            && let Some(scope) = self.unauthorized.lock_unpoisoned().get(&server).cloned()
+        {
+            return Err(McpError::AuthRequired {
+                message: "the MCP server needs authorization (HTTP 401)".to_owned(),
+                scope,
+            });
+        }
         let (Some(id), Some(method)) = (
             message.get("id").cloned(),
             message.get("method").and_then(Value::as_str),
         ) else {
             return Ok(());
         };
+        if let Some(reason) = self.losing.lock_unpoisoned().get(method).cloned() {
+            let _ = sender.send(McpTransportEvent::ReplyLost { id, reason });
+            return Ok(());
+        }
         let handler = self.handlers.lock_unpoisoned().get(&server).cloned();
         let params = message.get("params").cloned().unwrap_or(Value::Null);
         let released = (method == "initialize")
@@ -300,6 +386,13 @@ pub(crate) struct EchoBash {
 
 #[async_trait]
 impl rust_cli_kernel_api::tool::Tool for EchoBash {
+    fn classifier_input(
+        &self,
+        _input: &serde_json::Value,
+    ) -> rust_cli_kernel_api::classifier::ClassifierInput {
+        rust_cli_kernel_api::classifier::ClassifierInput::Skip
+    }
+
     fn name(&self) -> &str {
         "Bash"
     }
@@ -372,3 +465,126 @@ impl rust_cli_kernel_api::orchestration::ScopedGate for AllowedGate {
         }
     }
 }
+
+/// 测试用的一个插件（`<name>@inline`，在 `root`，没有组件）。
+pub(crate) fn plugin(name: &str, root: &str) -> crate::plugins::Plugin {
+    crate::plugins::Plugin {
+        context: Arc::new(rust_cli_base::plugin::PluginContext {
+            id: format!("{name}@inline"),
+            name: name.to_owned(),
+            root: root.to_owned(),
+            ..Default::default()
+        }),
+        marketplace: "inline".to_owned(),
+        ..Default::default()
+    }
+}
+
+/// 只有这些插件的 `PluginSet`。
+pub(crate) fn plugin_set(plugins: Vec<crate::plugins::Plugin>) -> Arc<crate::plugins::PluginSet> {
+    Arc::new(crate::plugins::PluginSet::new(
+        plugins,
+        Vec::new(),
+        Vec::new(),
+    ))
+}
+
+/// 没有任何 hook 的引擎（ExtPorts 的 hooks）。
+pub(crate) struct NoHooks;
+
+#[async_trait]
+impl rust_cli_kernel_api::hooks::HookRunner for NoHooks {
+    async fn run(
+        &self,
+        _event: rust_cli_kernel_api::hooks::HookEvent,
+        _cancel: tokio_util::sync::CancellationToken,
+    ) -> rust_cli_kernel_api::hooks::HookOutcome {
+        rust_cli_kernel_api::hooks::HookOutcome::default()
+    }
+
+    fn has_hooks(&self, _event: rust_cli_kernel_api::hooks::HookEventName) -> bool {
+        false
+    }
+}
+
+pub(crate) fn no_hooks() -> Arc<dyn rust_cli_kernel_api::hooks::HookRunner> {
+    Arc::new(NoHooks)
+}
+
+/// 不会被调用的模型端口（没有 sampling 的测试）。
+pub(crate) fn no_model() -> Arc<dyn rust_cli_kernel_api::model::ModelPort> {
+    Arc::new(rust_cli_kernel_api::testing::ScriptedModel::new(Vec::new()))
+}
+
+pub(crate) fn default_model() -> rust_cli_kernel_api::default_model::DefaultModel {
+    rust_cli_kernel_api::model::ModelSelection::new("zai", rust_cli_base::models::GLM_5_3).into()
+}
+
+/// 远端机器的替身（发现、插件加载的往返次数测试，ext.md §2.1 末条、§4.0）。
+mod slow {
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use rust_cli_kernel_api::env::{
+        EnvError, FileContent, OperationContext, ReadFile, WorkspaceRef, WriteFile, WriteReceipt,
+    };
+    use rust_cli_kernel_api::env_files::{DirEntry, FileStat, ListDir, StatFile, StatMany};
+    use rust_cli_kernel_api::machine::Files;
+    use rust_cli_kernel_api::testing::MemoryEnvironment;
+
+    /// 一次往返。
+    pub(crate) const RTT: Duration = Duration::from_millis(10);
+
+    /// 每个调用先等一次往返再交给内存环境；`stat_many` 是一次往返（远端机器合成一个请求）。
+    pub(crate) struct Slow(pub(crate) MemoryEnvironment);
+
+    #[async_trait]
+    impl Files for Slow {
+        async fn read_file(
+            &self,
+            workspace: &WorkspaceRef,
+            request: ReadFile,
+        ) -> Result<FileContent, EnvError> {
+            tokio::time::sleep(RTT).await;
+            self.0.read_file(workspace, request).await
+        }
+
+        async fn write_file(
+            &self,
+            workspace: &WorkspaceRef,
+            context: OperationContext,
+            request: WriteFile,
+        ) -> Result<WriteReceipt, EnvError> {
+            self.0.write_file(workspace, context, request).await
+        }
+
+        async fn stat(
+            &self,
+            workspace: &WorkspaceRef,
+            request: StatFile,
+        ) -> Result<Option<FileStat>, EnvError> {
+            tokio::time::sleep(RTT).await;
+            self.0.stat(workspace, request).await
+        }
+
+        async fn stat_many(
+            &self,
+            workspace: &WorkspaceRef,
+            request: StatMany,
+        ) -> Result<Vec<Result<Option<FileStat>, EnvError>>, EnvError> {
+            tokio::time::sleep(RTT).await;
+            self.0.stat_many(workspace, request).await
+        }
+
+        async fn list_dir(
+            &self,
+            workspace: &WorkspaceRef,
+            request: ListDir,
+        ) -> Result<Vec<DirEntry>, EnvError> {
+            tokio::time::sleep(RTT).await;
+            self.0.list_dir(workspace, request).await
+        }
+    }
+}
+
+pub(crate) use slow::{RTT, Slow};

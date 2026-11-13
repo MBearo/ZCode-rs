@@ -6,6 +6,8 @@
 // - 依赖图取自 `cargo metadata`（Cargo 自己解析，表格写法、`package =` 改名、按平台的依赖都按真实包名）；
 // - 每个 crate 的 .rs 文件、根与 crate 自己的 clippy.toml；
 // - 接口快照的源码与已提交的 interfaces.json（boundaries/interfaces.mjs）；
+// - 内核不认识部署形态（docs/specs/rust-cli/architecture.md §3）：内核层不出现“云端”“租户”的词，端口 trait 上没有
+//   “种类”方法（boundaries/deployment.mjs）；
 // - 解耦检查（docs/specs/rust-cli/app-protocol.md §9）：协议适配层的依赖、词汇、按前端分支、feature（boundaries/decoupling.mjs）；
 // - 厂商错误的解耦（docs/specs/rust-cli/provider-errors.md §2.5）：厂商码与厂商专有的字符串只在 model 的 errors/
 //   （boundaries/vendor.mjs）；
@@ -39,7 +41,8 @@ import {
   checkVocabulary,
 } from "./boundaries/decoupling.mjs";
 import { checkConstructors } from "./boundaries/constructors.mjs";
-import { SNAPSHOT, checkInterfaces, readSources } from "./boundaries/interfaces.mjs";
+import { checkDeploymentNeutral } from "./boundaries/deployment.mjs";
+import { SNAPSHOT, checkInterfaces, readSources, snapshot } from "./boundaries/interfaces.mjs";
 import { checkVolatileLiterals } from "./boundaries/literals.mjs";
 import * as policy from "./boundaries/policy.mjs";
 import { checkNumbers, countNumbers, readBaseline } from "./boundaries/numbers.mjs";
@@ -132,11 +135,14 @@ for await (const path of files(resolve(repo, "scripts/rust-cli"))) {
 
 // 三类检查（docs/specs/rust-cli/remote-exec.md §15.6）：依赖图之外的波及范围、稳定依赖与接口快照。
 const graph = internalGraph(packages, internal);
+const interfaceSources = await readSources(root);
 const failures = [
   ...checkGraph(policy, packages, internal, isInside),
   ...checkBlastRadius(policy, graph),
   ...checkStableDependencies(policy, graph),
-  ...checkInterfaces(await readSources(root), JSON.parse(await readFile(SNAPSHOT, "utf8"))),
+  ...checkInterfaces(interfaceSources, JSON.parse(await readFile(SNAPSHOT, "utf8"))),
+  // 内核不认识部署形态（architecture.md §3）：词汇，与端口 trait 上的“种类”方法。
+  ...checkDeploymentNeutral(policy, sources, snapshot(interfaceSources).ports),
   ...checkClippy(policy, rootClippy, crateClippy),
   ...checkSources(policy, parseClippy(rootClippy).entries, sources),
   ...checkDefinitions(policy, sources),

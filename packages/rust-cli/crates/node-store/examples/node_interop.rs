@@ -7,14 +7,18 @@
 //! - `read <storage-dir> <session>`：输出一个会话的冷读取结果（`LoadedSession`）JSON；
 //! - `list <storage-dir> <workspace>`：输出该目录的会话列表 JSON；
 //! - `fork <storage-dir> <session> <through>`：分出新会话，复制到 `through`（`/fork` 按用户输入分叉的记录，`node_interop_parts/fork.rs`）；
-//! - `usage-write`、`usage-side`、`metering`、`activity`、`request-stats`：用量表与 `/usage`、footer 的查询（`node_interop_parts/usage.rs`）；
+//! - `usage-write`、`usage-side`、`usage-compact`、`usage-manual-compact`、`metering`、`activity`、`request-stats`：用量表与 `/usage`、footer 的查询（`node_interop_parts/usage.rs`）；
 //! - `compat-*`、`task-load`、`task-add`：与 Node 共用数据的兼容（`node_interop_parts/compat.rs`）；
 //! - `manage-write`、`rename`、`delete`、`query`：会话的改名、删除与项目页的查询（修复线 F29，`node_interop_parts/manage.rs`）；
 //! - `sentinel-write <storage-dir> <timing>`：续写占位落库的会话，`continue` 与新输入同一批、`open` 单独一批（工作线
 //!   F77、F79，`node_interop_parts/sentinel.rs`）；
 //! - `tool-order-write`：结果之间夹着附加上下文、补了中断结果的会话（工作线 F81，`node_interop_parts/tool_order.rs`）；
 //! - `records-write`：本地命令的记录夹在两轮问答之间的会话（修复线 L-A，`node_interop_parts/records.rs`）；
-//! - `fork-agent-write`：带 fork 子代理调用的父会话与 fork 的子会话（修复线 L-A，`node_interop_parts/fork_agent.rs`）。
+//! - `fork-agent-write`：带 fork 子代理调用的父会话与 fork 的子会话（修复线 L-A，`node_interop_parts/fork_agent.rs`）；
+//! - `tool-time-write`：两个调用的结果与它的计量同批的会话（TOOL-TIME，`node_interop_parts/tool_time.rs`）。
+//! - `upload-write`：一条带上传图片的输入（Artifact 是 data URL，ATTACHMENTS，`node_interop_parts/upload.rs`）。
+//! - `fork-as-write`：分到调用方给的 id、带一份计划的 fork，再用同一个 id 分一次（FORK-V5，`node_interop_parts/fork_as.rs`）。
+//! - `side-chat-write`：分到调用方给的 id 的侧聊，再用同一个 id 分一次（SIDECHAT-V5，`node_interop_parts/side_chat.rs`）。
 //!
 //! 会话库是 `<storage-dir>/cli/db/db.sqlite`，artifacts 在 `<storage-dir>/cli/artifacts`。
 use std::path::Path;
@@ -25,7 +29,7 @@ use rust_cli_base::clock::SystemClock;
 use rust_cli_kernel_api::clock::Ids;
 use rust_cli_kernel_api::env::{EnvPath, WorkspaceRef};
 use rust_cli_kernel_api::ids::{
-    CommandId, EnvironmentId, MessageId, OwnerEpoch, SessionId, ToolUseId, TraceId,
+    CommandId, EnvironmentId, MessageId, SessionId, ToolUseId, TraceId,
 };
 use rust_cli_kernel_api::message::{
     ATTACHMENT_BLOCKS, AssistantMessage, AttachmentMessage, ContentBlock, ImageSource, Message,
@@ -43,6 +47,15 @@ use serde_json::{Value, json};
 
 const WORKSPACE: &str = "/w/interop";
 
+/// 建会话时没有初始事实。
+fn empty() -> FactBatch {
+    FactBatch {
+        command: None,
+        facts: Vec::new(),
+        turn: None,
+    }
+}
+
 #[path = "node_interop_parts/checkpoint.rs"]
 mod checkpoint;
 #[path = "node_interop_parts/compact.rs"]
@@ -53,18 +66,30 @@ mod compat;
 mod fork;
 #[path = "node_interop_parts/fork_agent.rs"]
 mod fork_agent;
+#[path = "node_interop_parts/fork_as.rs"]
+mod fork_as;
 #[path = "node_interop_parts/machines.rs"]
 mod machines;
 #[path = "node_interop_parts/manage.rs"]
 mod manage;
+#[path = "node_interop_parts/output_head.rs"]
+mod output_head;
 #[path = "node_interop_parts/records.rs"]
 mod records;
+#[path = "node_interop_parts/rewind_edit.rs"]
+mod rewind_edit;
 #[path = "node_interop_parts/sentinel.rs"]
 mod sentinel;
 #[path = "node_interop_parts/settings.rs"]
 mod settings;
+#[path = "node_interop_parts/side_chat.rs"]
+mod side_chat;
 #[path = "node_interop_parts/tool_order.rs"]
 mod tool_order;
+#[path = "node_interop_parts/tool_time.rs"]
+mod tool_time;
+#[path = "node_interop_parts/upload.rs"]
+mod upload;
 #[path = "node_interop_parts/usage.rs"]
 mod usage;
 
@@ -99,7 +124,6 @@ fn message_id() -> MessageId {
 
 fn batch(command: Option<&str>, facts: Vec<Fact>) -> FactBatch {
     FactBatch {
-        owner_epoch: OwnerEpoch::LOCAL,
         command: command.map(CommandId::new),
         facts,
         turn: None,
@@ -111,7 +135,6 @@ fn anchored(current: &mut Option<TurnAnchor>, facts: Vec<Fact>) -> FactBatch {
     let turn = TurnAnchor::after(current.as_ref(), &facts, || ids().turn());
     current.clone_from(&turn);
     FactBatch {
-        owner_epoch: OwnerEpoch::LOCAL,
         command: None,
         facts,
         turn,
@@ -152,18 +175,21 @@ fn text(text: &str) -> ContentBlock {
 async fn create(store: &NodeStore) -> Result<SessionId> {
     let id = ids().session();
     store
-        .create(SessionMeta {
-            id: id.clone(),
-            kind: SessionKind::Interactive,
-            parent: None,
-            workspace: WorkspaceRef {
-                environment: EnvironmentId::new(LOCAL_ENVIRONMENT),
-                root: EnvPath::new(WORKSPACE),
+        .create(
+            SessionMeta {
+                id: id.clone(),
+                kind: SessionKind::Interactive,
+                parent: None,
+                workspace: WorkspaceRef {
+                    environment: EnvironmentId::new(LOCAL_ENVIRONMENT),
+                    root: EnvPath::new(WORKSPACE),
+                },
+                title: String::new(),
+                trace: TraceId::new(id.as_str()),
+                created_at_ms: now_ms(),
             },
-            title: String::new(),
-            trace: TraceId::new(id.as_str()),
-            created_at_ms: now_ms(),
-        })
+            crate::empty(),
+        )
         .await?;
     let selection = ModelSelection {
         reasoning: Some("high".into()),
@@ -328,6 +354,7 @@ async fn tools(store: &NodeStore) -> Result<SessionId> {
             media_type: "image/png".into(),
             data: "iVBORw0KGgo=".into(),
         },
+        origin: None,
     };
     let facts = vec![
         user_with(
@@ -444,20 +471,40 @@ async fn run(args: &[String]) -> Result<()> {
             let loaded = store(dir)?.load(&SessionId::new(session.as_str())).await?;
             print(&serde_json::to_value(loaded)?)
         }
+        // 库里的子代理（第三十三段：Node 写的父会话与子会话）
+        [command, dir, session] if command == "subagents" => {
+            let found = rust_cli_kernel_api::store::StoreQueries::subagents(
+                &store(dir)?,
+                &SessionId::new(session.as_str()),
+            )
+            .await?;
+            print(&serde_json::to_value(found)?)
+        }
         [command, dir, workspace] if command == "rules" => settings::rules(dir, workspace).await,
         [command, dir, workspace, change] if command == "rules-change" => {
             settings::rules_change(dir, workspace, change).await
+        }
+        [command, dir, session, facts] if command == "rules-facts" => {
+            settings::rules_facts(dir, session, facts).await
         }
         [command, dir, session, through] if command == "fork" => {
             fork::fork(dir, session, through).await
         }
         [command, dir] if command == "usage-write" => usage::write(dir).await,
         [command, dir] if command == "usage-side" => usage::side(dir).await,
+        [command, dir] if command == "usage-compact" => usage::compact(dir).await,
+        [command, dir] if command == "usage-manual-compact" => usage::manual_compact(dir).await,
         [command, dir] if command == "manage-write" => manage::write(dir).await,
         [command, dir, timing] if command == "sentinel-write" => sentinel::write(dir, timing).await,
         [command, dir] if command == "tool-order-write" => tool_order::write(dir).await,
+        [command, dir] if command == "output-head-write" => output_head::write(dir).await,
+        [command, dir] if command == "upload-write" => upload::write(dir).await,
+        [command, dir] if command == "rewind-edit-write" => rewind_edit::write(dir).await,
+        [command, dir] if command == "tool-time-write" => tool_time::write(dir).await,
         [command, dir] if command == "records-write" => records::write(dir).await,
         [command, dir] if command == "fork-agent-write" => fork_agent::write(dir).await,
+        [command, dir] if command == "fork-as-write" => fork_as::write(dir).await,
+        [command, dir] if command == "side-chat-write" => side_chat::write(dir).await,
         [command, dir] if command == "machines-write" => machines::write(dir).await,
         [command, dir, session, title] if command == "rename" => {
             manage::rename(dir, session, title).await

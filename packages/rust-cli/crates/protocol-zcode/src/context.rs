@@ -2,6 +2,7 @@
 
 use rust_cli_base::sync::LockUnpoisoned;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rust_cli_kernel_api::clock::Clock;
@@ -19,11 +20,18 @@ pub struct Context {
     pub clock: Arc<dyn Clock>,
     ordinals: Mutex<HashMap<String, u64>>,
     counter: Mutex<u64>,
-    /// 打开着的会话 → 所在的工作区（取账号凭据的反向请求要带工作区）。
-    sessions: Mutex<HashMap<String, String>>,
+    /// 路由表：会话 → 所在的工作区（Host 的 workspacePath；app-protocol.md §15.1，工作线 F145）。建会话与订阅时登记，
+    /// 粘到进程退出；会话请求按它找内核，反向请求按它带工作区。
+    routes: Mutex<HashMap<String, String>>,
+    /// Host 声明了它按工作区路由（`hostCapabilities.sessionWorkspaceRouting`，只升不降）。
+    host_routes: AtomicBool,
     /// 本进程的随机前缀（代际标识与订阅 ID 用）。
     prefix: String,
 }
+
+/// 登记冲突：这个会话已经归另一个工作区（值是那个工作区）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteConflict(pub String);
 
 impl Context {
     pub fn new(peer: Peer, clock: Arc<dyn Clock>) -> Self {
@@ -37,20 +45,37 @@ impl Context {
             clock,
             ordinals: Mutex::new(HashMap::new()),
             counter: Mutex::new(0),
-            sessions: Mutex::new(HashMap::new()),
+            routes: Mutex::new(HashMap::new()),
+            host_routes: AtomicBool::new(false),
             prefix,
         }
     }
 
-    /// 记下一个打开着的会话所在的工作区。
-    pub fn register(&self, session: &str, workspace: &str) {
-        self.sessions
-            .lock_unpoisoned()
-            .insert(session.to_owned(), workspace.to_owned());
+    /// 登记会话所在的工作区：没有登记时记下；已经是这个工作区时什么也不做；已经归别的工作区时拒绝（不改）。
+    pub fn route(&self, session: &str, workspace: &str) -> Result<(), RouteConflict> {
+        let mut routes = self.routes.lock_unpoisoned();
+        match routes.get(session) {
+            Some(known) if known != workspace => Err(RouteConflict(known.clone())),
+            Some(_) => Ok(()),
+            None => {
+                routes.insert(session.to_owned(), workspace.to_owned());
+                Ok(())
+            }
+        }
     }
 
+    /// 会话所在的工作区；没有登记时为 None。
     pub fn workspace_of(&self, session: &str) -> Option<String> {
-        self.sessions.lock_unpoisoned().get(session).cloned()
+        self.routes.lock_unpoisoned().get(session).cloned()
+    }
+
+    /// Host 声明了它按工作区路由：之后发的反向请求都带 `workspace`（app-protocol.md §15.4）。
+    pub fn set_host_routes(&self) {
+        self.host_routes.store(true, Ordering::Relaxed);
+    }
+
+    pub fn host_routes(&self) -> bool {
+        self.host_routes.load(Ordering::Relaxed)
     }
 
     pub fn now(&self) -> u64 {

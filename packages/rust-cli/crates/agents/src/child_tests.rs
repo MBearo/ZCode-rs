@@ -25,18 +25,21 @@ async fn subagent_writes_settle_checkpoints_in_the_child_session() {
     let store = Arc::new(MemoryStore::default());
     let child = SessionId::new("sess_subagent_agent_1");
     store
-        .create(SessionMeta {
-            id: child.clone(),
-            kind: SessionKind::Subagent,
-            parent: Some(SessionId::new("sess_parent")),
-            workspace: WorkspaceRef {
-                environment: EnvironmentId::new("local"),
-                root: EnvPath::new("/Users/dev/work"),
+        .create(
+            SessionMeta {
+                id: child.clone(),
+                kind: SessionKind::Subagent,
+                parent: Some(SessionId::new("sess_parent")),
+                workspace: WorkspaceRef {
+                    environment: EnvironmentId::new("local"),
+                    root: EnvPath::new("/Users/dev/work"),
+                },
+                title: "edit".to_owned(),
+                trace: TraceId::new("trace"),
+                created_at_ms: 1,
             },
-            title: "edit".to_owned(),
-            trace: TraceId::new("trace"),
-            created_at_ms: 1,
-        })
+            rust_cli_kernel_api::testing::no_facts(),
+        )
         .await
         .unwrap();
     let sink = ChildSink::new(
@@ -62,6 +65,7 @@ async fn subagent_writes_settle_checkpoints_in_the_child_session() {
             is_error: false,
             display: json!({"checkpoint": {"artifact": artifact, "path": "/Users/dev/work/a.txt", "additions": 1, "deletions": 0}}),
         },
+        cancelled: false,
     })
     .await;
     sink.commit_message(Message::User(UserMessage {
@@ -97,18 +101,21 @@ async fn subagent_calls_are_committed_with_their_messages_in_the_child_session()
     let store = Arc::new(MemoryStore::default());
     let child = SessionId::new("sess_subagent_agent_2");
     store
-        .create(SessionMeta {
-            id: child.clone(),
-            kind: SessionKind::Subagent,
-            parent: Some(SessionId::new("sess_parent")),
-            workspace: WorkspaceRef {
-                environment: EnvironmentId::new("local"),
-                root: EnvPath::new("/Users/dev/work"),
+        .create(
+            SessionMeta {
+                id: child.clone(),
+                kind: SessionKind::Subagent,
+                parent: Some(SessionId::new("sess_parent")),
+                workspace: WorkspaceRef {
+                    environment: EnvironmentId::new("local"),
+                    root: EnvPath::new("/Users/dev/work"),
+                },
+                title: "look".to_owned(),
+                trace: TraceId::new("trace"),
+                created_at_ms: 1,
             },
-            title: "look".to_owned(),
-            trace: TraceId::new("trace"),
-            created_at_ms: 1,
-        })
+            rust_cli_kernel_api::testing::no_facts(),
+        )
         .await
         .unwrap();
     let sink = ChildSink::new(
@@ -164,18 +171,21 @@ async fn a_nested_agent_call_links_the_grandchild_session_in_the_same_batch() {
     let store = Arc::new(MemoryStore::default());
     let child = SessionId::new("sess_subagent_agent_1");
     store
-        .create(SessionMeta {
-            id: child.clone(),
-            kind: SessionKind::Subagent,
-            parent: Some(SessionId::new("sess_parent")),
-            workspace: WorkspaceRef {
-                environment: EnvironmentId::new("local"),
-                root: EnvPath::new("/Users/dev/work"),
+        .create(
+            SessionMeta {
+                id: child.clone(),
+                kind: SessionKind::Subagent,
+                parent: Some(SessionId::new("sess_parent")),
+                workspace: WorkspaceRef {
+                    environment: EnvironmentId::new("local"),
+                    root: EnvPath::new("/Users/dev/work"),
+                },
+                title: "nest".to_owned(),
+                trace: TraceId::new("trace"),
+                created_at_ms: 1,
             },
-            title: "nest".to_owned(),
-            trace: TraceId::new("trace"),
-            created_at_ms: 1,
-        })
+            rust_cli_kernel_api::testing::no_facts(),
+        )
         .await
         .unwrap();
     let sink = ChildSink::new(
@@ -198,6 +208,7 @@ async fn a_nested_agent_call_links_the_grandchild_session_in_the_same_batch() {
                 "agentType": "Explore",
             }}),
         },
+        cancelled: false,
     })
     .await;
     sink.commit_message(Message::User(UserMessage {

@@ -19,6 +19,9 @@ fn subagent_entries_round_trip() {
         activity: None,
         parked: false,
         machine: Default::default(),
+        tool_use: None,
+        started_at_ms: 0,
+        ended_at_ms: None,
     };
     let json = serde_json::to_value(&entry).unwrap();
     assert_eq!(json["status"], "running");
@@ -33,6 +36,9 @@ fn subagent_entries_round_trip() {
     // 远端执行 R4（remote-exec.md §21.7）：缺省机器在远端的子代理写出 `machine`。
     let remote = SubagentEntry {
         machine: crate::ids::MachineName::new("dev-a"),
+        tool_use: None,
+        started_at_ms: 0,
+        ended_at_ms: None,
         ..entry.clone()
     };
     let json = serde_json::to_value(&remote).unwrap();
@@ -107,6 +113,9 @@ fn tasks_snapshots_round_trip() {
             activity: None,
             parked: false,
             machine: Default::default(),
+            tool_use: None,
+            started_at_ms: 0,
+            ended_at_ms: None,
         }],
         background: vec![crate::manage::BackgroundEntry::new(
             "agent_1".to_owned(),

@@ -317,6 +317,9 @@ fn turns_asks_and_background_work_change_the_state() {
     let started = KernelEvent::TurnStarted {
         turn: TurnId::new("t1"),
         command: None,
+        origin: rust_cli_kernel_api::session_api::TurnOrigin::Input,
+        started_at: 0,
+        works: Vec::new(),
     };
     assert!(touches_activity(&started));
     let work = KernelEvent::BackgroundWork {

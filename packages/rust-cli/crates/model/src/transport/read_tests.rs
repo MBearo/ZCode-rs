@@ -306,3 +306,50 @@ async fn a_failure_after_the_boundary_goes_to_the_caller() {
         Some(r#"error(Protocol { message: "stream ended before message_stop" })"#)
     );
 }
+
+fn blockless_start() -> String {
+    sse(
+        "message_start",
+        r#"{"type":"message_start","message":{"id":"msg_01","type":"message","role":"assistant","model":"m","content":[],"stop_reason":null,"usage":{"input_tokens":0,"output_tokens":0}}}"#,
+    )
+}
+
+fn blockless_end(stop: &str, output_tokens: u64) -> String {
+    let delta = format!(
+        r#"{{"type":"message_delta","delta":{{"stop_reason":"{stop}"}},"usage":{{"output_tokens":{output_tokens}}}}}"#
+    );
+    sse("message_delta", &delta) + &sse("message_stop", r#"{"type":"message_stop"}"#)
+}
+
+/// 空回复（provider-errors.md §3.7）：结束事件越过交出边界时一个块都没有、结束原因不认识、用量为零：这次响应作废，扣住的事件
+/// 不交出（结束事件在后来的一块里到达也一样）。以前随结束事件一起交出，调用方按正常完成结束。
+#[tokio::test(start_paused = true)]
+async fn an_empty_reply_is_not_handed_out() {
+    let cancel = CancellationToken::new();
+    let start = Instant::now();
+    let together = blockless_start() + &blockless_end("other", 0);
+    let mut read = events(start, vec![(0, together)], limits(150));
+    assert_eq!(shape(read.next(&cancel).await), "early(EmptyReply)");
+    let mut read = events(
+        start,
+        vec![(0, blockless_start()), (10, blockless_end("other", 0))],
+        limits(150),
+    );
+    assert_eq!(shape(read.next(&cancel).await), "early(EmptyReply)");
+    assert!(!read.crossed);
+}
+
+/// 用量不为零、或结束原因是窗口用满：不是空回复，照常交出。
+#[tokio::test(start_paused = true)]
+async fn a_blockless_reply_with_usage_or_a_reason_is_handed_out() {
+    let cancel = CancellationToken::new();
+    let start = Instant::now();
+    for end in [
+        blockless_end("other", 5),
+        blockless_end("model_context_window_exceeded", 0),
+    ] {
+        let mut read = events(start, vec![(0, blockless_start() + &end)], limits(150));
+        assert_eq!(shape(read.next(&cancel).await), "event");
+        assert!(read.crossed);
+    }
+}

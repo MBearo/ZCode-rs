@@ -73,6 +73,17 @@ impl StylePool {
     /// `s` 带 `d` 的 id，第一次见到时分配一个新的。不是真彩的池先把前景、背景与下划线色降采样再 intern：降成同一个样子的
     /// 样式共用一个 id（原来的键也记下，再见到时不必再降），存下的样式与 SGR 是降过的。
     pub fn intern(&mut self, s: Style, d: &Decor) -> u32 {
+        if d.copy.is_some() {
+            // 复制的原文（tui-kit.md §3.5「复制」）不是画出来的样子：按没有它的 decor 取 id。池里不存它，流式时每帧新的
+            // `Arc` 也不会让池长大。
+            return self.intern(
+                s,
+                &Decor {
+                    copy: None,
+                    ..d.clone()
+                },
+            );
+        }
         if d.is_plain() {
             if let Some(&id) = self.ids.get(&s.raw()) {
                 return id;
@@ -127,6 +138,7 @@ impl StylePool {
         Decor {
             underline: self.depth.reduce(d.underline),
             link: d.link.clone(),
+            copy: None,
         }
     }
 

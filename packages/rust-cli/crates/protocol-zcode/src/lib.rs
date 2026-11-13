@@ -3,7 +3,8 @@
 //!
 //! 入口（cli 的 `app-server --stdio`）的顺序：[`connection::start`](rust_cli_protocol_core::connection::start) 起写者，
 //! [`Context::new`]；马上 [`Startup::checking`]（Host 要求 30 s 内有首帧）；用 [`HostHeaders`] 组装平台层与内核；
-//! [`Startup::ready`] 或 [`Startup::failed`]；最后 [`serve`] 读到 Host 关掉输入。
+//! [`Startup::ready`] 或 [`Startup::failed`]；最后 [`serve`] 读到 Host 关掉输入。一个进程可以服务多个工作区：入口给
+//! [`Workspaces`]（每个工作区一套内核），会话按路由表找它的工作区（app-protocol.md §15）。
 
 mod commands;
 pub mod context;
@@ -17,11 +18,11 @@ mod projection;
 mod server;
 mod subscribe;
 mod wire;
+pub mod workspaces;
 
 use std::sync::Arc;
 
 use rust_cli_base::Spawner;
-use rust_cli_kernel_api::session_api::Kernel;
 use rust_cli_protocol_core::connection::{self, Options, Peer};
 use serde_json::json;
 use tokio::io::AsyncBufRead;
@@ -29,6 +30,7 @@ use tokio::io::AsyncBufRead;
 pub use context::Context;
 pub use headers::HostHeaders;
 pub use server::Defaults;
+pub use workspaces::{Hosted, Workspaces};
 
 /// 存储的启动状态（`startup/storageState`，`zcodeStorageStartupStateSchema`）：checking → ready / failed。迁移与备份只由
 /// Node 的存储准备 Worker 做，这里只报本进程打开会话库的结果。
@@ -88,11 +90,11 @@ impl Startup {
     }
 }
 
-/// 读循环：处理 Host 的请求直到它关掉输入。
+/// 读循环：处理 Host 的请求直到它关掉输入。`workspaces` 给每个工作区一套内核（app-protocol.md §15）。
 pub async fn serve<R>(
     reader: R,
     context: Arc<Context>,
-    kernel: Arc<dyn Kernel>,
+    workspaces: Arc<dyn Workspaces>,
     defaults: Defaults,
     spawner: Spawner,
     options: Options,
@@ -103,7 +105,7 @@ where
     let peer: Peer = context.peer.clone();
     let server = Arc::new(server::Server::new(
         context,
-        kernel,
+        workspaces,
         spawner.clone(),
         defaults,
     ));

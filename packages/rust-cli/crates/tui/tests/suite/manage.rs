@@ -142,13 +142,9 @@ async fn mode_without_arguments_opens_a_picker() {
         ui.key(KeyCode::Down);
         ui.key(KeyCode::Enter);
         ui.confirm_full_access().await;
-        // 确认之后不另说一句（Puffin）：footer 的模式（最后一行）跟着变。
+        // 确认之后不另说一句（Puffin）：footer 的模式（状态栏第 1 行）跟着变。
         let screen = ui.wait_for("Full access ⇧⇥").await;
-        let footer = screen
-            .lines()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("");
+        let footer = super::support::status_row(&screen);
         assert!(footer.contains("Full access"), "{screen}");
         // 再打开时当前值跟着变。
         ui.submit("/mode");
@@ -459,7 +455,8 @@ async fn plan_with_a_description_enters_plan_mode_and_sends_it() {
         ui.wait("the first reply", |s| idle(s, "   hello")).await;
         ui.submit("/plan write a parser");
         let screen = ui.wait("the reply", |s| idle(s, "   planning")).await;
-        assert!(screen.contains("Plan mode"), "{screen}");
+        // 状态栏写 `Plan · `（2026-11-12 起输入框上方不再说模式的一句）。
+        assert!(screen.contains("Plan · "), "{screen}");
         // `/plan open` 见 plan_open.rs（要有能给出路径事实的执行环境）。
     })
     .await;
@@ -577,7 +574,8 @@ async fn esc_puts_the_theme_back_and_typing_filters_the_list() {
     assert!(writes.written.lock().unwrap().is_empty());
 }
 
-/// 写不成时说出原因，主题仍然换了（同 Puffin）：再打开时它是 `current`。
+/// 写不成时说出原因，主题仍然换了（同 Puffin）：再打开时它是 `current`。说法是三样偏好共用的一句（tui-kit.md §4.5
+/// 「偏好写不成时说一句」）：只在这次运行有效。
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_theme_write_still_changes_the_theme() {
     let model = GatedModel::scripted(Vec::new());
@@ -591,7 +589,8 @@ async fn a_failed_theme_write_still_changes_the_theme() {
         ui.wait_for("follows your terminal").await;
         ui.key(KeyCode::Down);
         ui.key(KeyCode::Enter);
-        ui.wait_for("Unable to save the theme: disk full").await;
+        ui.wait_for("Couldn't save the theme, so it holds for this run only: disk full")
+            .await;
         ui.submit("/theme");
         let list = ui.wait_for("follows your terminal").await;
         assert!(theme_row(&list, "Puffin").contains("current"), "{list}");

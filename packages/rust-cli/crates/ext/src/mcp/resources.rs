@@ -5,6 +5,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use rust_cli_kernel_api::classifier::ClassifierInput;
 use rust_cli_kernel_api::tool::{
     PromptContext, Tool, ToolError, ToolOutput, ToolProgress, ToolUseContext, failed, text,
 };
@@ -13,7 +14,7 @@ use tokio::sync::mpsc;
 
 use super::connection;
 use super::manager::{Inner, resource_servers};
-use super::rpc::{self, RpcError};
+use super::rpc::{self, Client, RpcError};
 use rust_cli_kernel_api::tool_names;
 
 pub(crate) const LIST: &str = tool_names::LIST_MCP_RESOURCES;
@@ -34,15 +35,48 @@ const RESOURCE_KEYS: &[&str] = &[
 /// 结果的字符上限（通用值只定义在 kernel-api）。
 const MAX_RESULT_CHARS: usize = rust_cli_kernel_api::tool::DEFAULT_MAX_RESULT_CHARS;
 
-/// 三个资源工具，按名字排序（和其他内置工具一起按名字排）。
-pub(crate) fn tools(manager: Weak<Inner>) -> Vec<Arc<dyn Tool>> {
+/// 三个资源工具，按名字排序（和其他内置工具一起按名字排）。`managers` 是这次运行看得到的连接：内核级的那一份，
+/// 有时加上顶层会话自己的那一份（工作线 F145，ext.md §3.9）。
+pub(crate) fn tools(managers: Vec<Weak<Inner>>) -> Vec<Arc<dyn Tool>> {
+    let managers = Managers(managers);
     vec![
         Arc::new(ListResources {
-            manager: manager.clone(),
+            managers: managers.clone(),
         }),
         Arc::new(ReadResourceDir),
-        Arc::new(ReadResource { manager }),
+        Arc::new(ReadResource { managers }),
     ]
+}
+
+/// 资源工具看得到的管理器。
+#[derive(Clone)]
+struct Managers(Vec<Weak<Inner>>);
+
+/// 一个有 resources 能力的已连接服务器：名字、客户端与它所在的管理器。
+type ResourceServer = (String, Arc<Client>, Arc<Inner>);
+
+impl Managers {
+    /// 还在的管理器；一个都不在时报错。
+    fn alive(&self) -> Result<Vec<Arc<Inner>>, ToolError> {
+        let alive: Vec<Arc<Inner>> = self.0.iter().filter_map(Weak::upgrade).collect();
+        if alive.is_empty() {
+            return Err(failed("MCP is shut down".to_owned()));
+        }
+        Ok(alive)
+    }
+
+    /// 已连接、有 resources 能力的服务器：（名字，客户端，它所在的管理器）。
+    fn servers(&self) -> Result<Vec<ResourceServer>, ToolError> {
+        Ok(self
+            .alive()?
+            .into_iter()
+            .flat_map(|inner| {
+                resource_servers(&inner)
+                    .into_iter()
+                    .map(move |(name, client)| (name, client, inner.clone()))
+            })
+            .collect())
+    }
 }
 
 /// 资源对象按 SDK schema 的顺序重排键，再加上 `server`。
@@ -61,17 +95,16 @@ fn with_server(resource: Value, server: &str) -> Value {
     Value::Object(out)
 }
 
-fn manager(weak: &Weak<Inner>) -> Result<Arc<Inner>, ToolError> {
-    weak.upgrade()
-        .ok_or_else(|| failed("MCP is shut down".to_owned()))
-}
-
 struct ListResources {
-    manager: Weak<Inner>,
+    managers: Managers,
 }
 
 #[async_trait]
 impl Tool for ListResources {
+    fn classifier_input(&self, input: &Value) -> ClassifierInput {
+        ClassifierInput::first_of(input, &["server"])
+    }
+
     fn name(&self) -> &str {
         LIST
     }
@@ -111,20 +144,19 @@ impl Tool for ListResources {
         _context: ToolUseContext,
         _progress: mpsc::Sender<ToolProgress>,
     ) -> Result<ToolOutput, ToolError> {
-        let manager = manager(&self.manager)?;
         let wanted = input.get("server").and_then(Value::as_str);
-        let servers = resource_servers(&manager);
+        let servers = self.managers.servers()?;
         if let Some(wanted) = wanted
-            && !servers.iter().any(|(name, _)| name == wanted)
+            && !servers.iter().any(|(name, ..)| name == wanted)
         {
-            let names: Vec<&str> = servers.iter().map(|(name, _)| name.as_str()).collect();
+            let names: Vec<&str> = servers.iter().map(|(name, ..)| name.as_str()).collect();
             return Err(failed(format!(
                 "Server \"{wanted}\" not found. Available servers: {}",
                 names.join(", ")
             )));
         }
         let mut all = Vec::new();
-        for (name, client) in servers {
+        for (name, client, manager) in servers {
             if wanted.is_some_and(|wanted| wanted != name) {
                 continue;
             }
@@ -150,7 +182,7 @@ impl Tool for ListResources {
 }
 
 struct ReadResource {
-    manager: Weak<Inner>,
+    managers: Managers,
 }
 
 /// 目录资源的列出：缺省构建没有打开（`isMcpSkillsEnabled` 为假），总是回答未启用。
@@ -158,6 +190,10 @@ struct ReadResourceDir;
 
 #[async_trait]
 impl Tool for ReadResourceDir {
+    fn classifier_input(&self, input: &Value) -> ClassifierInput {
+        server_and_uri(input)
+    }
+
     fn name(&self) -> &str {
         READ_DIR
     }
@@ -220,6 +256,10 @@ fn content(item: &Value) -> Value {
 
 #[async_trait]
 impl Tool for ReadResource {
+    fn classifier_input(&self, input: &Value) -> ClassifierInput {
+        server_and_uri(input)
+    }
+
     fn name(&self) -> &str {
         READ
     }
@@ -259,29 +299,35 @@ impl Tool for ReadResource {
         context: ToolUseContext,
         _progress: mpsc::Sender<ToolProgress>,
     ) -> Result<ToolOutput, ToolError> {
-        let manager = manager(&self.manager)?;
         let server = input
             .get("server")
             .and_then(Value::as_str)
             .unwrap_or_default();
         let uri = input.get("uri").and_then(Value::as_str).unwrap_or_default();
-        let servers = resource_servers(&manager);
-        let Some((_, client)) = servers.iter().find(|(name, _)| name == server) else {
-            return match manager.client(server) {
-                Some(_) => Err(failed(format!(
+        let servers = self.managers.servers()?;
+        let Some((_, client, manager)) = servers.iter().find(|(name, ..)| name == server) else {
+            let connected = self
+                .managers
+                .alive()?
+                .iter()
+                .any(|manager| manager.client(server).is_some());
+            return if connected {
+                Err(failed(format!(
                     "Server \"{server}\" does not support resources"
-                ))),
-                None => Err(failed(format!("Server \"{server}\" is not connected"))),
+                )))
+            } else {
+                Err(failed(format!("Server \"{server}\" is not connected")))
             };
         };
         let options = manager.options(server);
         let timeout = Duration::from_millis(manager.settings().tool_timeout_for(options));
+        // 同 MCP 工具的调用：读的时候服务器的询问挂在这次调用上（ext.md §3.13.2）。
         let read = client
-            .request(
+            .request_for(
+                super::asks::Caller::of(&context),
                 "resources/read",
                 json!({"uri": uri}),
-                timeout,
-                &context.cancel,
+                (timeout, &context.cancel),
             )
             .await;
         let result = match read {
@@ -303,5 +349,17 @@ impl Tool for ReadResource {
             .map(|items| items.iter().map(content).collect())
             .unwrap_or_default();
         Ok(text(json!({"contents": contents}).to_string()))
+    }
+}
+
+/// 读资源的两个工具给自动模式的分类器看的内容（auto-classifier.md §15.3）：`<server> <uri>`。
+fn server_and_uri(input: &Value) -> ClassifierInput {
+    match (input.get("server"), input.get("uri")) {
+        (Some(server), Some(uri)) => ClassifierInput::text(format!(
+            "{} {}",
+            rust_cli_kernel_api::classifier::js_text(server),
+            rust_cli_kernel_api::classifier::js_text(uri)
+        )),
+        _ => ClassifierInput::raw(input),
     }
 }

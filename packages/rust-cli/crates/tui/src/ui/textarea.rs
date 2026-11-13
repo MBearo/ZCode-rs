@@ -246,39 +246,24 @@ impl TextArea {
         self.selection = None;
     }
 
-    /// 光标前的上一个词首。
+    /// 光标前的上一个词首（边界与别的文字输入同一份，`line_edit::word_start`）。
     fn word_start(&self) -> usize {
-        let before = &self.text[..self.cursor];
-        let trimmed = before.trim_end_matches(|c: char| !c.is_alphanumeric());
-        trimmed
-            .char_indices()
-            .rev()
-            .find(|(_, c)| !c.is_alphanumeric())
-            .map_or(0, |(i, c)| i + c.len_utf8())
+        super::line_edit::word_start(&self.text, self.cursor)
     }
 
     /// 光标后的下一个词尾。
     fn word_end(&self) -> usize {
-        let after = &self.text[self.cursor..];
-        let skip = after.len()
-            - after
-                .trim_start_matches(|c: char| !c.is_alphanumeric())
-                .len();
-        let rest = &after[skip..];
-        let word = rest
-            .find(|c: char| !c.is_alphanumeric())
-            .unwrap_or(rest.len());
-        self.cursor + skip + word
+        super::line_edit::word_end(&self.text, self.cursor)
     }
 
-    /// alt+b：到上一个词首（不停在占位文字里，F26）。
+    /// alt+b、alt+←、ctrl+←：到上一个词首（不停在占位文字里，F26）。
     pub fn word_left(&mut self) {
         self.cursor = self.snap(self.word_start(), true);
         self.goal = None;
         self.selection = None;
     }
 
-    /// alt+f：到下一个词尾（不停在占位文字里，F26）。
+    /// alt+f、alt+→、ctrl+→：到下一个词尾（不停在占位文字里，F26）。
     pub fn word_right(&mut self) {
         self.cursor = self.snap(self.word_end(), false);
         self.goal = None;
@@ -319,12 +304,12 @@ impl TextArea {
         self.kill(self.line_start(), self.cursor)
     }
 
-    /// ctrl+w：删掉前一个词。
+    /// ctrl+w、ctrl / alt 加 ⌫：删掉前一个词。
     pub fn kill_word(&mut self) {
         self.kill(self.word_start(), self.cursor)
     }
 
-    /// alt+d：删掉后一个词。
+    /// alt+d、ctrl / alt 加 delete：删掉后一个词。
     pub fn kill_word_forward(&mut self) {
         self.kill(self.cursor, self.word_end())
     }

@@ -8,14 +8,17 @@
 //! 保存时写成文件；Node 的 `priority` 不是占位值时记在任务的 `metadata.priority`，投影时写回。以前只认文件，
 //! 看不到 Node 的 todo，第一次改清单还把它们删掉。
 
+use crate::{entities::todo, orm::Db};
 use async_trait::async_trait;
 use rusqlite::Connection;
 use rust_cli_kernel_api::agents::{TaskList, TaskListStore, TaskRecord, TaskStatus};
 use rust_cli_kernel_api::ids::SessionId;
+use rust_cli_kernel_api::session_facts::SessionFacts;
 use rust_cli_kernel_api::store::StoreError;
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
 
-use crate::repo::todos;
-use crate::{NodeStore, OrStorage, storage};
+use crate::session_facts::Watch;
+use crate::{NodeStore, storage};
 
 /// `todo.priority` 的占位（Task v2 没有优先级）。
 const PRIORITY: &str = "medium";
@@ -47,9 +50,14 @@ fn rows(list: &TaskList) -> Vec<(String, String, String)> {
 
 /// Node 写的 todo（`position` 升序）读成任务清单：ID 依次是 1、2…，状态不认识时按 pending。
 fn imported(conn: &Connection, session: &str) -> Result<TaskList, StoreError> {
-    let todos = todos::list(conn, session).storage()?;
-    let tasks: Vec<TaskRecord> = todos
+    let todos = todo::Entity::find()
+        .filter(todo::Column::SessionId.eq(session))
+        .order_by_asc(todo::Column::Position)
+        .all(&Db(conn))
+        .map_err(storage)?
         .into_iter()
+        .map(|row| (row.content, row.status, row.priority));
+    let tasks: Vec<TaskRecord> = todos
         .enumerate()
         .map(|(index, (subject, status, priority))| TaskRecord {
             id: (index + 1).to_string(),
@@ -79,12 +87,33 @@ pub(crate) fn project(
     session: &str,
     rows: &[(String, String, String)],
     now: i64,
-) -> Result<(), StoreError> {
+) -> Result<((), Option<SessionFacts>), StoreError> {
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .storage()?;
-    todos::replace(&tx, session, rows, now).storage()?;
-    tx.commit().storage()
+        .map_err(storage)?;
+    // 投影推进会话的活动时间（Node `updateTodos` 的 `touchSession`），所以也是会话事实的写（session-facts.md §3）。
+    let watch = Watch::start(&tx, session)?;
+    todo::Entity::delete_many()
+        .filter(todo::Column::SessionId.eq(session))
+        .exec(&Db(&tx))
+        .map_err(storage)?;
+    for (position, (content, status, priority)) in rows.iter().enumerate() {
+        todo::Entity::insert(todo::ActiveModel {
+            session_id: Set(session.into()),
+            content: Set(content.clone()),
+            status: Set(status.clone()),
+            priority: Set(priority.clone()),
+            position: Set(i64::try_from(position).unwrap_or(i64::MAX)),
+            time_created: Set(now),
+            time_updated: Set(now),
+        })
+        .exec(&Db(&tx))
+        .map_err(storage)?;
+    }
+    crate::repo::sessions::touch(&tx, session, now).map_err(storage)?;
+    let changed = watch.finish(&tx)?;
+    tx.commit().map_err(storage)?;
+    Ok(((), changed))
 }
 
 #[async_trait]
@@ -116,7 +145,7 @@ impl TaskListStore for NodeStore {
             .map_err(storage)?;
         let rows = rows(list);
         let session = session.as_str().to_owned();
-        self.with_db(move |conn, ids| {
+        self.write(move |conn, ids| {
             let now = i64::try_from(ids.now_ms()).unwrap_or(i64::MAX);
             project(conn, &session, &rows, now)
         })

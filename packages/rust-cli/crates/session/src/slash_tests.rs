@@ -34,7 +34,11 @@ fn meta(source: &str) -> ExpandedKind {
 
 #[async_trait]
 impl UserCommands for FakeCommands {
-    async fn commands(&self, _workspace: &WorkspaceRef) -> Vec<UserCommand> {
+    async fn commands(
+        &self,
+        _workspace: &WorkspaceRef,
+        _additional: &[rust_cli_kernel_api::env::EnvPath],
+    ) -> Vec<UserCommand> {
         Vec::new()
     }
 
@@ -168,7 +172,10 @@ async fn an_interrupt_during_the_expansion_keeps_the_input_and_marks_it() {
         matches!(event, KernelEvent::TurnStarted { .. })
     })
     .await;
-    built.session.send(envelope("c2", Command::Interrupt)).await;
+    built
+        .session
+        .send(envelope("c2", Command::Interrupt { target: None }))
+        .await;
     let seen = until(&mut events, finished).await;
     assert!(matches!(
         seen.last(),

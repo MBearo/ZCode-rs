@@ -66,18 +66,59 @@ fn content(presence: &PeerPresence) -> PeerPresence {
     content
 }
 
-/// `puffin-tui/cockpit.json` 里记着的分组。
-pub(super) async fn remembered(stores: Option<&dyn Stores>) -> bool {
+/// `puffin-tui/cockpit.json` 里记着的任务列表的偏好（tui-cockpit.md §3.1、§3.6）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CockpitPrefs {
+    /// ⇥ 选的按文件夹分组；缺省按需要。
+    pub by_folder: bool,
+    /// 空的输入框上 ← 打开任务列表；缺省开（tui-cockpit.md §3.6）。
+    pub left_arrow: bool,
+}
+
+impl Default for CockpitPrefs {
+    fn default() -> Self {
+        Self {
+            by_folder: false,
+            left_arrow: true,
+        }
+    }
+}
+
+impl CockpitPrefs {
+    /// 文件的内容：读不出、没有的键用缺省。
+    fn parse(text: &str) -> Self {
+        let d = Self::default();
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+            return d;
+        };
+        Self {
+            by_folder: value[BY_FOLDER].as_bool().unwrap_or(d.by_folder),
+            left_arrow: value[LEFT_ARROW].as_bool().unwrap_or(d.left_arrow),
+        }
+    }
+
+    /// 写回的内容：两样一起写（`App` 是唯一来源，不先读再改）。
+    fn text(self) -> String {
+        format!(
+            "{}\n",
+            serde_json::json!({ BY_FOLDER: self.by_folder, LEFT_ARROW: self.left_arrow })
+        )
+    }
+}
+
+/// `cockpit.json` 的键。
+const BY_FOLDER: &str = "byFolder";
+const LEFT_ARROW: &str = "leftArrow";
+
+/// 启动时读：没有小文件的存储、没有文件、读不出时用缺省。
+pub(super) async fn remembered(stores: Option<&dyn Stores>) -> CockpitPrefs {
     let Some(stores) = stores else {
-        return false;
+        return CockpitPrefs::default();
     };
-    let Ok(Some(text)) = stores.read(StoreFile::Cockpit).await else {
-        return false;
-    };
-    serde_json::from_str::<serde_json::Value>(&text)
-        .ok()
-        .and_then(|value| value["byFolder"].as_bool())
-        .unwrap_or(false)
+    match stores.read(StoreFile::Cockpit).await {
+        Ok(Some(text)) => CockpitPrefs::parse(&text),
+        _ => CockpitPrefs::default(),
+    }
 }
 
 impl Loop<'_> {
@@ -207,7 +248,8 @@ impl Loop<'_> {
             KernelEvent::TurnFinished { outcome, .. } => {
                 self.cockpit.now = None;
                 let failed = match outcome {
-                    TurnOutcome::Failed { message } => Some(message.clone()),
+                    TurnOutcome::Failed { message, .. }
+                    | TurnOutcome::PromptBlocked { message } => Some(message.clone()),
                     _ => None,
                 };
                 self.turn_note(wall, failed);
@@ -303,7 +345,10 @@ impl Loop<'_> {
     /// ⌃x（§1.3）：现在的会话同 esc；别的进程经它的收件箱。
     pub(super) fn cockpit_stop(&mut self, address: Option<PeerAddress>) {
         let Some(address) = address else {
-            self.send(super::session::Sent::Interrupt, Command::Interrupt);
+            self.send(
+                super::session::Sent::Interrupt,
+                Command::Interrupt { target: None },
+            );
             return;
         };
         let kernel = self.kernel.clone();
@@ -333,17 +378,31 @@ impl Loop<'_> {
         );
     }
 
-    pub(super) fn cockpit_remember(&mut self, by_folder: bool) {
+    /// 任务列表的偏好按 `App` 里现在的值整份写（tui-cockpit.md §3.6）：以前只写 `byFolder`，加了 ← 的开关后各写各的会
+    /// 互相盖掉。
+    pub(super) fn cockpit_remember(&mut self, pref: crate::ui::preferences::Pref) {
         let Some(stores) = self.options.services.stores.clone() else {
             return;
         };
-        let text = format!("{{\"byFolder\":{by_folder}}}\n");
+        let text = CockpitPrefs {
+            by_folder: self.app.cockpit_by_folder,
+            left_arrow: self.app.cockpit_left_arrow,
+        }
+        .text();
         self.pending.push(
             async move {
-                let _ = stores.write(StoreFile::Cockpit, text).await;
-                Done::Projects(ProjectsDone::Accepted)
+                // 缺陷修复（2026-11-12，tui-kit.md §4.5「偏好写不成时说一句」）：以前丢掉写的结果，写不成时什么都不说，
+                // 下次启动时开关悄悄回到旧值。
+                match stores.write(StoreFile::Cockpit, text).await {
+                    Ok(()) => Done::Projects(ProjectsDone::Accepted),
+                    Err(reason) => Done::Projects(ProjectsDone::Unsaved { pref, reason }),
+                }
             }
             .boxed(),
         );
     }
 }
+
+#[cfg(test)]
+#[path = "cockpit_tests.rs"]
+mod tests;

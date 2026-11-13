@@ -77,8 +77,8 @@ fn shell_words(text: &str) -> Vec<String> {
     words
 }
 
-/// 替换进去的值里的 `!` 先转义，参数不能注入 `!` 命令。
-fn escape_bang(value: &str) -> String {
+/// 替换进去的值里的 `!` 先转义，参数不能注入 `!` 命令（插件正文里的配置值同样，ext.md §4.10）。
+pub(crate) fn escape_bang(value: &str) -> String {
     let value = value.replace("`!", "` !").replace("!`", "! `");
     let mut out = String::with_capacity(value.len());
     let mut previous: Option<char> = None;

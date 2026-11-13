@@ -56,18 +56,35 @@ pub fn pick(keys: &[(String, String)]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// 键作为段：键 fg2，标签 fg3，两对之间两个空格。
+/// 两对键之间的空白（[`spans`] 排进去的、[`split_pairs`] 认出来的同一段）。
+pub const PAIR_GAP: &str = "  ";
+
+/// 键作为段：键 fg2，标签 fg3，两对之间两个空格（[`PAIR_GAP`]）。
 pub fn spans(theme: &Theme, keys: &[(String, String)]) -> Vec<Span> {
     let mut out = Vec::new();
     for (i, (k, l)) in keys.iter().enumerate() {
         if i > 0 {
-            out.push(Span::new("  ", Style::DEFAULT));
+            out.push(Span::new(PAIR_GAP, Style::DEFAULT));
         }
         out.push(Span::new(k.clone(), theme.fg2));
         if !l.is_empty() {
             out.push(Span::new(format!(" {l}"), theme.fg3));
         }
     }
+    out
+}
+
+/// [`spans`] 排出的段按对拆开（去掉对与对之间的 [`PAIR_GAP`]）。没有这段空白的（一句说明）是一份。
+pub fn split_pairs(spans: Vec<Span>) -> Vec<Vec<Span>> {
+    let mut out: Vec<Vec<Span>> = vec![Vec::new()];
+    for span in spans {
+        if span.text == PAIR_GAP && span.style == Style::DEFAULT {
+            out.push(Vec::new());
+        } else if let Some(last) = out.last_mut() {
+            last.push(span);
+        }
+    }
+    out.retain(|pair| !pair.is_empty());
     out
 }
 

@@ -7,7 +7,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::InteractionId;
 use crate::orchestration::InteractionRequest;
-use crate::permission::PermissionRule;
 
 /// 待处理的交互多久没回答就通知（6000 ms）：TUI 的终端通知（检查的间隔与“多久
 /// 没按键”的门槛）与权限询问的 Notification hook 用同一个值。F58：以前 tui 与 session
@@ -18,10 +17,11 @@ pub const NOTIFY_AFTER: Duration = Duration::from_secs(6);
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "decision", rename_all = "snake_case")]
 pub enum PermissionAnswer {
-    /// 允许；`remember` 是用户选择一并加入的规则。
+    /// 允许；`remember` 是一并套用的权限更新：用户的「总是允许」（[`crate::permission_updates::PermissionUpdate::always_allow`]）、
+    /// PermissionRequest hook 的 `updatedPermissions`（docs/specs/rust-cli/permission-updates.md §2）。
     Allow {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        remember: Vec<crate::permission::PermissionRule>,
+        remember: Vec<crate::permission_updates::PermissionUpdate>,
     },
     /// 拒绝；`feedback` 是用户附带的说明，会转给模型。
     Deny {
@@ -89,7 +89,7 @@ pub enum PlanApprovalAnswer {
     },
 }
 
-/// 一个询问的回答：三种询问各一种（工作线 F134，审查 K4）。以前是 `serde_json::Value`：前端 `to_value`、工具
+/// 一个询问的回答：每种询问各一种（工作线 F134，审查 K4；MCP-ELICIT 加了 MCP 的两种）。以前是 `serde_json::Value`：前端 `to_value`、工具
 /// `from_value(..).ok()`，形状不对时一律当拒绝。JSON 的形状不变（`untagged`：就是里面那种回答的 JSON，三种的
 /// `decision` 不重名）；App 协议的回答在 protocol-zcode 的边界换成它。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -98,17 +98,28 @@ pub enum Answer {
     Permission(PermissionAnswer),
     Question(QuestionAnswer),
     PlanApproval(PlanApprovalAnswer),
+    /// MCP 的 elicitation（`accept` / `decline` / `cancel`，与上面三种的 `decision` 不重名）。
+    McpElicitation(crate::mcp_ask::ElicitationAnswer),
+    /// MCP 的 sampling 确认（`sampling_allowed` / `sampling_denied`）。
+    McpSampling(crate::mcp_ask::SamplingAnswer),
 }
 
 impl Answer {
     /// 没有人能回答时按询问的种类给的回答：权限询问是 `permission`（`-p` 是 `Unavailable`，`-p` 里的后台子代理是
-    /// `NoPrompts`），提问是不回答，计划审批是继续计划（工具按这几种与“没有回答”同样处理）。
+    /// `NoPrompts`），提问是不回答，计划审批是继续计划（工具按这几种与“没有回答”同样处理）；MCP 的 elicitation 是取消、
+    /// sampling 是拒绝（docs/specs/rust-cli/ext.md §3.13.5）。
     pub fn nobody(request: &InteractionRequest, permission: PermissionAnswer) -> Self {
         match request {
             InteractionRequest::Permission { .. } => Self::Permission(permission),
             InteractionRequest::Question { .. } => Self::Question(QuestionAnswer::Declined),
             InteractionRequest::PlanApproval { .. } => {
                 Self::PlanApproval(PlanApprovalAnswer::KeepPlanning { feedback: None })
+            }
+            InteractionRequest::McpElicitation { .. } => {
+                Self::McpElicitation(crate::mcp_ask::ElicitationAnswer::Cancel)
+            }
+            InteractionRequest::McpSampling { .. } => {
+                Self::McpSampling(crate::mcp_ask::SamplingAnswer::SamplingDenied)
             }
         }
     }
@@ -124,11 +135,18 @@ impl Answer {
             Self::Question(QuestionAnswer::Declined) => "declined",
             Self::PlanApproval(PlanApprovalAnswer::Approve { .. }) => "approve",
             Self::PlanApproval(PlanApprovalAnswer::KeepPlanning { .. }) => "keep_planning",
+            Self::McpElicitation(crate::mcp_ask::ElicitationAnswer::Accept { .. }) => "accept",
+            Self::McpElicitation(crate::mcp_ask::ElicitationAnswer::Decline) => "decline",
+            Self::McpElicitation(crate::mcp_ask::ElicitationAnswer::Cancel) => "cancel",
+            Self::McpSampling(crate::mcp_ask::SamplingAnswer::SamplingAllowed { .. }) => {
+                "sampling_allowed"
+            }
+            Self::McpSampling(crate::mcp_ask::SamplingAnswer::SamplingDenied) => "sampling_denied",
         }
     }
 
-    /// 用户选“不再询问”时一并加入的规则（权限询问的 `Allow { remember }`）；其余回答没有。
-    pub fn remembered(&self) -> &[PermissionRule] {
+    /// 允许时一并套用的权限更新（权限询问的 `Allow { remember }`）；其余回答没有。
+    pub fn remembered(&self) -> &[crate::permission_updates::PermissionUpdate] {
         match self {
             Self::Permission(PermissionAnswer::Allow { remember }) => remember,
             Self::Permission(
@@ -137,7 +155,9 @@ impl Answer {
                 | PermissionAnswer::NoPrompts,
             )
             | Self::Question(_)
-            | Self::PlanApproval(_) => &[],
+            | Self::PlanApproval(_)
+            | Self::McpElicitation(_)
+            | Self::McpSampling(_) => &[],
         }
     }
 }
@@ -167,7 +187,10 @@ impl TryFrom<Answer> for PermissionAnswer {
     fn try_from(answer: Answer) -> Result<Self, Answer> {
         match answer {
             Answer::Permission(answer) => Ok(answer),
-            other @ (Answer::Question(_) | Answer::PlanApproval(_)) => Err(other),
+            other @ (Answer::Question(_)
+            | Answer::PlanApproval(_)
+            | Answer::McpElicitation(_)
+            | Answer::McpSampling(_)) => Err(other),
         }
     }
 }
@@ -178,7 +201,10 @@ impl TryFrom<Answer> for QuestionAnswer {
     fn try_from(answer: Answer) -> Result<Self, Answer> {
         match answer {
             Answer::Question(answer) => Ok(answer),
-            other @ (Answer::Permission(_) | Answer::PlanApproval(_)) => Err(other),
+            other @ (Answer::Permission(_)
+            | Answer::PlanApproval(_)
+            | Answer::McpElicitation(_)
+            | Answer::McpSampling(_)) => Err(other),
         }
     }
 }
@@ -189,7 +215,51 @@ impl TryFrom<Answer> for PlanApprovalAnswer {
     fn try_from(answer: Answer) -> Result<Self, Answer> {
         match answer {
             Answer::PlanApproval(answer) => Ok(answer),
-            other @ (Answer::Permission(_) | Answer::Question(_)) => Err(other),
+            other @ (Answer::Permission(_)
+            | Answer::Question(_)
+            | Answer::McpElicitation(_)
+            | Answer::McpSampling(_)) => Err(other),
+        }
+    }
+}
+
+impl From<crate::mcp_ask::ElicitationAnswer> for Answer {
+    fn from(answer: crate::mcp_ask::ElicitationAnswer) -> Self {
+        Self::McpElicitation(answer)
+    }
+}
+
+impl From<crate::mcp_ask::SamplingAnswer> for Answer {
+    fn from(answer: crate::mcp_ask::SamplingAnswer) -> Self {
+        Self::McpSampling(answer)
+    }
+}
+
+/// ext 按询问的种类取回答：别的种类时原样退回（ext 按取消处理）。
+impl TryFrom<Answer> for crate::mcp_ask::ElicitationAnswer {
+    type Error = Answer;
+
+    fn try_from(answer: Answer) -> Result<Self, Answer> {
+        match answer {
+            Answer::McpElicitation(answer) => Ok(answer),
+            other @ (Answer::Permission(_)
+            | Answer::Question(_)
+            | Answer::PlanApproval(_)
+            | Answer::McpSampling(_)) => Err(other),
+        }
+    }
+}
+
+impl TryFrom<Answer> for crate::mcp_ask::SamplingAnswer {
+    type Error = Answer;
+
+    fn try_from(answer: Answer) -> Result<Self, Answer> {
+        match answer {
+            Answer::McpSampling(answer) => Ok(answer),
+            other @ (Answer::Permission(_)
+            | Answer::Question(_)
+            | Answer::PlanApproval(_)
+            | Answer::McpElicitation(_)) => Err(other),
         }
     }
 }

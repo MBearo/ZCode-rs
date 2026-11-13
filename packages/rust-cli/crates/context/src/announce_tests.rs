@@ -68,7 +68,7 @@ fn the_model_identity_is_announced_when_it_changes() {
     assert_eq!(text, format!("You are powered by the model {GLM_5}."));
 }
 
-/// 工作线 F121（model.md §11.1）：GLM 借 opus 的卡片形状，不借身份——身份段只写 ID，没有营销名与截止日期。
+/// 工作线 F121（model.md §11.1）：GLM 只借 opus 卡片的内核行为，不借身份——身份段只写 ID，没有营销名与截止日期。
 #[test]
 fn glm_is_announced_by_its_id_only() {
     let (text, data) = model(&[], &selection(GLM_5_3)).unwrap();

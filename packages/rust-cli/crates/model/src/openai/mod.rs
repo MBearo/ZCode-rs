@@ -14,6 +14,7 @@ mod chat_stream;
 pub(crate) mod lower;
 pub(crate) mod responses;
 mod responses_stream;
+mod whole;
 
 /// OpenAI 的文件输入要文件名；document 块没有，取 AI SDK 的缺省值（model.md §10.6，两种协议相同）。
 pub(crate) const PDF_NAME: &str = "document.pdf";

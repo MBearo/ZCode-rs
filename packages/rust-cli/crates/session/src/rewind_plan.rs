@@ -1,14 +1,10 @@
 //! rewind 的纯计算（docs/specs/rust-cli/session-lifecycle.md §5.1、§5.2）：可选消息、要撤销的
-//! checkpoint、文件恢复计划与改动统计。不做 IO。
+//! checkpoint 与文件恢复计划。不做 IO。回合的改动统计在 `turn_files`（§10.45）。
 
-use std::collections::HashMap;
-
-use rust_cli_base::text;
 use rust_cli_kernel_api::env::EnvPath;
 use rust_cli_kernel_api::env_rewind::{RestoreFile, content_hash};
-use rust_cli_kernel_api::ids::{MachineName, MessageId};
+use rust_cli_kernel_api::ids::MessageId;
 use rust_cli_kernel_api::message::{ContentBlock, Message, UserMessage, UserOrigin};
-use rust_cli_kernel_api::session_api::FileChange;
 use rust_cli_kernel_api::store::WorkspaceCheckpoint;
 use serde::Deserialize;
 
@@ -83,10 +79,13 @@ pub(crate) fn checkpoints_from<'a>(
         .collect()
 }
 
-/// checkpoint artifact 里本工程用到的字段（Node `workspaceCheckpointArtifactSchema`）。
+/// checkpoint artifact 里本工程用到的字段（Node `workspaceCheckpointArtifactSchema`，`toolName` 是必有的）。
 #[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Artifact {
     pub files: Vec<ArtifactFile>,
+    /// 写这一次的工具（回合的文件改动的 `tools`，session-lifecycle.md §10.42；回退文件的预览也列出它，§10.44）。
+    pub tool_name: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -98,42 +97,107 @@ pub(crate) struct ArtifactFile {
     pub after_content: Option<String>,
 }
 
-/// 恢复计划：按写入的逆序、按路径模拟（Node `buildWorkspaceFileRewindPlan`）。每个路径期望磁盘上是
-/// 最后一次写入后的内容，恢复成最早一次写入前的内容；中间两次写入接不上（被别的方式改过）时报冲突。
-pub(crate) fn plan(artifacts: &[Artifact]) -> Result<Vec<RestoreFile>, String> {
-    let mut order: Vec<String> = Vec::new();
-    // 路径 → (期望的磁盘内容 hash, 当前模拟到的“写入前”内容)
-    let mut files: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
-    for file in artifacts.iter().rev().flat_map(|a| a.files.iter().rev()) {
-        let Some(after) = &file.after_content else {
-            return Err(format!("the checkpoint of {} has no content", file.path));
-        };
-        let before = file.before_content.clone().filter(|_| file.existed_before);
-        match files.get_mut(&file.path) {
-            None => {
-                order.push(file.path.clone());
-                files.insert(
-                    file.path.clone(),
-                    (Some(content_hash(after.as_bytes())), before),
-                );
-            }
-            Some((_, simulated)) => {
-                if simulated.as_deref() != Some(after.as_str()) {
-                    return Err(conflict(&file.path));
+/// 一个路径按写入的逆序模拟的结果（[`walk`]）：恢复计划与预览（spec §10.53）共用。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Walked {
+    pub path: String,
+    /// 最后一次写入之后的内容的 hash：磁盘上现在应当是它（没有内容的 checkpoint 为 None）。
+    pub expected: Option<String>,
+    /// 恢复成的内容：最早一次写入之前的；那时不存在为 None。
+    pub restore: Option<String>,
+    /// 最早一次写入之前不存在：恢复就是删掉。
+    pub delete: bool,
+    pub writes: usize,
+    /// 写它的工具，去重、排序。
+    pub tools: Vec<String>,
+    pub fault: Option<Fault>,
+}
+
+/// 一个路径模拟不下去的原因。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Fault {
+    /// checkpoint 里没有写入之后的内容。
+    NoContent,
+    /// 相邻两次写入接不上（中间被别的方式改过）：较早那次写入之后的内容（期望）与较晚那次写入之前的内容（实际）的 hash。
+    Gap {
+        expected: Option<String>,
+        current: Option<String>,
+    },
+}
+
+/// 按写入的逆序、按路径模拟（Node `buildWorkspaceFileRewindPlan`）：每个路径期望磁盘上是最后一次写入后的内容，恢复成最早一次写入前的内容；
+/// 中间两次写入接不上时这个路径出错、之后的写入只计数。返回路径（按第一次遇到的顺序）与按遍历顺序第一处错误的文字（[`plan`] 照它拒绝）。
+pub(crate) fn walk(artifacts: &[Artifact]) -> (Vec<Walked>, Option<String>) {
+    let mut walked: Vec<Walked> = Vec::new();
+    let mut first_error = None;
+    for artifact in artifacts.iter().rev() {
+        for file in artifact.files.iter().rev() {
+            let before = file.before_content.clone().filter(|_| file.existed_before);
+            let index = match walked.iter().position(|w| w.path == file.path) {
+                Some(index) => index,
+                None => {
+                    walked.push(Walked {
+                        path: file.path.clone(),
+                        expected: file
+                            .after_content
+                            .as_deref()
+                            .map(|after| content_hash(after.as_bytes())),
+                        restore: None,
+                        delete: false,
+                        writes: 0,
+                        tools: Vec::new(),
+                        fault: None,
+                    });
+                    walked.len() - 1
                 }
-                *simulated = before;
+            };
+            let entry = &mut walked[index];
+            entry.writes += 1;
+            if !entry.tools.contains(&artifact.tool_name) {
+                entry.tools.push(artifact.tool_name.clone());
+                entry.tools.sort();
             }
+            // 动作看最早的那次写入（逆序走到最后的那一次）
+            entry.delete = before.is_none();
+            if entry.fault.is_some() {
+                continue;
+            }
+            let Some(after) = &file.after_content else {
+                first_error.get_or_insert_with(|| {
+                    format!("the checkpoint of {} has no content", file.path)
+                });
+                entry.fault = Some(Fault::NoContent);
+                continue;
+            };
+            if entry.writes > 1 && entry.restore.as_deref() != Some(after.as_str()) {
+                first_error.get_or_insert_with(|| conflict(&file.path));
+                entry.fault = Some(Fault::Gap {
+                    expected: Some(content_hash(after.as_bytes())),
+                    current: entry
+                        .restore
+                        .as_deref()
+                        .map(|text| content_hash(text.as_bytes())),
+                });
+                continue;
+            }
+            entry.restore = before;
         }
     }
-    Ok(order
+    (walked, first_error)
+}
+
+/// 恢复计划（[`walk`]）：有一个路径模拟不下去就整体拒绝（按遍历顺序第一处的原因）。
+pub(crate) fn plan(artifacts: &[Artifact]) -> Result<Vec<RestoreFile>, String> {
+    let (walked, error) = walk(artifacts);
+    if let Some(error) = error {
+        return Err(error);
+    }
+    Ok(walked
         .into_iter()
-        .filter_map(|path| {
-            let (expected, restore) = files.remove(&path)?;
-            Some(RestoreFile {
-                path: EnvPath::new(path),
-                expected,
-                restore: restore.map(String::into_bytes),
-            })
+        .map(|walked| RestoreFile {
+            path: EnvPath::new(walked.path),
+            expected: walked.expected,
+            restore: walked.restore.map(String::into_bytes),
         })
         .collect())
 }
@@ -141,98 +205,6 @@ pub(crate) fn plan(artifacts: &[Artifact]) -> Result<Vec<RestoreFile>, String> {
 /// 冲突的原因（每个文件一行）。
 pub(crate) fn conflict(path: &str) -> String {
     format!("Cannot restore code: {path} was changed after ZCode edited it")
-}
-
-/// 一组写入合起来的改动（每个路径：最早的写入前 → 最后的写入后），按路径排序。
-pub(crate) fn changes(artifacts: &[Artifact]) -> Vec<FileChange> {
-    let mut first: Vec<(String, String, String)> = Vec::new();
-    for file in artifacts.iter().flat_map(|a| a.files.iter()) {
-        let after = file.after_content.clone().unwrap_or_default();
-        match first.iter_mut().find(|(path, _, _)| *path == file.path) {
-            Some(entry) => entry.2 = after,
-            None => first.push((
-                file.path.clone(),
-                file.before_content.clone().unwrap_or_default(),
-                after,
-            )),
-        }
-    }
-    let mut out: Vec<FileChange> = first
-        .into_iter()
-        .map(|(path, before, after)| {
-            let (additions, deletions) = line_changes(&before, &after);
-            FileChange {
-                path,
-                additions,
-                deletions,
-                machine: MachineName::primary(),
-            }
-        })
-        .collect();
-    out.sort_by(|a, b| a.path.cmp(&b.path));
-    out
-}
-
-/// 编辑距离超过它时不再求最小 diff，按去掉公共前后缀后的行数算（上限只定义在 base 的 `text`）。
-const MAX_EDITS: usize = text::MAX_DIFF_EDITS;
-/// Myers 每一步只走同奇偶的对角线。
-const DIAGONAL_STEP: isize = 2;
-
-/// 增删行数：先去掉公共前后缀，再用 Myers 求最小编辑距离 D（与 jsdiff 的统计相同）；
-/// LCS = (N + M - D) / 2，新增 = M - LCS，删除 = N - LCS。
-fn line_changes(before: &str, after: &str) -> (u64, u64) {
-    let split = |text: &str| -> Vec<String> {
-        if text.is_empty() {
-            return Vec::new();
-        }
-        let text = text.strip_suffix('\n').unwrap_or(text);
-        text.split('\n').map(str::to_owned).collect()
-    };
-    let (old, new) = (split(before), split(after));
-    let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
-    let suffix = old[prefix..]
-        .iter()
-        .rev()
-        .zip(new[prefix..].iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    let a = &old[prefix..old.len() - suffix];
-    let b = &new[prefix..new.len() - suffix];
-    let (n, m) = (a.len(), b.len());
-    let edits = myers(a, b).unwrap_or(n + m);
-    let common = (n + m - edits) / 2;
-    ((m - common) as u64, (n - common) as u64)
-}
-
-/// Myers 贪心算法的最小编辑距离；超过 [`MAX_EDITS`] 时为 None。
-fn myers(a: &[String], b: &[String]) -> Option<usize> {
-    let (n, m) = (a.len() as isize, b.len() as isize);
-    let max = (n + m).min(MAX_EDITS as isize);
-    let offset = max + 1;
-    // 对角线 −offset..=offset。
-    let mut v = vec![0_isize; (2 * offset + 1) as usize];
-    for d in 0..=max {
-        let mut k = -d;
-        while k <= d {
-            let index = (k + offset) as usize;
-            let mut x = if k == -d || (k != d && v[index - 1] < v[index + 1]) {
-                v[index + 1]
-            } else {
-                v[index - 1] + 1
-            };
-            let mut y = x - k;
-            while x < n && y < m && a[x as usize] == b[y as usize] {
-                x += 1;
-                y += 1;
-            }
-            v[index] = x;
-            if x >= n && y >= m {
-                return Some(d as usize);
-            }
-            k += DIAGONAL_STEP;
-        }
-    }
-    None
 }
 
 #[cfg(test)]

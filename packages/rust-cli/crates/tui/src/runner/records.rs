@@ -17,7 +17,7 @@ pub(super) fn rename(title: &str) -> Command {
     }
 }
 
-/// 改名成功的提示（对照实现的原文）。
+/// 改名成功的提示（文字的出处见 provenance/tui.md）。
 pub(super) fn renamed(title: &str) -> String {
     format!("Session renamed to: {title}")
 }

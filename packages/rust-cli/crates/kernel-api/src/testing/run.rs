@@ -26,6 +26,12 @@ pub struct RecordingSink {
     steering: Mutex<Vec<String>>,
     /// `commit_metered` 的计量，按提交顺序，带同批消息的 id（usage.md §2.5）。
     metered: Mutex<Vec<(Option<crate::ids::MessageId>, crate::metering::Metered)>>,
+    /// 交来的 hook 运行（`SessionOps::hooks_ran`），按顺序。
+    hooks: Mutex<Vec<crate::hook_runs::HookInvocation>>,
+    /// 报来的子代理的开始（`SessionOps::subagent_started`），按顺序。
+    subagents: Mutex<Vec<crate::subagent_runs::SubagentStart>>,
+    /// 这个“会话”此刻的权限模式（`SessionOps::live_mode`）：测试 `set` 它，派生的子代理跟随（agents.md §4.1.3）。
+    pub mode: Arc<super::ModeCell>,
 }
 
 impl RecordingSink {
@@ -45,6 +51,14 @@ impl RecordingSink {
     pub fn metered(&self) -> Vec<(Option<crate::ids::MessageId>, crate::metering::Metered)> {
         self.metered.lock_unpoisoned().clone()
     }
+
+    pub fn hooks(&self) -> Vec<crate::hook_runs::HookInvocation> {
+        self.hooks.lock_unpoisoned().clone()
+    }
+
+    pub fn subagents(&self) -> Vec<crate::subagent_runs::SubagentStart> {
+        self.subagents.lock_unpoisoned().clone()
+    }
 }
 
 #[async_trait]
@@ -61,19 +75,55 @@ impl Interactions for RecordingSink {
 
     async fn cancel_ask(&self, _tool_use: &crate::ids::ToolUseId) {}
 
+    /// 询问当场按拒绝回答了：替答的总是后到。
+    async fn answer_ask(&self, _tool_use: &crate::ids::ToolUseId, _answer: Answer) -> bool {
+        false
+    }
+
+    /// 不持有会话：没有落更新的 owner。
+    async fn apply_permission_updates(
+        &self,
+        _updates: Vec<crate::permission_updates::PermissionUpdate>,
+    ) -> Result<(), OrchestrationError> {
+        Err(OrchestrationError::Unsupported {
+            what: "permission updates".to_owned(),
+        })
+    }
+
     fn lasting(&self) -> Option<Arc<dyn Interactions>> {
         None
     }
 }
 
-/// 不持有会话状态（[`super::NoSession`]）。
-impl super::OpsOverride for RecordingSink {}
+/// 不持有会话状态（[`super::NoSession`]）；交来的 hook 运行与子代理的开始记下。
+#[async_trait]
+impl super::OpsOverride for RecordingSink {
+    async fn hooks_ran(&self, invocation: crate::hook_runs::HookInvocation) {
+        self.hooks.lock_unpoisoned().push(invocation);
+    }
+
+    async fn subagent_started(&self, start: crate::subagent_runs::SubagentStart) {
+        self.subagents.lock_unpoisoned().push(start);
+    }
+
+    fn live_mode(&self) -> Option<Arc<dyn crate::session_ops::LiveMode>> {
+        Some(self.mode.clone())
+    }
+}
 
 #[async_trait]
 impl RunSink for RecordingSink {
     async fn commit_message(&self, message: Message) -> Result<(), StoreError> {
         self.messages.lock_unpoisoned().push(message);
         Ok(())
+    }
+
+    async fn commit_input(
+        &self,
+        message: Message,
+        _commands: Vec<crate::ids::CommandId>,
+    ) -> Result<(), StoreError> {
+        self.commit_message(message).await
     }
 
     async fn commit_metered(
@@ -173,6 +223,10 @@ impl FakeTool {
 
 #[async_trait]
 impl Tool for FakeTool {
+    fn classifier_input(&self, _input: &serde_json::Value) -> crate::classifier::ClassifierInput {
+        crate::classifier::ClassifierInput::Skip
+    }
+
     fn name(&self) -> &str {
         &self.name
     }

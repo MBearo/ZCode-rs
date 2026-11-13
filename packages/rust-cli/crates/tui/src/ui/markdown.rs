@@ -20,6 +20,8 @@ use rust_cli_tui_kit::render::StyledLine;
 use rust_cli_tui_kit::theme::ease::Ink as Nib;
 
 use super::cells::look::{MEASURE_MARGIN, MEASURE_MAX};
+use super::i18n::Lang;
+use super::i18n_kit;
 use super::ink::Ink;
 
 /// 量过宽的回答元素（Puffin `measure(…, MEASURE_MAX, MEASURE_MARGIN)`）。
@@ -27,9 +29,11 @@ pub fn measured(element: Element) -> Element {
     measure(element, MEASURE_MAX, MEASURE_MARGIN)
 }
 
-/// 完整的回答（Puffin `entries::answer`）：kit 的回答从第 3 列起，量宽 `min(宽 − 2, 99)`，按 `width` 铺。
-pub fn answer(text: &str, width: usize, ink: &Ink) -> Vec<StyledLine> {
-    let element = measured(kit::answer(&Document::parse(text), None, &ink.theme));
+/// 完整的回答（Puffin `entries::answer`）：kit 的回答从第 3 列起，量宽 `min(宽 − 2, 99)`，按 `width` 铺。`lang` 给
+/// 回答里随界面语言变的字（画不出的 Mermaid 图的原因，tui-kit.md §3.5）。
+pub fn answer(text: &str, width: usize, ink: &Ink, lang: Lang) -> Vec<StyledLine> {
+    let words = i18n_kit::markdown(lang);
+    let element = measured(kit::answer(&Document::parse(text), None, &ink.theme, words));
     Layout::lay(&element, width)
 }
 
@@ -63,9 +67,11 @@ impl Memo {
         tail: Option<&Tail>,
         width: usize,
         ink: &Ink,
+        lang: Lang,
     ) -> Vec<StyledLine> {
+        let words = i18n_kit::markdown(lang);
         let element = self.with(text, |doc, cache| {
-            measured(kit::answer_cached(doc, tail, cache, &ink.theme))
+            measured(kit::answer_cached(doc, tail, cache, &ink.theme, words))
         });
         Layout::lay(&element, width)
     }
@@ -94,6 +100,7 @@ pub fn streaming(
     stopping: bool,
     width: usize,
     ink: &Ink,
+    lang: Lang,
 ) -> (Vec<StyledLine>, bool) {
     let (laid, _) = laid_text(text, p.shown.min(text.len()));
     let theme = ink.theme;
@@ -146,7 +153,7 @@ pub fn streaming(
                 at.unwrap_or(kit::SETTLED)
             });
         }
-        let body = kit::answer_cached(doc, Some(&tail), cache, &theme);
+        let body = kit::answer_cached(doc, Some(&tail), cache, &theme, i18n_kit::markdown(lang));
         if stopping {
             measured(body)
         } else {
@@ -188,7 +195,7 @@ pub fn laid_text(text: &str, shown: usize) -> (String, usize) {
 }
 
 /// 在行首开启一个 Markdown 块的词：`#`…`######`、`-` `*` `+`、`1.` `1)`（至多九位）、`>`、围栏（Puffin
-/// `consts::is_marker`）。
+/// `consts::is_marker`），以及公式块的开头。
 fn is_marker(word: &str) -> bool {
     let hashes = word.bytes().all(|b| b == b'#') && (1..=6).contains(&word.len());
     let bullet = matches!(word, "-" | "*" | "+" | ">");
@@ -199,7 +206,10 @@ fn is_marker(word: &str) -> bool {
         (1..=9).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
     });
     let fence = (word.starts_with("```") || word.starts_with("~~~")) && !word.contains('\n');
-    hashes || bullet || ordered || fence
+    // 公式块的开头（`$$`、`\[`，tui-kit.md §3.5「流式」）：标记里的 HIDDEN 让第一帧的 `$` 是段落的字，紧跟在上一段
+    // 后面时接在它的末尾（懒续行），下一帧 `$$` 打断段落、跳到新的一行。
+    let math = (word.starts_with("$$") || word.starts_with("\\[")) && !word.contains('\n');
+    hashes || bullet || ordered || fence || math
 }
 
 #[cfg(test)]

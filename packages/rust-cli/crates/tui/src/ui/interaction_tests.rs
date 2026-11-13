@@ -55,6 +55,7 @@ fn bash(command: &str, suggestions: &[&str]) -> InteractionRequest {
             .collect(),
         rule_seed: None,
         asked_by: None,
+        once: false,
     }
 }
 
@@ -74,6 +75,7 @@ fn question() -> InteractionRequest {
             "question": "Which database?", "header": "DB", "multiSelect": false,
             "options": [{"label": "Postgres", "description": "server"}, {"label": "SQLite", "description": "file"}],
         }]),
+        asked_by: None,
     }
 }
 
@@ -81,6 +83,7 @@ fn plan() -> InteractionRequest {
     InteractionRequest::PlanApproval {
         tool_use: ToolUseId::new("tu3"),
         plan: "1. Add tests\n2. Fix it".into(),
+        asked_by: None,
     }
 }
 
@@ -154,7 +157,7 @@ fn permission_answers_by_digit_enter_or_typing() {
         answered(bash("npm test", &["npm test *"]), &[KeyCode::Char('2')]),
         resolve(
             "i1",
-            json!({"decision": "allow", "remember": [{"tool": "Bash", "content": "npm test *"}]})
+            json!({"decision": "allow", "remember": [{"type": "add_rules", "place": "local", "behavior": "allow", "rules": [{"tool": "Bash", "content": "npm test *"}]}]})
         )
     );
     // esc 停下回合，不是回答。
@@ -343,7 +346,7 @@ fn the_bash_prefix_can_be_edited() {
         press(&mut app, &[KeyCode::Enter], at),
         resolve(
             "i1",
-            json!({"decision": "allow", "remember": [{"tool": "Bash", "content": "git push *"}]})
+            json!({"decision": "allow", "remember": [{"type": "add_rules", "place": "local", "behavior": "allow", "rules": [{"tool": "Bash", "content": "git push *"}]}]})
         )
     );
 }

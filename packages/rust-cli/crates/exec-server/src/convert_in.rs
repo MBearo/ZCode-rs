@@ -23,7 +23,7 @@ use rust_cli_kernel_api::env_shell::{
 };
 use rust_cli_kernel_api::env_worktree::{WorktreeCreate, WorktreeInspect, WorktreeRemove};
 use rust_cli_kernel_api::ids::{
-    EnvironmentId, Generation, OperationId, OwnerEpoch, RunId, SessionId, ShellTaskId, ToolUseId,
+    EnvironmentId, Generation, OperationId, RunId, SessionId, ShellTaskId, ToolUseId,
 };
 use rust_cli_kernel_api::mcp::McpTransportConfig;
 
@@ -38,11 +38,11 @@ pub(crate) fn workspace(workspace: w::Workspace) -> WorkspaceRef {
     }
 }
 
+/// 线上的 `owner_epoch` 不读：它是协议的固定字段（env-remote `to_wire::WIRE_OWNER_EPOCH`），内核的操作上下文里没有它。
 pub(crate) fn context(context: w::OperationContext) -> OperationContext {
     OperationContext {
         environment: EnvironmentId::new(context.environment),
         generation: Generation::new(context.generation),
-        owner_epoch: OwnerEpoch(context.owner_epoch),
         operation: OperationId::new(context.operation),
         origin: match context.origin {
             w::Origin::Agent { session, run } => Origin::Agent {
@@ -269,8 +269,17 @@ pub(crate) fn mcp_transport(transport: wm::McpTransport) -> McpTransportConfig {
             env,
             cwd,
         },
-        wm::McpTransport::Sse { url, headers } => McpTransportConfig::Sse { url, headers },
-        wm::McpTransport::Http { url, headers } => McpTransportConfig::Http { url, headers },
+        // 执行器那一侧不做 OAuth（docs/specs/rust-cli/ext.md §3.12.8）：401 照旧是连接失败。
+        wm::McpTransport::Sse { url, headers } => McpTransportConfig::Sse {
+            url,
+            headers,
+            oauth: None,
+        },
+        wm::McpTransport::Http { url, headers } => McpTransportConfig::Http {
+            url,
+            headers,
+            oauth: None,
+        },
     }
 }
 

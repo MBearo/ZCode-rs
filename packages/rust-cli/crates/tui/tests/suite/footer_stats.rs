@@ -1,6 +1,6 @@
-//! 状态栏右侧的请求统计（docs/specs/rust-cli/tui-display.md §2.6，修复线 F27，用户决定；S2 起照 Puffin 的状态栏写
-//! `表 百分数  用掉的/窗口  ·  速度`，tui-kit.md §4.2）：真实的内核组装（会话
-//! actor、压缩模块与用量表的查询）。完成一次请求后状态栏显示 TPS、ctx，命中率只在 `/stats` 的卡里；`/resume` 之后命中率从用量行重建；压缩后
+//! 状态栏右侧的请求统计（docs/specs/rust-cli/tui-display.md §2.6，修复线 F27，用户决定；2026-11-12 起写
+//! `速度 · cache 命中 · ctx 占用 · 模型`）：真实的内核组装（会话
+//! actor、压缩模块与用量表的查询）。完成一次请求后状态栏显示 TPS、缓存命中、ctx；`/resume` 之后命中率从用量行重建；压缩后
 //! ctx 立即更新。替身模型不在模型卡片里：窗口 200,000、预留 20,000，有效窗口 180,000。修复线 F105：TPS 来自会话
 //! actor 的内存（只有工具调用的请求也有，换会话之后没有）。
 use std::sync::Arc;
@@ -87,8 +87,9 @@ async fn requested(model: &GatedModel, count: usize) {
 
 /// 一次请求：开始 1000、首字 3000、结束 6000，输出 120 → 120 × 1000 / 3000 = 40 tok/s；输入 200、缓存读 800（Node
 /// 的输入是 1000）→ 80%；上下文 1120 / 180,000 → ctx 0.6%。流式中缓存还没有（还没有完成的请求），速度是现场的估算。
+/// 2026-11-12 起缓存命中回到状态栏（tui-display.md §2.6），以前只在 `/stats` 的卡里。
 #[tokio::test(flavor = "multi_thread")]
-async fn a_finished_request_shows_speed_and_context_and_keeps_the_cache_on_the_card() {
+async fn a_finished_request_shows_speed_cache_and_context() {
     let (model, mut senders) = GatedModel::new(1);
     let clock = Arc::new(ManualClock::default());
     let setup = Setup {
@@ -103,19 +104,18 @@ async fn a_finished_request_shows_speed_and_context_and_keeps_the_cache_on_the_c
         requested(&gated, 1).await;
         clock.set(3_000);
         send(&senders[0], head("streaming line", usage(200, 800, 0)));
-        // 流式中速度是现场的估算（Puffin `sped`，kit `live_speed`）。
-        ui.wait_for("streaming line").await;
+        // 流式中速度是现场的估算（Puffin `sped`，kit `live_speed`）；还没有完成的请求，没有缓存。
+        let screen = ui.wait_for("streaming line").await;
+        assert!(!screen.contains("cache "), "{screen}");
         // 流结束（发送端释放）时读结束时刻。
         clock.set(6_000);
         finish(senders.remove(0), tail(usage(200, 800, 0), 120));
         let screen = ui
             .wait("the stats", |s| {
-                idle(s, "streaming line") && s.contains(" 1%  1.1k/180k  ·  40 tok/s")
+                idle(s, "streaming line") && s.contains("40 tok/s · cache 80.0% · ctx 0.6%")
             })
             .await;
-        assert!(!screen.contains("cache"), "{screen}");
-        ui.submit("/stats");
-        ui.wait_for("80% of input from cache").await;
+        assert!(!screen.contains("/180k"), "{screen}");
     })
     .await;
 }
@@ -161,13 +161,13 @@ async fn the_hit_rate_is_rebuilt_from_the_usage_rows_after_resume() {
         ui.submit("second");
         let screen = ui
             .wait("the second reply", |s| {
-                idle(s, "two") && s.contains("/180k")
+                idle(s, "two") && s.contains("cache 40.0% · ctx ")
             })
             .await;
         assert!(!screen.contains("tok/s"), "{screen}");
         ui.submit("/clear");
         let screen = ui
-            .wait("the cleared screen", |s| !s.contains("/180k"))
+            .wait("the cleared screen", |s| !s.contains("cache "))
             .await;
         assert!(!screen.contains("two"), "{screen}");
         // 列表先于会话打开（草稿 `/resume `），会话还扣着时没有行（Puffin 的列表读到之前什么都没有）。
@@ -183,17 +183,14 @@ async fn the_hit_rate_is_rebuilt_from_the_usage_rows_after_resume() {
         .await;
         ui.key(KeyCode::Enter);
         ui.wait("the resumed session", |s| {
-            !s.contains("› /resume") && s.contains("two") && s.contains("/180k")
+            !s.contains("› /resume") && s.contains("two") && s.contains("cache 40.0% · ctx ")
         })
         .await;
-        ui.submit("/stats");
-        ui.wait_for("40% of input from cache").await;
     })
     .await;
 }
 
-/// 压缩结果提交后 ctx 立即按压缩后的历史更新（不等下一条回复）：150,001 / 180,000 → 83%（Puffin 的整数），压缩后只剩
-/// 摘要 → 不到 1k。
+/// 压缩结果提交后 ctx 立即按压缩后的历史更新（不等下一条回复）：150,001 / 180,000 → 83.3%，压缩后只剩摘要 → 不到 1%。
 #[tokio::test(flavor = "multi_thread")]
 async fn the_context_share_updates_once_the_conversation_is_compacted() {
     let model = GatedModel::scripted(vec![
@@ -206,26 +203,18 @@ async fn the_context_share_updates_once_the_conversation_is_compacted() {
     };
     with_ui(model, setup, |mut ui| async move {
         ui.submit("first");
-        ui.wait("the big reply", |s| idle(s, " 83%  150k/180k"))
-            .await;
+        ui.wait("the big reply", |s| idle(s, "ctx 83.3%")).await;
         ui.submit("/compact");
         ui.wait_for("✓ Compact").await;
-        // 压缩后的历史只剩摘要的续写消息，约 700 个 token：用掉的数不到 1k（Puffin 的数不带单位）。
-        let screen = ui
-            .wait("the new share", |s| {
-                s.lines()
-                    .any(|l| l.contains("/180k") && !l.contains("150k/"))
-            })
-            .await;
-        assert!(!screen.contains("cache"), "{screen}");
+        // 压缩后的历史只剩摘要的续写消息，约 700 个 token：不到 1%。
+        let screen = ui.wait("the new share", |s| s.contains("ctx 0.")).await;
         // 摘要请求不是主回合请求：命中率仍是第一次请求的值。
-        ui.submit("/stats");
-        ui.wait_for("0% of input from cache").await;
+        assert!(screen.contains("cache 0.0%"), "{screen}");
     })
     .await;
 }
 
-/// 中文界面与浅色主题：窗口的大小是次要文字（不是 dim 的灰），没有缓存的词。
+/// 中文界面与浅色主题：两个百分数的名字是次要文字（不是 dim 的灰），缓存与上下文都写中文的名字。
 #[tokio::test(flavor = "multi_thread")]
 async fn chinese_and_light_themes_show_the_same_items() {
     let model = GatedModel::scripted(vec![reply("好的", usage(200, 800, 1), 1)]);
@@ -241,16 +230,19 @@ async fn chinese_and_light_themes_show_the_same_items() {
         ui.submit("你好");
         let screen = ui
             .wait("the reply", |s| {
-                s.contains(" 1%  1k/180k") && !s.contains("esc 停止")
+                s.contains("缓存 80.0% · 上下文 ") && !s.contains("esc 停止")
             })
             .await;
-        assert!(!screen.contains("缓存"), "{screen}");
+        assert!(
+            !screen.contains("cache") && !screen.contains("ctx"),
+            "{screen}"
+        );
         // 次要文字经 `Ink::secondary`（`fg3`，tui-kit.md §3.4）。上下文这组数从背景淡入，等它落定。
         let secondary = colors.ink().secondary().fg_color();
         let settled = async {
             loop {
                 let buffer = ui.frame();
-                let (x, y) = buffer.find("/180k").expect("the window size");
+                let (x, y) = buffer.find("上下文").expect("the context word");
                 if buffer.style_at(y, x).fg_color() == secondary {
                     break;
                 }
@@ -259,7 +251,7 @@ async fn chinese_and_light_themes_show_the_same_items() {
         };
         tokio::time::timeout(Duration::from_secs(10), settled)
             .await
-            .unwrap_or_else(|_| panic!("the window size never settled:\n{}", ui.screen()));
+            .unwrap_or_else(|_| panic!("the context word never settled:\n{}", ui.screen()));
     })
     .await;
 }
@@ -329,7 +321,7 @@ async fn a_tool_only_request_has_tps_until_the_session_changes() {
         finish(after, reply("noted", usage(200, 800, 0), 30));
         let screen = ui.wait("the reply", |s| idle(s, "noted")).await;
         assert!(screen.contains(" tok/s"), "{screen}");
-        assert!(screen.contains("/180k  ·  "), "{screen}");
+        assert!(screen.contains(" tok/s · cache "), "{screen}");
         ui.submit("/clear");
         let screen = ui
             .wait("the cleared screen", |s| !s.contains("noted"))
@@ -345,7 +337,7 @@ async fn a_tool_only_request_has_tps_until_the_session_changes() {
         // 冷打开：TPS 要等下一个完成的请求。
         let screen = ui
             .wait("the resumed session", |s| {
-                !s.contains("› /resume") && s.contains("noted") && s.contains("/180k")
+                !s.contains("› /resume") && s.contains("noted") && s.contains("ctx ")
             })
             .await;
         assert!(!screen.contains("tok/s"), "{screen}");

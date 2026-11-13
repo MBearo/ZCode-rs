@@ -9,9 +9,9 @@ use crate::dto::command::{
 };
 use crate::dto::core::{EnvFacts, OperationContext, Origin, PathFacts, PathStyle, Workspace};
 use crate::dto::files::{
-    DirEntry, FileContent, FileKind, FileStat, FileWritten, GlobFiles, GlobMatches, GrepFileLines,
-    GrepLine, GrepLineKind, GrepMode, GrepOutcome, GrepSearch, GrepSubmatch, PdfRender, PutFile,
-    ReadText, RenderPdfPages, TextRead, TextSlice, WritePrecondition,
+    DirEntry, FileContent, FileKind, FileStat, FileTail, FileWritten, GlobFiles, GlobMatches,
+    GrepFileLines, GrepLine, GrepLineKind, GrepMode, GrepOutcome, GrepSearch, GrepSubmatch,
+    PdfRender, PutFile, ReadText, RenderPdfPages, TextRead, TextSlice, WritePrecondition,
 };
 use crate::dto::git::{
     GitDiff, GitSnapshot, GitStatus, WorktreeChanges, WorktreeCreate, WorktreeCreated,
@@ -136,6 +136,11 @@ pub(crate) fn requests() -> Vec<Request> {
                 max_lines: Some(10),
                 max_bytes: None,
             },
+        },
+        Request::ReadTail {
+            workspace: ws(),
+            path: "/w/a.output".to_owned(),
+            max_bytes: 8192,
         },
         Request::PutFile {
             workspace: ws(),
@@ -300,6 +305,7 @@ pub(crate) fn requests() -> Vec<Request> {
         Request::GitDiff {
             workspace: workspace(),
             cwd: "/w/sub".to_owned(),
+            numstat_only: false,
         },
         Request::WorktreeCreate {
             context: context("op-wt"),
@@ -400,6 +406,10 @@ pub(crate) fn replies() -> Vec<Reply> {
                 mtime_ms: 5,
                 version: "v1".to_owned(),
             },
+        }),
+        Reply::ReadTail(FileTail {
+            bytes: blob(0, 2),
+            total_bytes: 9,
         }),
         Reply::PutFile(FileWritten {
             version: "v3".to_owned(),

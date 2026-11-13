@@ -7,6 +7,7 @@
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
+use rust_cli_kernel_api::classifier::ClassifierInput;
 use rust_cli_kernel_api::env::{CommandEvent, CommandKind, StartCommand};
 use rust_cli_kernel_api::env_shell::{
     self, BackgroundCommand, BackgroundKind, BackgroundTask, CwdScope, MonitorSocket,
@@ -129,6 +130,10 @@ async fn started(events: &mut CommandEvents) -> Result<String, ToolError> {
 
 #[async_trait]
 impl Tool for MonitorTool {
+    fn classifier_input(&self, input: &Value) -> ClassifierInput {
+        crate::classifier_input::monitor(input)
+    }
+
     fn name(&self) -> &str {
         NAME
     }

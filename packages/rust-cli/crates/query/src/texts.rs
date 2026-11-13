@@ -49,6 +49,10 @@ pub(crate) fn output_limit_exhausted(max_tokens: u32) -> String {
 pub(crate) const CONTEXT_WINDOW_EXHAUSTED: &str =
     "API Error: The model has reached its context window limit.";
 
+/// 没有输出的窗口用满当成上下文超限时的说明（provider-errors.md §3.7；Node `createEmptyContextExceededError` 的原文）。
+pub(crate) const CONTEXT_WINDOW_FULL_WITHOUT_OUTPUT: &str =
+    "Model request exceeded the provider context window.";
+
 /// 工具边界并入的插话（human 来源的格式，
 /// 工作中收到消息的前缀在前；产品名按替换表换成 ZCode），外面包 `<system-reminder>`。
 pub(crate) fn queued_prompt(prompt: &str) -> String {
@@ -71,4 +75,13 @@ pub(crate) fn truncated_error(error: &ModelError) -> String {
         _ => "Connection lost mid-response.",
     };
     format!("API Error: {what} The response above may be incomplete.")
+}
+
+/// Stop hook 连续阻塞到上限时给前端的警告（只供显示，query.md §3 的 Stop hooks）。变量名是本工程读的
+/// `ZCODE_STOP_HOOK_BLOCK_CAP`（config.md §2.5 的改名规则）。
+pub(crate) fn stop_hook_block_cap(blocked: u32) -> String {
+    format!(
+        "A hook blocked the turn from ending {blocked} consecutive times \u{2014} overriding and ending turn. For Stop/SubagentStop hooks, check stop_hook_active in the input and return success while it's true. Set {} to raise this limit.",
+        rust_cli_base::names::env::ZCODE_STOP_HOOK_BLOCK_CAP
+    )
 }

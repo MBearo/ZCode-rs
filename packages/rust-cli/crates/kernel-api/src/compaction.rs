@@ -7,11 +7,12 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::env::WorkspaceRef;
-use crate::ids::{AgentId, SessionId};
+use crate::ids::{AgentId, MessageId, SessionId};
 use crate::message::{
     AttachmentMessage, CompactBoundary, CompactTrigger, ContentBlock, ImageSource, Message,
     SystemMessage, ToolResultContent, Usage, UserMessage,
 };
+use crate::metering::ModelCall;
 use crate::model::ModelSelection;
 use crate::orchestration::{ContextRequest, OrchestrationError};
 use crate::permission::PermissionMode;
@@ -32,11 +33,28 @@ pub struct CompactRequest {
     /// 子代理里的压缩带子代理 ID。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentId>,
+    /// 压缩所属的顶层会话：子代理里是启动它的会话；None 是 `session` 自己。摘要请求（[`crate::orchestration::QueryRequest::root`]）与
+    /// 压缩的 hook 带上它，经宿主取账号凭据的来源按它找会话（docs/specs/rust-cli/platform.md §5.3）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<SessionId>,
     /// 触发反应式压缩的上下文超限错误给出的 token 差（由
     /// [`prompt_too_long_gap`] 解析）；压缩核心用它播种保留的组数、决定全部摘要时从头裁掉多少
     /// （docs/specs/rust-cli/compact.md §3.1）。其他触发为 None。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_token_gap: Option<u64>,
+    /// 会话的附加工作目录（docs/specs/rust-cli/session-dirs.md §3.3）：压缩附件里的环境段与清单按它。serde 缺省为空。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_directories: Vec<crate::env::EnvPath>,
+    /// 压缩所属会话的偏好（docs/specs/rust-cli/app-prefs.md §4.2）：摘要请求带着它（关了自动记忆时宣布里没有 MEMORY.md）。serde 缺省不关。
+    #[serde(
+        default,
+        skip_serializing_if = "crate::session_preferences::SessionPreferences::is_default"
+    )]
+    pub preferences: crate::session_preferences::SessionPreferences,
+    /// 压缩所属会话这一刻钉住的模型可见输入（docs/specs/rust-cli/context.md §15.3）：摘要请求的 system 与主线程逐字相同（压缩完才
+    /// 重钉）。只在内存。
+    #[serde(skip)]
+    pub prompt: std::sync::Arc<crate::session_prompt::SessionPrompt>,
 }
 
 /// 上下文超限错误文本里的 token 差，认两种句式（docs/specs/rust-cli/compact.md §3.1）：
@@ -129,6 +147,10 @@ pub struct ContextOccupancy {
     /// （不会主动压缩）时为 None。serde 缺省 None。
     #[serde(default)]
     pub compact_at: Option<u64>,
+    /// 模型的标称窗口（compact.md §2.1）：配置给的窗口，否则模型自己的卡片；都没有时 None。不扣输出的预留、
+    /// 不看窗口覆盖：前端的上下文环按它画上限（照 Node）。压缩判定与 TUI 的 footer 用 `max_tokens`。serde 缺省 None、为 None 时不写出（旧的形状不变）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<u64>,
 }
 
 impl ContextOccupancy {
@@ -156,10 +178,27 @@ pub fn used_percent(used_tokens: u64, window: u64) -> u64 {
     FULL - (left.round().max(0.0) as u64).min(FULL)
 }
 
+/// 摘要请求的计量（docs/specs/rust-cli/usage.md §2.1.2）：压缩器每发完一次摘要请求交出它的 [`ModelCall`]
+/// （`QuerySource::Compact`），调用方经会话的输出端提交成 `model_usage` 的一行。压缩器不持有会话：提交要会话状态的 owner
+/// 带着回合锚点做，与主循环没有消息的请求同一条路。
+#[async_trait]
+pub trait CompactMeter: Send + Sync {
+    async fn metered(&self, call: ModelCall);
+}
+
+/// 不写用量行的计量：没有会话来收计量的压缩（[`Compactor::auto_compact`] 的缺省实现，只回固定结果的替身与引擎的测试）。
+pub struct Unmetered;
+
+#[async_trait]
+impl CompactMeter for Unmetered {
+    async fn metered(&self, _call: ModelCall) {}
+}
+
 /// 压缩的进度（docs/specs/rust-cli/compact.md §4.1）：压缩器真正开始摘要时、开始之后失败时告诉主循环，主循环转给输出端
 /// （`OutputSink::compact_started` / `compact_failed`）。只有压缩器知道这次是不是真的要压缩（熔断、PreCompact hook、分组）。
+/// 自动压缩只拿到这一个端口，所以它也计量（[`CompactMeter`]）。
 #[async_trait]
-pub trait CompactProgress: Send + Sync {
+pub trait CompactProgress: CompactMeter {
     async fn started(&self, trigger: CompactTrigger);
     async fn failed(&self, trigger: CompactTrigger, message: String);
 }
@@ -201,7 +240,7 @@ pub trait Compactor: Send + Sync {
         if !self.should_auto_compact(&request.messages, &request.selection) {
             return Ok(AutoCompactOutcome::NotNeeded);
         }
-        match self.compact(request, cancel).await {
+        match self.compact_metered(request, cancel, &Unmetered).await {
             Ok(result) => {
                 tracking.compacted = true;
                 tracking.turn_counter = 0;
@@ -236,10 +275,13 @@ pub trait Compactor: Send + Sync {
         Ok(outcome)
     }
 
-    async fn compact(
+    /// 压缩（手动 `/compact` 与反应式压缩；usage.md §2.1.2、§2.1.3）：每次摘要请求的计量交给 `meter`。开始与失败由调用方自己说，
+    /// 不经进度端口。工作线 HOOKS 删掉了不计量的 `compact`（只剩手动 `/compact` 一个调用方，它改调这里）。
+    async fn compact_metered(
         &self,
         request: CompactRequest,
         cancel: CancellationToken,
+        meter: &dyn CompactMeter,
     ) -> Result<CompactResult, OrchestrationError>;
 
     /// 发请求前的阻塞线（docs/specs/rust-cli/compact.md §2.2）：估算的 token 到了阻塞线、又不交给反应式压缩时，返回
@@ -281,7 +323,9 @@ fn block_tokens(block: &ContentBlock) -> u64 {
         ContentBlock::Text { text } => rough_tokens(text),
         ContentBlock::Image {
             source: ImageSource::Base64 { .. } | ImageSource::Artifact { .. },
-        } => IMAGE_TOKENS,
+            ..
+        }
+        | ContentBlock::Document { .. } => IMAGE_TOKENS,
         ContentBlock::Thinking { thinking, .. } => rough_tokens(thinking),
         ContentBlock::RedactedThinking { data } => rough_tokens(data),
         ContentBlock::ToolUse { name, input, .. } => rough_tokens(&format!("{name}{input}")),
@@ -412,6 +456,34 @@ pub struct CompactResult {
     pub summary: UserMessage,
     /// 压缩后重新注入的内容（最近读过的文件、计划、已调用的 skill 等）。
     pub restored: Vec<Message>,
+}
+
+/// 主循环里的一次压缩（自动、反应式；docs/specs/rust-cli/session-lifecycle.md §10.52）：会话 actor 在它开始时记进这一轮的回合记录
+/// （[`crate::store::TurnRecord::compactions`]，只在内存），结束时写下结局，回合结束时与回合的结局同一次落库；
+/// [`crate::session_api::KernelEvent::CompactionRecorded`] 带同一份。`/compact` 的回合不记：它的开始与结局就是回合的。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoopCompaction {
+    pub trigger: CompactTrigger,
+    /// 开始时会话 actor 的时钟（Unix 毫秒）。
+    pub started_at: u64,
+    /// 开始时模型侧历史的最后一条消息：前端由视图建时把这一次的标记排在它之后，与活会话里出现的位置相同。
+    pub after: MessageId,
+    /// 还在跑时为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<LoopCompactionEnd>,
+}
+
+/// 主循环里一次压缩的结局（session-lifecycle.md §10.52）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoopCompactionEnd {
+    /// 提交了压缩边界。
+    Succeeded,
+    /// 开始之后失败了（不是中止）；或回合以中断之外的结局结束时它还在跑。
+    Failed,
+    /// 回合被中断时它还在跑。
+    Cancelled,
 }
 
 #[cfg(test)]

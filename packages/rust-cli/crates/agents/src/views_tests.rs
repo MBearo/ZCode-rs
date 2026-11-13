@@ -3,8 +3,7 @@
 use std::sync::Arc;
 
 use futures_util::StreamExt;
-use rust_cli_kernel_api::abort::Abort;
-use rust_cli_kernel_api::ids::{AgentId, SessionId};
+use rust_cli_kernel_api::ids::{AgentId, SessionId, ToolUseId};
 use rust_cli_kernel_api::message::Message;
 use rust_cli_kernel_api::panels::{SubagentStatus, TasksSnapshot};
 use serde_json::json;
@@ -13,41 +12,9 @@ use tokio::sync::Notify;
 use rust_cli_kernel_api::testing::ManualClock;
 
 use super::*;
-use crate::live::{AgentState, Live};
+use crate::live::{AgentState, Delivery, Live};
 use crate::report::Ending;
-use crate::test_support::{harness, text};
-
-fn running(agent: &str, root: &str) -> crate::live::LiveAgent {
-    crate::live::LiveAgent {
-        machine: Default::default(),
-        agent: AgentId::new(agent),
-        child: SessionId::new(format!("sess_subagent_{agent}")),
-        parent: SessionId::new(root),
-        root: SessionId::new(root),
-        owner: None,
-        depth: 1,
-        tool_use: None,
-        description: format!("work of {agent}"),
-        definition: Arc::new(
-            crate::definitions::builtins()
-                .into_iter()
-                .find(|definition| definition.agent_type == "Explore")
-                .unwrap(),
-        ),
-        workspace: crate::test_support::workspace(),
-        selection: rust_cli_kernel_api::testing::selection(),
-        mode: rust_cli_kernel_api::permission::PermissionMode::Default,
-        background: true,
-        asks: None,
-        state: AgentState::Running {
-            abort: Abort::new(),
-            mailbox: Vec::new(),
-        },
-        shown: crate::live::Shown::default(),
-        delivered: Vec::new(),
-        fork_prefix: None,
-    }
-}
+use crate::test_support::{harness, running, text};
 
 #[test]
 fn times_follow_the_state_and_restart_resets_the_clock() {
@@ -63,6 +30,11 @@ fn times_follow_the_state_and_restart_resets_the_clock() {
     assert_eq!(listed[0].status, SubagentStatus::Running);
     assert_eq!(listed[0].elapsed_ms, 3_000);
     assert_eq!(listed[0].ended_ago_ms, None);
+    // 协议的子代理目录要绝对的时刻（session-lifecycle.md §10.46）：与相对用时出自同一份
+    assert_eq!(
+        (listed[0].started_at_ms, listed[0].ended_at_ms),
+        (1_000, None)
+    );
 
     live.finish(&AgentId::new("agent_a"), Ending::Failed);
     clock.set(10_000);
@@ -70,9 +42,21 @@ fn times_follow_the_state_and_restart_resets_the_clock() {
     assert_eq!(entry.status, SubagentStatus::Failed);
     assert_eq!(entry.elapsed_ms, 3_000, "stops at the end of the run");
     assert_eq!(entry.ended_ago_ms, Some(6_000));
+    assert_eq!(
+        (entry.started_at_ms, entry.ended_at_ms),
+        (1_000, Some(4_000))
+    );
 
     // SendMessage 续跑：重新开始计时。
-    assert!(live.restart(&AgentId::new("agent_a"), Abort::new()));
+    assert!(matches!(
+        live.deliver(
+            &AgentId::new("agent_a"),
+            &root,
+            String::new(),
+            ToolUseId::new("toolu_send")
+        ),
+        Some(Delivery::Restarted { .. })
+    ));
     clock.set(12_000);
     let entry = &entries(&live, &root)[0];
     assert_eq!(entry.status, SubagentStatus::Running);
@@ -249,7 +233,7 @@ async fn a_background_agent_is_listed_and_viewed_read_only() {
     // 只读快照：子会话里的第一条消息是 prompt；在跑。
     let agent = listed[0].agent.clone();
     let view = signals.subagent_view(&parent, &agent).await.unwrap();
-    assert!(view.running);
+    assert_eq!(view.running, Some(Running::Subagent));
     assert!(matches!(&view.messages[..], [Message::User(_)]));
     // 别的顶层会话看不到它。
     let other = SessionId::new("sess_other");
@@ -269,7 +253,7 @@ async fn a_background_agent_is_listed_and_viewed_read_only() {
     assert_eq!(finished[0].status, SubagentStatus::Completed);
     assert_eq!(finished[0].version, 1);
     let view = signals.subagent_view(&parent, &agent).await.unwrap();
-    assert!(!view.running);
+    assert_eq!(view.running, None);
     assert_eq!(view.messages.len(), 2);
 }
 
@@ -300,7 +284,9 @@ fn the_current_activity_follows_the_child_events() {
     let activity = || entries(&live, &root)[0].activity.clone();
     let thinking = |text: &str| QueryEvent::Delta {
         message: 0,
+        id: rust_cli_kernel_api::ids::MessageId::new("msg_1"),
         index: 0,
+        tool_use: None,
         delta: BlockDelta::Thinking(text.to_owned()),
     };
 
@@ -315,6 +301,7 @@ fn the_current_activity_follows_the_child_events() {
         tool_use: ToolUseId::new("toolu_1"),
         name: "Bash".to_owned(),
         input: json!({"command": "ls"}),
+        started_at: 0,
     };
     apply(bash());
     assert_eq!(activity(), None);
@@ -330,6 +317,7 @@ fn the_current_activity_follows_the_child_events() {
             is_error: false,
             display: serde_json::Value::Null,
         },
+        cancelled: false,
     });
     assert_eq!(activity(), None);
     assert!(!changes.has_changed().unwrap());
@@ -386,7 +374,10 @@ fn the_current_activity_follows_the_child_events() {
     apply(thinking("again"));
     live.finish(&agent, Ending::Completed);
     assert_eq!(activity(), None);
-    assert!(live.restart(&agent, Abort::new()));
+    assert!(matches!(
+        live.deliver(&agent, &root, String::new(), ToolUseId::new("toolu_send")),
+        Some(Delivery::Restarted { .. })
+    ));
     assert_eq!(activity(), None);
 }
 
@@ -421,18 +412,21 @@ async fn a_completed_subagent_request_records_its_speed() {
     let store = Arc::new(MemoryStore::default());
     let child = SessionId::new("sess_subagent_agent_a");
     store
-        .create(SessionMeta {
-            id: child.clone(),
-            kind: SessionKind::Subagent,
-            parent: Some(SessionId::new("sess_root")),
-            workspace: WorkspaceRef {
-                environment: EnvironmentId::new("local"),
-                root: EnvPath::new("/Users/dev/work"),
+        .create(
+            SessionMeta {
+                id: child.clone(),
+                kind: SessionKind::Subagent,
+                parent: Some(SessionId::new("sess_root")),
+                workspace: WorkspaceRef {
+                    environment: EnvironmentId::new("local"),
+                    root: EnvPath::new("/Users/dev/work"),
+                },
+                title: "work of agent_a".to_owned(),
+                trace: TraceId::new("trace"),
+                created_at_ms: 1,
             },
-            title: "work of agent_a".to_owned(),
-            trace: TraceId::new("trace"),
-            created_at_ms: 1,
-        })
+            rust_cli_kernel_api::testing::no_facts(),
+        )
         .await
         .unwrap();
     let sink = crate::child::ChildSink::new(
@@ -544,6 +538,7 @@ async fn the_view_carries_the_subagents_context_and_speed() {
             used_tokens: 1_000,
             max_tokens: 10_000,
             compact_at: None,
+            window: None,
         })
     );
     assert_eq!(view.context_notice, ContextNotice::Used { percent: 1 });
@@ -562,4 +557,25 @@ async fn the_view_carries_the_subagents_context_and_speed() {
     let view = signals.subagent_view(&parent, &agent).await.unwrap();
     assert_eq!(view.output_speed, Some(speed));
     gate.notify_one();
+}
+
+/// MO-2（model-options.md §12.2，D3）：Agent 的 `effort` 按子代理的模型可选的档位对档；`high` 不在 glm-5.1 的档位
+/// （`disabled`、`enabled`）里，子代理跟父运行的档位（这里没有档位）。修 bug：以前原样写成 `high`，子代理的请求报
+/// `reasoning level high is not offered`。
+#[tokio::test]
+async fn an_effort_the_model_does_not_offer_keeps_the_parent_level() {
+    let harness = crate::test_support::with_levels(&["disabled", "enabled"]);
+    let parent = SessionId::new("sess_parent");
+    let signals = harness.agents.signals();
+    harness
+        .call(
+            "sess_parent",
+            "Agent",
+            json!({"description": "Find files", "prompt": "List the files.",
+                   "subagent_type": "Explore", "effort": "high"}),
+        )
+        .await;
+    let agent = signals.subagents(&parent).await[0].agent.clone();
+    let view = signals.subagent_view(&parent, &agent).await.unwrap();
+    assert_eq!(view.selection.reasoning, None);
 }

@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use rust_cli_kernel_api::classifier::ClassifierInput;
 use rust_cli_kernel_api::env_worktree::{WorktreeInspect, WorktreeRemove};
 use rust_cli_kernel_api::permission::PermissionDecision;
 use rust_cli_kernel_api::tool::{
@@ -48,6 +49,10 @@ impl ExitWorktreeTool {
 
 #[async_trait]
 impl Tool for ExitWorktreeTool {
+    fn classifier_input(&self, input: &Value) -> ClassifierInput {
+        ClassifierInput::field(input, "action")
+    }
+
     fn name(&self) -> &str {
         EXIT
     }

@@ -1,18 +1,17 @@
 use super::*;
-use crate::config::{OutputStyle, Surface};
 
 fn names(list: &[&str]) -> Vec<String> {
     list.iter().map(|name| (*name).to_owned()).collect()
 }
 
-fn facts<'a>(tool_names: &'a [String], surface: Surface) -> PromptFacts<'a> {
+/// `shell_escape`：前端认 `!` 开头的 bash 模式（TUI；`-p` 与 App 没有，context.md §15.5）。
+fn facts<'a>(tool_names: &'a [String], shell_escape: bool) -> PromptFacts<'a> {
     PromptFacts {
-        surface,
-        system_turns: true,
+        statics: StaticFacts { system_turns: true },
+        shell_escape,
         tool_names,
         has_skills: true,
         memory_dir: Some("/m/"),
-        output_style: None,
         custom: None,
         append: None,
     }
@@ -22,8 +21,8 @@ fn facts<'a>(tool_names: &'a [String], surface: Surface) -> PromptFacts<'a> {
 #[test]
 fn the_appended_prompt_ends_the_session_block() {
     let tools = names(&["Skill"]);
-    let plain = system_blocks(&facts(&tools, Surface::Print));
-    let mut appended = facts(&tools, Surface::Print);
+    let plain = system_blocks(&facts(&tools, false));
+    let mut appended = facts(&tools, false);
     appended.append = Some("Always end with DONE.");
     let blocks = system_blocks(&appended);
     assert_eq!(blocks.len(), 3);
@@ -46,7 +45,7 @@ fn the_appended_prompt_ends_the_session_block() {
 #[test]
 fn a_custom_prompt_replaces_the_default_sections() {
     let tools = names(&["Skill"]);
-    let mut custom = facts(&tools, Surface::Print);
+    let mut custom = facts(&tools, false);
     custom.custom = Some("You are a terse test assistant.");
     custom.append = Some("Answer in one sentence.");
     let blocks = system_blocks(&custom);
@@ -86,7 +85,7 @@ fn a_custom_prompt_replaces_the_default_sections() {
 #[test]
 fn print_mode_has_three_blocks_with_their_cache_breakpoints() {
     let tools = names(&["Skill", "Agent"]);
-    let blocks = system_blocks(&facts(&tools, Surface::Print));
+    let blocks = system_blocks(&facts(&tools, false));
     assert_eq!(blocks.len(), 3);
     assert_eq!(
         blocks[0].text,
@@ -108,31 +107,28 @@ fn print_mode_has_three_blocks_with_their_cache_breakpoints() {
 }
 
 #[test]
-fn the_terminal_ui_adds_the_shell_hint_and_skills_need_the_skill_tool() {
+fn a_shell_escape_frontend_adds_the_shell_hint_and_skills_need_the_skill_tool() {
     let tools = names(&["Agent"]);
-    let session = &system_blocks(&facts(&tools, Surface::Interactive))[2].text;
+    let session = &system_blocks(&facts(&tools, true))[2].text;
     assert!(session.contains("# Session-specific guidance\n - If you need the user to run"));
     assert!(!session.contains("When the user types"));
 
     let tools = Vec::new();
-    let session = &system_blocks(&facts(&tools, Surface::Print))[2].text;
+    let session = &system_blocks(&facts(&tools, false))[2].text;
     assert!(!session.contains("# Session-specific guidance"));
 }
 
+/// 记忆关了没有记忆段；模型不收中途 system 时静态段说 `<system-reminder>` 标签。静态段只有 intro 一种写法（输出风格的变体随半成品
+/// 删掉，A11）。
 #[test]
-fn memory_output_style_and_unknown_models_change_their_sections() {
+fn memory_and_unknown_models_change_their_sections() {
     let tools = Vec::new();
-    let style = OutputStyle {
-        name: "Explanatory".to_owned(),
-        keep_coding_instructions: true,
-    };
-    let mut facts = facts(&tools, Surface::Print);
+    let mut facts = facts(&tools, false);
     facts.memory_dir = None;
-    facts.output_style = Some(&style);
-    facts.system_turns = false;
+    facts.statics.system_turns = false;
     let blocks = system_blocks(&facts);
     assert!(
-        blocks[1]
+        !blocks[1]
             .text
             .contains("according to your \"Output Style\"")
     );
@@ -149,8 +145,8 @@ fn memory_output_style_and_unknown_models_change_their_sections() {
 #[test]
 fn the_session_block_has_no_environment_section() {
     let tools = names(&["Skill", "Agent"]);
-    for surface in [Surface::Print, Surface::Interactive] {
-        let facts = facts(&tools, surface);
+    for shell_escape in [false, true] {
+        let facts = facts(&tools, shell_escape);
         let session = &system_blocks(&facts)[2].text;
         assert!(!session.contains("# Environment"), "{session}");
         assert!(session.contains("memory at `/m/`"));
@@ -174,7 +170,7 @@ fn the_session_block_has_no_environment_section() {
 #[test]
 fn every_section_has_its_name_and_they_join_into_the_system_blocks() {
     let tools = names(&["Skill"]);
-    let mut facts = facts(&tools, Surface::Interactive);
+    let mut facts = facts(&tools, true);
     facts.append = Some("Always end with DONE.");
     let counted = sections(&facts);
     assert_eq!(
@@ -206,7 +202,7 @@ fn every_section_has_its_name_and_they_join_into_the_system_blocks() {
     facts.memory_dir = None;
     let tools = Vec::new();
     facts.tool_names = &tools;
-    facts.surface = Surface::Print;
+    facts.shell_escape = false;
     let names: Vec<&str> = sections(&facts)
         .iter()
         .map(|section| section.name)

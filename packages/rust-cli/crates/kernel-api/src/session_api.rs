@@ -6,166 +6,12 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use futures_util::StreamExt;
-use futures_util::stream::BoxStream;
+use futures_util::{StreamExt, stream::BoxStream};
 use serde::{Deserialize, Serialize};
 
 use crate::env::WorkspaceRef;
-use crate::ids::{AgentId, CommandId, InteractionId, MessageId, SessionId, ShellTaskId};
-use crate::message::Message;
-use crate::model::ModelSelection;
-use crate::orchestration::InteractionRequest;
-use crate::permission::PermissionMode;
-use crate::store::{ArtifactRef, SessionFilter, SessionMeta, SessionSummary};
-
-/// 运行中提交的输入怎样投递（工具边界吸收排队消息）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Delivery {
-    /// 当前回合结束后作为新回合发送。
-    Queue,
-    /// 在下一个工具边界注入当前回合。
-    Steer,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RewindScope {
-    Conversation,
-    Code,
-    Both,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum Command {
-    Submit {
-        text: String,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        attachments: Vec<ArtifactRef>,
-        delivery: Delivery,
-    },
-    Interrupt,
-    /// 进程要退出（修复线 F38，docs/specs/rust-cli/session-lifecycle.md §3.5）：以 [`crate::abort::AbortReason::Shutdown`]
-    /// 中止在跑的回合（之后这个回合不再记录），此后不再开回合。没有回合在跑时也 `Accepted`。
-    Shutdown,
-    /// esc 撤回刚发的输入（修复线 F38，session-lifecycle.md §5.5）：空闲、队列为空、
-    /// 最后一条可选的人类输入之后没有回答时，对话回退到它之前（与 `Rewind{conversation}` 同一个 `session.revert`）。
-    /// 回执是 [`CommandResult::Restored`]（这条输入，前端放回输入框）。条件不满足时 `Rejected`。
-    RestoreCancelled,
-    ResolveInteraction {
-        interaction: InteractionId,
-        answer: crate::interaction::Answer,
-    },
-    SetModel {
-        selection: ModelSelection,
-    },
-    /// 改权限模式（plan 开关不变）；`Plan` 是旧写法，只打开 plan（修复线 F20，shell-permissions.md §4.6）。
-    SetMode {
-        mode: PermissionMode,
-    },
-    /// 打开或关掉 plan 开关，权限模式不变（修复线 F20，TUI 的 `/plan`；Node `setExecutionState({planEnabled})`）。
-    SetPlan {
-        enabled: bool,
-    },
-    Compact {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        instructions: Option<String>,
-    },
-    Rewind {
-        target: MessageId,
-        scope: RewindScope,
-    },
-    /// 从 `at` 处分叉出新会话；回执是 [`CommandResult::Forked`]。
-    Fork {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        at: Option<MessageId>,
-    },
-    /// 用户改名（`/rename`，Node `setCustomSessionTitle`）：标题来源记为 `custom`，之后不再自动生成（docs/specs/rust-cli/titles.md §4）。
-    Rename {
-        title: String,
-    },
-    /// 同 [`Command::Rename`]，另带这次命令的记录（TUI 的 `/rename <名字>`，docs/specs/rust-cli/titles.md §4）：空闲时记录与
-    /// 改名同一批提交，改名被拒绝时记录也不在；回合或压缩在跑时改名马上提交，记录在改名成功之后留到这次工作收尾
-    /// （同 [`Command::RecordLocalCommand`]）。
-    RenameRecorded {
-        title: String,
-        record: crate::user_command::LocalCommandRecord,
-    },
-    /// 不带参数的 `/rename`（docs/specs/rust-cli/titles.md §8）：会话 actor
-    /// 用模型从对话起名，再按 `Rename` 写入。回执等名字：[`CommandResult::Renamed`]，
-    /// 起不出名字时 `Rejected.reason` 是给用户看的文本。
-    GenerateName,
-    /// 带内容块的输入（文字加粘贴的图片，docs/specs/rust-cli/tui-input.md §3）：回合与 [`Command::Submit`]
-    /// 相同，输入消息的内容就是这些块；UPS、标题与斜杠展开只看文字块。
-    SubmitContent {
-        content: Vec<crate::message::ContentBlock>,
-        delivery: Delivery,
-    },
-    /// bash 模式的输入（`!命令`，tui-input.md §2）：会话经 [`crate::user_input::UserInputs::bash`] 执行，
-    /// 记下 `<bash-input>` 与输出两条 user 消息，再调模型。
-    Bash {
-        command: String,
-        delivery: Delivery,
-    },
-    /// `/fork`（docs/specs/rust-cli/session-lifecycle.md §6.5，工作线 F75）：从一条可选的用户输入分出新会话，
-    /// 新会话带到这一轮为止（这一轮最后一条 assistant），文件不动。只在空闲时接受；回执是 [`CommandResult::Forked`]
-    /// （`through` 是复制到的那条消息，F78）。`input` 不是可选的输入时 `Rejected`。
-    ForkFromInput {
-        input: MessageId,
-    },
-    /// 批准或拒绝一条扣住的同伴消息（docs/specs/rust-cli/cross-session.md §2.4，F28）：`message` 是
-    /// [`crate::peers::HeldPeerMessage::msg_id`]。已经解决（过期、改模式放行）时 `Rejected`。
-    ResolvePeerMessage {
-        message: String,
-        approve: bool,
-    },
-    /// 停止会话里的一个后台任务（`/tasks`，docs/specs/rust-cli/tui-display.md §3.1）：与 TaskStop 工具同一条
-    /// 停止路径。`task` 是 [`crate::manage::BackgroundEntry::id`]；回执是 [`CommandResult::Stopped`]，
-    /// 找不到或不在跑时 `Rejected.reason` 是给用户看的文本。
-    StopTask {
-        task: String,
-    },
-    /// `/cd` 由会话 actor 判定（docs/specs/rust-cli/tui-manage.md §7.1，F1）：运行中 `Rejected`（固定的文字）；
-    /// 否则回执是 [`CommandResult::Directory`]。移动时 actor 设 shell cwd、改工作区、
-    /// 发 [`KernelEvent::WorkspaceChanged`]，给模型的说明（固定的说明文字加新目录的规则文件）由 actor 组成并提交。
-    ChangeDirectory {
-        root: crate::env::EnvPath,
-    },
-    /// 同 [`Command::ChangeDirectory`]，移动成功时 `record` 与说明文字同一批、排在它之前提交（修复线 L-A，
-    /// docs/specs/rust-cli/tui-manage.md §11.2：对照实现的 `/cd` 先记命令输入与输出，说明文字是之后的 meta 消息）。
-    ChangeDirectoryRecorded {
-        root: crate::env::EnvPath,
-        record: crate::user_command::LocalCommandRecord,
-    },
-    /// 本地命令写进对话的记录（修复线 L-A，docs/specs/rust-cli/tui-manage.md §11）：空闲时马上提交一批；回合或压缩在跑时
-    /// 留到它收尾、开下一个回合之前提交。总是 `Accepted`（提交失败只记日志）。
-    RecordLocalCommand {
-        record: crate::user_command::LocalCommandRecord,
-    },
-    /// 把这个会话在跑的前台 Bash 转到后台（修复线 L-A，docs/specs/rust-cli/tui-input.md §11）：用户的转后台键
-    /// （`User`），或低延迟投递的输入（`DeliverMessage`）。会话 actor 交给本机的执行环境；总是 `Accepted`：没有回合在跑
-    /// 时是 [`CommandResult::Done`]，否则是 [`CommandResult::Backgrounded`]（转了的个数）。
-    BackgroundForeground {
-        reason: crate::env_command::BackgroundReason,
-    },
-    /// 把续写时补在内存里、还没落库的 assistant（`No response requested.`，docs/specs/rust-cli/session-lifecycle.md
-    /// §6.3.1，工作线 F79；有补给未结调用的中断结果时一起，§6.3，工作线 F81）现在单独提交一批。交互界面在会话里切到这个会话（`/resume`、`/fork`）之后发：切过去就算换了
-    /// 对话。没有要写的（没有补、已经写过、被回退掉）时什么都不做，回执是 `Accepted`；提交失败时 `Rejected`，它留到下一批
-    /// 带消息的提交。
-    StoreResumeSentinel,
-    /// 取回还在排队的输入（query.md §4.4）：`command` 是提交它的 [`CommandEnvelope::id`]。在队列里时出队（`QueueChanged`）、`Accepted`；已经发出（开了回合或并入了回合）时 `Rejected`，`reason` 给用户看。
-    Dequeue {
-        command: CommandId,
-    },
-}
-
-/// 带 ID 的命令；同一个 ID 重复提交时返回 [`Ack::Duplicate`]，不重复执行。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CommandEnvelope {
-    pub id: CommandId,
-    pub command: Command,
-}
+use crate::ids::{AgentId, CommandId, InteractionId, MessageId, SessionId, TurnId};
+use crate::store::{SessionFilter, SessionSummary};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -174,81 +20,48 @@ pub enum Ack {
         #[serde(default, skip_serializing_if = "CommandResult::is_done")]
         result: CommandResult,
     },
-    Duplicate,
+    /// 同一个 ID 的命令已经执行过（docs/specs/rust-cli/session-lifecycle.md §10.3）：`original` 是它原来的回执；从效果记录认出的
+    /// （进程重启之前执行的）是 `Accepted`。
+    Duplicate { original: Box<Ack> },
+    /// 未确认提交结果；调用方保留原命令 ID，查询回执后再继续。
+    OutcomeUnknown { reason: String },
+    /// 拒绝：`refusal` 是闭集的原因（前端按它分支，docs/specs/rust-cli/session-lifecycle.md §10.4），`reason` 是给人看的文字
+    /// （只作诊断）。
     Rejected {
+        refusal: crate::admission::Refusal,
         reason: String,
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CreateSession {
-    /// 第二阶段由 Host 给出会话 ID；为空时内核生成。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub id: Option<SessionId>,
-    pub workspace: WorkspaceRef,
-    pub selection: ModelSelection,
-    /// 权限模式；`Plan` 是旧写法（plan 开、default）。
-    pub mode: PermissionMode,
-    /// plan 开关（修复线 F20；serde 缺省 false）。
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub plan: bool,
-}
+// 会话的视图在分出的文件里（800 行上限，SMALL-6 合入 HOOK-ROWS 时挪去；路径与名字不变）。
+pub use view::{SessionTail, SessionView};
 
-/// 会话的当前视图（前端重连或首次打开时用）。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SessionView {
-    pub meta: SessionMeta,
-    /// 显示用的历史：冷读取时是只供显示的压缩点之前的消息（[`crate::store::LoadedSession::earlier`]）接上会话 actor 的
-    /// 历史（工作线 F102，docs/specs/rust-cli/compact.md §5.1）。要模型侧的那一段时取 [`crate::history::active`]。
-    pub messages: Vec<Message>,
-    pub selection: ModelSelection,
-    /// 权限模式（修复线 F20 起不会是 `Plan`）。
-    pub mode: PermissionMode,
-    /// plan 开关（修复线 F20；serde 缺省 false）。
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub plan: bool,
-    pub pending: Vec<(InteractionId, InteractionRequest)>,
-    pub queue: Vec<QueuedInput>,
-    pub last_seq: u64,
-    /// `last_seq` 时的状态 revision（缺口 G1，同 [`SequencedEvent::revision`]；serde 缺省 0）。
-    #[serde(default)]
-    pub revision: u64,
-    /// 有回合正在运行。
-    #[serde(default)]
-    pub running: bool,
-    /// 执行环境里还没有处理完的后台命令（`ShellState::background`）。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub background: Vec<ShellTaskId>,
-    /// 扣住、等用户批准的同伴消息（cross-session.md §2.4，F28；serde 缺省为空）。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub peer_held: Vec<crate::peers::HeldPeerMessage>,
-    /// 上下文用量（token、有效窗口）：会话 actor 按当前历史与模型经 `Compactor::context_usage` 算（compact.md §2.1、
-    /// tui-display.md §2.6，修复线 F27；子代理的快照由 agents 按子会话同样算，F112）；压缩模块不知道时为空。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context_usage: Option<crate::compaction::ContextOccupancy>,
-    /// 上下文快满的提示（同一处算，F27）：冷加载后不用等下一条回复。
-    #[serde(default)]
-    pub context_notice: crate::compaction::ContextNotice,
-    /// 本进程里最近一个完成的主回合请求（子代理的快照是子代理请求，F112）的输出速度（F105）：只在内存里，冷打开的为空。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output_speed: Option<crate::metering::OutputSpeed>,
-}
+// 会话命令放在分出的文件里（800 行上限；路径与名字不变）。
+#[path = "session_api_commands.rs"]
+mod commands;
+pub use commands::{
+    Command, CommandEnvelope, Delivery, EditGuard, QueuedAttachments, QueuedEdit, RewindScope,
+};
 
 // 内核事件与回合结局放在分出的文件里（800 行上限，工作线 F131；路径与名字不变）。
 #[path = "session_api_events.rs"]
 mod events;
-pub use events::{FileChange, KernelEvent, NoticeLevel, QueuedInput, SequencedEvent, TurnOutcome};
+pub use events::{
+    DropReason, FileChange, InputEnd, InputFate, Joined, KernelEvent, NoticeKind, NoticeLevel,
+    PlanSwitch, QueueEditLock, QueueHold, QueuedInput, Running, SequencedEvent, TurnFileChange,
+    TurnFileDiff, TurnOrigin, TurnOutcome, TurnStart, TurnTime,
+};
 
 // 命令的结果放在分出的文件里（800 行上限，工作线 F134）。
 #[path = "session_api_results.rs"]
 mod results;
 pub use results::{CommandResult, Forked, RewoundFile};
 
-// 会话生命周期的类型（SessionStart / SessionEnd 的来源、rewind 选择器的条目）放在分出的文件里（400 行上限，
-// L24 合并后拆出；路径与名字不变）。
+// 会话生命周期的类型（建会话的请求与落库时机、SessionStart / SessionEnd 的来源、rewind 选择器的条目）放在分出的文件里（400 行上限，
+// L24 合并后拆出；建会话的两个类型在 PROJ-FACTS × QUERIES-2 合入时挪来，800 行上限；路径与名字不变）。
 #[path = "session_api_lifecycle.rs"]
 mod lifecycle;
-pub use lifecycle::{EndReason, RewindOption, StartSource};
+pub use lifecycle::{CreateSession, EndReason, Persistence, RewindOption, StartSource};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -259,6 +72,9 @@ pub enum KernelError {
     Failed { message: String },
     #[error("not implemented: {what}")]
     Unsupported { what: String },
+    /// 建会话时调用方给的 id 已经是另一个会话（种类、父会话或工作区不同，docs/specs/rust-cli/session-facts.md §6）。
+    #[error("session already exists: {session}")]
+    Exists { session: SessionId },
 }
 
 /// 一个打开着的会话（前端经它发命令、订阅事件、取快照）。
@@ -279,8 +95,24 @@ pub trait SessionHandle: Send + Sync {
     /// 前端离开会话时调用：运行 SessionEnd hook，返回只给用户看的提示（失败的 hook）。
     async fn close(&self, reason: EndReason) -> Vec<String>;
 
+    /// 空闲时才关（App 的热会话按上限回收，docs/specs/rust-cli/session-lifecycle.md §3.3.2）：会话 actor 在自己的一步里判空闲，空闲就照
+    /// [`SessionHandle::close`] 关、返回 true；不空闲什么都不改、返回 false。前端看到的事件有滞后、也看不到还没成事件的工作，所以由 actor 判，
+    /// 判完与「不再开新工作」之间没有窗口。别的调用方已经在关时等它关完、返回 true。
+    async fn close_idle(&self, reason: EndReason) -> bool;
+
     /// rewind 选择器的条目（活动历史里可选的 user 消息，按顺序）。
     async fn rewind_options(&self) -> Result<Vec<RewindOption>, KernelError>;
+
+    /// 回退文件的预览（docs/specs/rust-cli/session-lifecycle.md §10.53）：`Rewind{target, Code}` 会恢复的文件与现在能不能恢复。只读。
+    /// `target` 不是活动历史里可选的输入时为 None。
+    async fn rewind_preview(
+        &self,
+        target: &MessageId,
+    ) -> Result<Option<crate::rewind_preview::RewindPreview>, KernelError>;
+
+    /// 一个回合的文件 diff（docs/specs/rust-cli/session-lifecycle.md §10.45）：回合记录里的文件改动，每个文件带 hunk；没有这个回合、回合还在跑时为空。
+    /// 只读：actor 一次处理给出记录与 checkpoint，读 artifact 在调用方的任务里。
+    async fn turn_file_diffs(&self, turn: &TurnId) -> Result<Vec<TurnFileDiff>, KernelError>;
 
     /// `/goal` 面板的数据：会话 actor 的当前目标与最近一次达成的结果（docs/specs/rust-cli/goal.md §6.2）。
     async fn goal(&self) -> Result<crate::goal::GoalView, KernelError>;
@@ -308,6 +140,14 @@ pub trait SessionHandle: Send + Sync {
         &self,
         task: &str,
     ) -> Result<Option<crate::panels::ShellDetail>, KernelError>;
+
+    /// 一项后台命令（Shell、Monitor）的状态与输出文件最后至多 `tail_bytes` 字节（docs/specs/rust-cli/session-lifecycle.md §10.44）：
+    /// 状态取会话 actor 的后台工作表（结束之后也记着终态），后台工作表里没有它、或它是子代理时为 None。
+    async fn work_output(
+        &self,
+        work: &str,
+        tail_bytes: usize,
+    ) -> Result<Option<crate::background::WorkOutput>, KernelError>;
 }
 
 #[async_trait]
@@ -343,6 +183,17 @@ pub trait Kernel: Send + Sync {
         self.open_session(session).await
     }
 
+    /// 同 [`Kernel::open_session_as`]，另给冷打开时的起始状态：接在内核缺省之后的附加工作目录与会话偏好（docs/specs/rust-cli/session-dirs.md
+    /// §12.4、app-prefs.md §4.1：App 里是 Host 给的，都不落库）。会话已经打开时它们不起作用（运行实例存在时不刷新）。缺省不收。
+    async fn open_session_with(
+        &self,
+        session: &SessionId,
+        source: StartSource,
+        _start: crate::session_preferences::OpenStart,
+    ) -> Result<Arc<dyn SessionHandle>, KernelError> {
+        self.open_session_as(session, source).await
+    }
+
     /// 上下文用量（`/context`，docs/specs/rust-cli/context-usage.md）：只读，不改会话。
     async fn context_usage(
         &self,
@@ -363,10 +214,12 @@ pub trait Kernel: Send + Sync {
         })
     }
 
-    /// 这个工作区里用户可调用的斜杠命令（skill，TUI 的补全；ext.md §2.7，L22）。默认没有。
+    /// 这个工作区里用户可调用的斜杠命令（skill，TUI 的补全；ext.md §2.7，L22）。`additional` 是会话的附加工作目录
+    /// （docs/specs/rust-cli/session-dirs.md §5.4）。默认没有。
     async fn user_commands(
         &self,
         _workspace: &crate::env::WorkspaceRef,
+        _additional: &[crate::env::EnvPath],
     ) -> Vec<crate::user_command::UserCommand> {
         Vec::new()
     }
@@ -397,6 +250,28 @@ pub trait Kernel: Send + Sync {
         })
     }
 
+    /// `/add-dir <path>` 的确认框之前（docs/specs/rust-cli/permission-updates.md §6.1）：解析、检查路径与是否已在工作目录里，不加。
+    /// 用不了的原因是给用户看的文字（`Failed`；有会话时已记进对话）。
+    async fn check_directory(
+        &self,
+        _request: crate::manage::AddDirectory,
+    ) -> Result<crate::manage::DirectoryChecked, KernelError> {
+        Err(KernelError::Unsupported {
+            what: "checking a working directory".to_owned(),
+        })
+    }
+
+    /// `/add-dir <path>`（docs/specs/rust-cli/session-dirs.md §5.1）：解析与检查路径；有会话时经会话 actor 加进去。没加进去的
+    /// 原因是给用户看的文字（`Failed`）。`remember` 时另存进本机项目规则集（permission-updates.md §6.1）。
+    async fn add_directory(
+        &self,
+        _request: crate::manage::AddDirectory,
+    ) -> Result<crate::manage::DirectoryAdded, KernelError> {
+        Err(KernelError::Unsupported {
+            what: "adding a working directory".to_owned(),
+        })
+    }
+
     /// `/mcp reconnect|enable|disable`（tui-manage.md §6，L29）：经 ext 的连接管理改连接，返回这些服务器
     /// 改动后的状态。默认 `Unsupported`。
     async fn mcp_control(
@@ -405,6 +280,44 @@ pub trait Kernel: Send + Sync {
     ) -> Result<Vec<crate::manage::McpServerInfo>, KernelError> {
         Err(KernelError::Unsupported {
             what: "MCP server control".to_owned(),
+        })
+    }
+
+    /// 开始一个远程 MCP 服务器的交互授权（OAuth，docs/specs/rust-cli/ext.md §3.12.6）：返回授权地址与完成的 future（完成后
+    /// ext 重连这个服务器）。不用 OAuth、这个内核不能授权时报错。默认 `Unsupported`。
+    async fn mcp_sign_in(&self, _server: String) -> Result<crate::manage::McpSignIn, KernelError> {
+        Err(KernelError::Unsupported {
+            what: "MCP sign-in".to_owned(),
+        })
+    }
+
+    /// 一次交互授权（按开始时给的地址认）的结局（docs/specs/rust-cli/ext.md §3.12.14，App 的 `mcp.oauth.signInOutcome`）：还在进行就等它。
+    /// 不用 OAuth、这个内核不能授权时报错。默认 `Unsupported`。
+    async fn mcp_sign_in_outcome(
+        &self,
+        _server: String,
+        _url: String,
+    ) -> Result<crate::manage::McpSignInOutcome, KernelError> {
+        Err(KernelError::Unsupported {
+            what: "MCP sign-in".to_owned(),
+        })
+    }
+
+    /// 这套内核里用 OAuth 的服务器的授权状态（docs/specs/rust-cli/ext.md §3.12.9，App 的 `mcp.oauth.servers`）：内核级与会话级的配置都算。
+    /// 这个内核不能授权时没有。默认没有。
+    async fn mcp_oauth_servers(&self) -> Vec<crate::manage::McpOAuthServer> {
+        Vec::new()
+    }
+
+    /// Sign out 一个远程 MCP 服务器（docs/specs/rust-cli/ext.md §3.12.6）：删掉存下的令牌，这个进程里这个授权目标的连接重连
+    /// （§3.12.14），给出这套内核里它之后的状态（要授权；没有它的连接时 None）。
+    /// 删不掉时报错。默认 `Unsupported`。
+    async fn mcp_sign_out(
+        &self,
+        _server: String,
+    ) -> Result<Option<crate::manage::McpServerInfo>, KernelError> {
+        Err(KernelError::Unsupported {
+            what: "MCP sign-out".to_owned(),
         })
     }
 
@@ -420,6 +333,17 @@ pub trait Kernel: Send + Sync {
     ) -> Result<crate::env_git::GitDiff, KernelError> {
         Err(KernelError::Unsupported {
             what: "uncommitted diff".to_owned(),
+        })
+    }
+
+    /// 状态栏第 2 行的分支与未提交的增删行数（tui-display.md §2.6）：分支读 `.git/HEAD`，行数是执行环境里
+    /// `git diff HEAD --numstat` 的合计。不是 git 仓库时两样都没有（不是错误）。
+    async fn working_tree(
+        &self,
+        _workspace: &crate::env::WorkspaceRef,
+    ) -> Result<crate::env_git::WorkingTree, KernelError> {
+        Err(KernelError::Unsupported {
+            what: "working tree".to_owned(),
         })
     }
 
@@ -497,10 +421,37 @@ pub trait Kernel: Send + Sync {
         })
     }
 
-    /// 删除会话（F29，tui-manage.md §10.6）：打开着的拒绝（`Failed`），否则存储软删除。
+    /// 删除会话（F29，tui-manage.md §10.6）：打开着的先关掉（中止在跑的回合），再存储软删除；草稿关掉就是删掉
+    /// （docs/specs/rust-cli/session-facts.md §5）。
     async fn delete_session(&self, _session: &SessionId) -> Result<(), KernelError> {
         Err(KernelError::Unsupported {
             what: "deleting sessions".to_owned(),
+        })
+    }
+
+    /// 归档会话的永久删除的预检（docs/specs/rust-cli/session-facts.md §5.1）：根与自有后代、
+    /// forks、保留的附件、文件数与阻止；`workspace` 是前端指名的工作区（根在别的工作区时阻止 `OtherWorkspace`）。只读：不占会话、不关会话。
+    async fn deletion_preview(
+        &self,
+        _root: &SessionId,
+        _workspace: &WorkspaceRef,
+    ) -> Result<crate::deletion::DeletionPreview, KernelError> {
+        Err(KernelError::Unsupported {
+            what: "permanent deletion".to_owned(),
+        })
+    }
+
+    /// 永久删除（同上）：重新预检、比 `revision`，占住树里每个会话的条目（在用的阻止、空闲的关掉），写删除凭据（`operation` 是它的
+    /// operation id），先删文件再一个事务删行。
+    async fn delete_permanently(
+        &self,
+        _root: &SessionId,
+        _workspace: &WorkspaceRef,
+        _revision: &str,
+        _operation: &str,
+    ) -> Result<crate::deletion::DeletionResult, KernelError> {
+        Err(KernelError::Unsupported {
+            what: "permanent deletion".to_owned(),
         })
     }
 
@@ -509,6 +460,50 @@ pub trait Kernel: Send + Sync {
     async fn session_snapshot(&self, _session: &SessionId) -> Result<SessionView, KernelError> {
         Err(KernelError::Unsupported {
             what: "session snapshots".to_owned(),
+        })
+    }
+
+    /// 前端冷读只读最后一段的视图（docs/specs/rust-cli/node-store.md §5.6）：打开着的问它的 actor（整段、子代理读库）；否则只读最后 `records` 条存储消息
+    /// （补到回合开头，[`crate::store::StoreQueries::range`]），视图只带这一段，模型与模式的缺省、上下文用量、任务清单同 [`Self::session_snapshot`]。
+    /// 不打开会话、不跑 SessionStart。缺省是整段：[`Self::session_snapshot`] 加库里的全部子代理（只读整段的内核与以前的冷读相同）。
+    async fn session_tail(
+        &self,
+        session: &SessionId,
+        _records: usize,
+    ) -> Result<SessionTail, KernelError> {
+        let view = self.session_snapshot(session).await?;
+        // 库里没有这个会话（没有独立记录的子会话）时没有子代理（同前端冷读以前的读法）
+        let subagents = match self.queries().subagents(session).await {
+            Err(crate::store::StoreError::NotFound { .. }) => Vec::new(),
+            read => read?,
+        };
+        Ok(SessionTail {
+            view,
+            subagents,
+            earlier: false,
+        })
+    }
+
+    /// 回退文件的预览（docs/specs/rust-cli/session-lifecycle.md §10.53）：打开着的问它的 actor，否则从存储冷加载；不打开会话、不跑
+    /// SessionStart。`target` 不是可选的输入时为 None。
+    async fn rewind_preview(
+        &self,
+        _session: &SessionId,
+        _target: &MessageId,
+    ) -> Result<Option<crate::rewind_preview::RewindPreview>, KernelError> {
+        Err(KernelError::Unsupported {
+            what: "rewind previews".to_owned(),
+        })
+    }
+
+    /// 一个回合的文件 diff（session-lifecycle.md §10.45）：打开着的问它的 actor，否则从存储冷加载；不打开会话、不启动 actor、不跑 SessionStart。
+    async fn turn_file_diffs(
+        &self,
+        _session: &SessionId,
+        _turn: &TurnId,
+    ) -> Result<Vec<TurnFileDiff>, KernelError> {
+        Err(KernelError::Unsupported {
+            what: "turn file diffs".to_owned(),
         })
     }
 
@@ -543,6 +538,15 @@ pub trait Kernel: Send + Sync {
         Err(KernelError::Unsupported {
             what: "answering questions of closed sessions".to_owned(),
         })
+    }
+
+    /// 持久输入的接纳回执（pg-store.md §4）：不依赖连接内存或前端兼容投影。没有输入账本时没有回执。
+    async fn input_receipt(
+        &self,
+        _session: &SessionId,
+        _command: &CommandId,
+    ) -> Result<Option<Ack>, KernelError> {
+        Ok(None)
     }
 
     /// 工作区的会话（与 [`Kernel::list_sessions`] 同一个来源），合并本进程里打开着的会话的实时状态

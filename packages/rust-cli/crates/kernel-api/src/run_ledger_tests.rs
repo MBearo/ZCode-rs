@@ -62,6 +62,7 @@ fn kinds(facts: &[Fact]) -> Vec<&'static str> {
             Fact::MessageAppended { .. } => "message",
             Fact::CheckpointCreated { .. } => "checkpoint",
             Fact::SubagentLinked { .. } => "link",
+            Fact::OutputHead { .. } => "head",
             Fact::ToolCalled { .. } => "usage",
             _ => "other",
         })
@@ -157,6 +158,58 @@ fn one_message_settles_its_checkpoint_link_and_usage_in_order() {
     );
 }
 
+fn command_output(head: &str) -> Value {
+    json!({"commandOutput": {"head": head, "output_file": "/tmp/zcode-1000/s/tasks/b1.output"}})
+}
+
+/// 工具结果里的输出头部（session-lifecycle.md §10.34）：成功与失败的结果都随结果同批落库，排在子代理关联之后、计量之前；每个调用一次。
+#[test]
+fn a_command_output_head_settles_with_its_result_success_or_failure() {
+    let mut ledger = RunLedger::default();
+    let ids = SequentialIds::default();
+    ledger.tool_finished(&ToolUseId::new("t_agent"), &output(false, agent_display()));
+    ledger.tool_finished(
+        &ToolUseId::new("t_ok"),
+        &output(false, command_output("ok")),
+    );
+    ledger.tool_finished(
+        &ToolUseId::new("t_fail"),
+        &output(true, command_output("failed")),
+    );
+    let usage = Fact::from(Metered::Tool(ToolCall {
+        tool_use: ToolUseId::new("t_ok"),
+        name: "Bash".to_owned(),
+        started_at_ms: 1,
+        completed_at_ms: 2,
+        status: CallStatus::Completed,
+        output_bytes: 2,
+    }));
+    let settled = ledger.settle(
+        result(&["t_agent", "t_ok", "t_fail"], false),
+        Some(&MessageId::new("u1")),
+        vec![usage],
+        &ids,
+    );
+    assert_eq!(
+        kinds(&settled.facts),
+        ["message", "link", "head", "head", "usage"]
+    );
+    let head = |tool_use: &str, head: &str| Fact::OutputHead {
+        head: crate::command_output::ToolOutputHead {
+            tool_use: ToolUseId::new(tool_use),
+            head: crate::command_output::CommandOutputHead {
+                head: head.to_owned(),
+                output_file: "/tmp/zcode-1000/s/tasks/b1.output".to_owned(),
+            },
+        },
+    };
+    assert_eq!(settled.facts[2], head("t_ok", "ok"));
+    assert_eq!(settled.facts[3], head("t_fail", "failed"));
+    // 已结算的不再给出。
+    let again = ledger.settle(result(&["t_ok"], false), None, Vec::new(), &ids);
+    assert_eq!(kinds(&again.facts), ["message"]);
+}
+
 /// 压缩的运行没有开头的输入：checkpoint 留着，等有输入的运行结算；子代理关联照常。
 #[test]
 fn without_a_prompt_the_checkpoint_waits_and_the_link_settles() {
@@ -185,7 +238,7 @@ fn the_turn_moves_only_when_the_batch_is_committed() {
         vec![Fact::MessageAppended {
             message: human("m1"),
         }],
-        &ids,
+        || ids.turn(),
     );
     let turn = batch.turn.clone().unwrap();
     assert_eq!(turn.prompt, MessageId::new("m1"));
@@ -199,7 +252,38 @@ fn the_turn_moves_only_when_the_batch_is_committed() {
         vec![Fact::TitleChanged {
             title: "t".to_owned(),
         }],
-        &ids,
+        || ids.turn(),
     );
     assert_eq!(next.turn.as_ref(), Some(&turn));
+}
+
+/// ExitPlanMode 拿给用户批准的计划（session-lifecycle.md §10.43）：随结果同批落成 `rust-cli/plan` 的 entry（键是调用 id），冷读按它还原。
+#[test]
+fn a_shown_plan_settles_with_its_result_as_a_plan_entry() {
+    let mut ledger = RunLedger::default();
+    let ids = SequentialIds::default();
+    let shown = crate::plan::ShownPlan::attach(
+        "# Plan\n- step".to_owned(),
+        "/work/.zcode/plans/plan-s.md".to_owned(),
+        output(false, Value::Null),
+    );
+    ledger.tool_finished(&ToolUseId::new("t_plan"), &shown);
+    let settled = ledger.settle(
+        result(&["t_plan"], false),
+        Some(&MessageId::new("u1")),
+        Vec::new(),
+        &ids,
+    );
+    let Fact::Entry { kind, id, data } = &settled.facts[1] else {
+        panic!("not an entry: {:?}", settled.facts);
+    };
+    assert_eq!(
+        (kind.as_str(), id.as_str()),
+        (crate::store::entry_kinds::PLAN, "t_plan")
+    );
+    assert_eq!(
+        crate::plan::ShownPlan::from_entry(id, data),
+        crate::plan::ShownPlan::of(&ToolUseId::new("t_plan"), &shown)
+    );
+    assert_eq!(settled.facts.len(), 2);
 }

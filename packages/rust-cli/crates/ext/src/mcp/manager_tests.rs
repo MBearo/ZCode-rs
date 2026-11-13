@@ -287,6 +287,46 @@ async fn remote_servers_reconnect_after_closing() {
     assert_eq!(initializes, 2);
 }
 
+/// 续不上时（v5r-mcp3 线，ext.md §3.10.6）：工具调用不等它的期限（缺省约 27.8 小时），立即失败；模型看到的是传输给的
+/// 原因（执行管线包成 `<tool_use_error>`）。会话没有过期，不重连、不重试。
+#[tokio::test]
+async fn a_lost_reply_fails_the_tool_call_with_the_transport_reason() {
+    let reason = "MCP response stream could not be resumed: HTTP 409: Conflict";
+    let fake = Arc::new(
+        FakeMcp::default()
+            .with("web", files_server())
+            .losing("tools/call", reason),
+    );
+    let scope = TaskScope::root("test", |_| {});
+    let manager = manager(fake.clone(), &scope);
+    manager.start(workspace(), vec![config("web", true)]);
+    manager.wait_ready().await;
+    let context = tool_context(
+        Arc::new(MemoryEnvironment::new(facts())),
+        PermissionMode::Default,
+    );
+    let (progress, _ignored) = mpsc::channel(4);
+    let read = manager.find("mcp__web__read").unwrap();
+    let call = read.call(json!({"path": "a.txt"}), context, progress);
+    let failed = tokio::time::timeout(std::time::Duration::from_secs(5), call)
+        .await
+        .expect("the call ends without waiting for its deadline")
+        .unwrap_err();
+    assert_eq!(
+        failed,
+        rust_cli_kernel_api::tool::ToolError::Failed {
+            message: reason.to_owned()
+        }
+    );
+    let calls = fake
+        .received()
+        .iter()
+        .filter(|(_, message)| message["method"] == "tools/call")
+        .count();
+    assert_eq!(calls, 1);
+    assert_eq!(manager.status()[0].1, McpStatus::CONNECTED);
+}
+
 /// 延迟加载（ext.md §3.4、§3.7，tools-more.md §3.1）：MCP 工具除 `alwaysLoad`（工具的 `_meta` 标记，ext.md
 /// D35，两个键见 `tool_tests.rs`）外都延迟，资源工具按 `shouldDefer` 延迟并带 `searchHint` 与旧名。
 #[tokio::test]
@@ -360,6 +400,7 @@ async fn node_options_apply_per_server() {
         options: McpServerOptions {
             timeout_ms,
             always_load,
+            ..Default::default()
         },
         machine: Default::default(),
         ..config(name, false)

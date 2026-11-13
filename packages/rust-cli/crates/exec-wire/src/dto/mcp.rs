@@ -39,6 +39,12 @@ pub enum McpEvent {
     Message {
         message: Value,
     },
+    /// 请求 `id` 的回复不会来了（v5r-mcp3，remote-exec.md §22.4）。只送给 hello 里报告了
+    /// [`crate::handshake::Capability::McpReplyLost`] 的客户端：旧客户端解不开它。
+    ReplyLost {
+        id: Value,
+        reason: String,
+    },
     Closed {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,

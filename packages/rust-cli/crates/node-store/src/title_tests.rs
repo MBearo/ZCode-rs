@@ -15,7 +15,10 @@ async fn generated_titles_follow_the_node_source_condition() {
     let test = TestStore::new();
     let session = SessionId::new("sess_title");
     test.store
-        .create(meta("sess_title", "/w", ""))
+        .create(
+            meta("sess_title", "/w", ""),
+            crate::tests::batch(None, vec![]),
+        )
         .await
         .unwrap();
     assert_eq!(row(&test), [json!(""), json!("default"), json!(null)]);
@@ -70,7 +73,10 @@ async fn a_command_input_titles_the_session_as_typed() {
     let test = TestStore::new();
     let session = SessionId::new("sess_title");
     test.store
-        .create(meta("sess_title", "/w", ""))
+        .create(
+            meta("sess_title", "/w", ""),
+            crate::tests::batch(None, vec![]),
+        )
         .await
         .unwrap();
     let tags = rust_cli_kernel_api::user_command::command_tags("greet", "Ada");

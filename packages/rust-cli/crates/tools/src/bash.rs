@@ -9,12 +9,16 @@
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use rust_cli_base::proto::exit;
+use rust_cli_kernel_api::background::BackgroundChange;
+use rust_cli_kernel_api::classifier::ClassifierInput;
+use rust_cli_kernel_api::command_output::CommandOutputHead;
 use rust_cli_kernel_api::env::{CommandEvent, CommandKind, EnvPath, Outcome, StartCommand};
 use rust_cli_kernel_api::env_shell::{
     self, BackgroundCommand, CwdScope, SandboxPolicy, ShellKind, TimeoutBackground,
 };
 use rust_cli_kernel_api::machine::CommandEvents;
 use rust_cli_kernel_api::machine_param::MachineParam;
+use rust_cli_kernel_api::manage::BackgroundKind;
 use rust_cli_kernel_api::tool::{
     PromptContext, Tool, ToolError, ToolOutput, ToolProgress, ToolUseContext,
 };
@@ -222,6 +226,10 @@ async fn started(mut events: CommandEvents) -> Result<String, ToolError> {
 
 #[async_trait]
 impl Tool for BashTool {
+    fn classifier_input(&self, input: &Value) -> ClassifierInput {
+        ClassifierInput::field(input, "command")
+    }
+
     fn name(&self) -> &str {
         NAME
     }
@@ -313,20 +321,40 @@ impl Tool for BashTool {
                 message: error.to_string(),
             })?;
         match self.run(input, context, progress, true).await? {
-            Ran::Text(body) => Ok(text(body)),
-            Ran::Failed { code, output } => Err(ToolError::Failed {
-                message: output::failure(code, &output),
-            }),
+            Ran::Text(body, None) => Ok(text(body)),
+            Ran::Text(body, Some(head)) => Ok(head.attach(text(body))),
+            Ran::Launched(body, change) => Ok(change.attach(text(body))),
+            Ran::Failed {
+                code,
+                output,
+                shown,
+            } => {
+                let message = output::failure(code, &output);
+                Err(match shown {
+                    Some(head) => ToolError::FailedWithDisplay {
+                        message,
+                        display: head.display(),
+                    },
+                    None => ToolError::Failed { message },
+                })
+            }
         }
     }
 }
 
 /// 一次执行的结果（[`Tool::call`] 与 bash 模式共用，docs/specs/rust-cli/tui-input.md §2.2）。
 pub(crate) enum Ran {
-    /// 结果的文字：成功的输出（超长时是 `<persisted-output>` 预览）或后台命令的启动说明。
-    Text(String),
-    /// 退出码表示失败或超时：合流的输出（超时时前面是超时说明），不带 `Exit code N`。
-    Failed { code: i32, output: String },
+    /// 结果的文字：成功的输出（超长时是 `<persisted-output>` 预览）；超长时另有只给界面的输出头部（shell-permissions.md §1.3.1）。
+    Text(String, Option<CommandOutputHead>),
+    /// 命令在后台跑（后台命令、到了超时或被要求转到后台的前台命令）：启动或转后台的说明，与这项后台工作（K-W1，
+    /// session-lifecycle.md §10.28：会话 actor 据它记下开始）。
+    Launched(String, BackgroundChange),
+    /// 退出码表示失败或超时：合流的输出（超时时前面是超时说明），不带 `Exit code N`；超长时另有只给界面的输出头部（不含说明）。
+    Failed {
+        code: i32,
+        output: String,
+        shown: Option<CommandOutputHead>,
+    },
 }
 
 impl BashTool {
@@ -381,6 +409,13 @@ impl BashTool {
         // 交互会话的后台命令没有期限。
         let start_timeout = (!background || deadline).then_some(timeout_ms);
         let task = output::task_id(&context.operation.operation);
+        // 在后台跑起来时（后台命令、转后台）这次调用起的后台工作（K-W1）。
+        let launched = BackgroundChange::Launched {
+            id: task.to_string(),
+            kind: BackgroundKind::Shell,
+            description: description.clone(),
+            child: None,
+        };
         let workspace = &context.workspace;
         // 子代理不改主线程的 cwd：在子会话的当前目录启动（派生时取自父会话，
         // tools-files.md §3.3）、结束后不保留。
@@ -429,21 +464,32 @@ impl BashTool {
                 text.push('\n');
                 text.push_str(&output::background_cwd_hint(cwd.as_str()));
             }
-            return Ok(Ran::Text(file_on_machine(text, &context)));
+            return Ok(Ran::Launched(file_on_machine(text, &context), launched));
         }
         let collected = collect(&context, events, &progress, task.as_str(), timeout_ms).await?;
         if collected.finished == CommandEvent::Backgrounded {
-            return Ok(Ran::Text(file_on_machine(
-                output::moved_to_background(timeout_ms, &task, &collected.output_file, deadline_ms),
-                &context,
-            )));
+            return Ok(Ran::Launched(
+                file_on_machine(
+                    output::moved_to_background(
+                        timeout_ms,
+                        &task,
+                        &collected.output_file,
+                        deadline_ms,
+                    ),
+                    &context,
+                ),
+                launched,
+            ));
         }
         // 用户的转后台键或低延迟投递（修复线 L-A，tui-input.md §11）：对照实现的两种说法。
         if let CommandEvent::BackgroundedBy { reason } = collected.finished {
-            return Ok(Ran::Text(file_on_machine(
-                output::backgrounded_by(reason, &task, &collected.output_file),
-                &context,
-            )));
+            return Ok(Ran::Launched(
+                file_on_machine(
+                    output::backgrounded_by(reason, &task, &collected.output_file),
+                    &context,
+                ),
+                launched,
+            ));
         }
         let CommandEvent::Finished {
             outcome,
@@ -459,6 +505,14 @@ impl BashTool {
             });
         };
         let head = String::from_utf8_lossy(&collected.head).into_owned();
+        let total = output_bytes.max(head.len() as u64);
+        // 输出超过内联上限时界面要的头部（shell-permissions.md §1.3.1）：成功与失败同一个条件，头部与模型看到的预览同一个来源（去掉首尾空白），
+        // 不含超时与超限的说明。
+        // 修 bug（PROJ-GAPS）：以前只有成功的结果给头部，失败、超时的大输出在界面上只有给模型的错误文字（Node 截断了就给，不看退出码）。
+        let shown = (total > INLINE_LIMIT as u64).then(|| CommandOutputHead {
+            head: output::strip_output(&head).to_owned(),
+            output_file: collected.output_file.clone(),
+        });
         if let Outcome::Failed { message, .. } = &outcome
             && !timed_out
         {
@@ -472,6 +526,7 @@ impl BashTool {
             return Ok(Ran::Failed {
                 code: exit_code.unwrap_or(exit::signal_exit(exit::SIGKILL)),
                 output: output::killed_for_size(&note, &head),
+                shown,
             });
         }
         if matches!(outcome, Outcome::Cancelled | Outcome::Interrupted) {
@@ -484,22 +539,26 @@ impl BashTool {
         };
         let code = exit_code.unwrap_or(1);
         if timed_out || output::is_error(&last_command(&input.command), code) {
-            return Ok(Ran::Failed { code, output: head });
+            return Ok(Ran::Failed {
+                code,
+                output: head,
+                shown,
+            });
         }
         let reset = cwd_reset.as_ref().map(EnvPath::as_str);
-        let total = output_bytes.max(head.len() as u64);
         // 读文件的命令：记进 readFileState（输出太长、给的是预览时，记录不算在上下文里）。
         if let Some(files) = &self.files {
             let truncated = total > INLINE_LIMIT as u64;
             crate::bash_reads::record(files, &context, &input.command, (code, truncated)).await;
         }
         let text = output::success(&head, total, &collected.output_file, reset);
+        if shown.is_none() {
+            return Ok(Ran::Text(text, None));
+        }
         // 输出太长时结果给的是输出文件（`<persisted-output>`），远端时同样写明机器。
-        Ok(Ran::Text(if total > INLINE_LIMIT as u64 {
-            file_on_machine(text, &context)
-        } else {
-            text
-        }))
+        // 修 bug（shell-permissions.md §1.3.1）：界面另要输出的头部（Node 的工具结果带只给界面的 `display`）。以前只有给模型的
+        // 文字，v5 的结果行显示了 `<persisted-output>` 的包装与临时文件路径。
+        Ok(Ran::Text(file_on_machine(text, &context), shown))
     }
 }
 

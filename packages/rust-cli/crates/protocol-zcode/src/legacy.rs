@@ -14,7 +14,8 @@ pub async fn read(server: &Server, params: &Value) -> Result<Value, RpcError> {
     let session = SessionId::new(params["sessionId"].as_str().unwrap_or_default());
     let view = match server.bridge.get(&session) {
         Some(live) => live.handle.view().await,
-        None => server.kernel.session_snapshot(&session).await,
+        // 没有打开：只读库（登记了用它的工作区的那一套，否则进程 cwd 的那一套，F145）。
+        None => server.reader(&session).session_snapshot(&session).await,
     }
     .map_err(|error| kernel_error(&error))?;
     let id = view.meta.id.as_str();
@@ -43,7 +44,11 @@ pub async fn read(server: &Server, params: &Value) -> Result<Value, RpcError> {
     }
     let workspace = view.meta.workspace.root.as_str();
     let mode = view.mode.node_name();
-    let status = if view.running { "running" } else { "idle" };
+    let status = if view.running.is_some() {
+        "running"
+    } else {
+        "idle"
+    };
     let model = json!({"providerId": view.selection.provider, "modelId": view.selection.model});
     let mut current = model.clone();
     if let Some(level) = &view.selection.reasoning {

@@ -11,13 +11,15 @@
 //!
 //! 链表用节点数组加下标实现（Scala 用可变对象与引用）。文本按码点（`char`）走；
 //! 字符类见 `java_char`：BMP 之外的码点按 Scala 的代理项回答，所以结果与按 UTF-16 走的 Scala 相同。
-//! 链接目标、标题与 `<…>` 自动链接的判定在子模块 `link`。
+//! 链接目标、标题与 `<…>` 自动链接的判定在子模块 `link`。行内公式（`$…$`、`\(…\)`）在扫描时认出、排好
+//! （docs/specs/rust-cli/tui-kit.md §3.5）。
 pub(crate) mod java_char;
 mod link;
 
 use self::java_char::{is_letter_or_digit, is_regex_space as is_ws};
 use self::link::{is_email_autolink, is_uri_autolink};
 use super::ast::Inline;
+use super::render::HIDDEN;
 
 /// 解析一个块的行内内容。
 pub fn parse(input: &str) -> Vec<Inline> {
@@ -33,7 +35,7 @@ pub fn plain(content: &[Inline]) -> String {
     fn go(ins: &[Inline], out: &mut String) {
         for i in ins {
             match i {
-                Inline::Text(v) | Inline::Code(v) => out.push_str(v),
+                Inline::Text(v) | Inline::Code(v) | Inline::Math { text: v, .. } => out.push_str(v),
                 Inline::Emph(c) | Inline::Strong(c) | Inline::Strikethrough(c) => go(c, out),
                 Inline::Link { content, .. } => go(content, out),
                 Inline::Image { alt, .. } => out.push_str(alt),
@@ -47,10 +49,30 @@ pub fn plain(content: &[Inline]) -> String {
     out
 }
 
+/// 公式的正文至多这么多个字符：行内公式再往后不找闭合的定界符（`$` 当作字面），更长的独立的公式不排（显示原文）。
+pub(crate) const MAX_MATH_CHARS: usize = 4096;
+
+/// TeX 公式排成 Unicode（tui-kit.md §3.5）：`display` 时分数等可以叠成几行（行之间 `\n`）。不支持、太大或超过
+/// [`MAX_MATH_CHARS`] 时是 `None`（调用方显示原文）。
+pub(crate) fn typeset(formula: &str, display: bool) -> Option<String> {
+    if formula.chars().nth(MAX_MATH_CHARS).is_some() {
+        return None;
+    }
+    rust_cli_vendor_texmath::render(formula, display)
+}
+
 /* ---- 扫描时建的链表节点 ---- */
 
 /// 链表的空指针。
 const NIL: usize = usize::MAX;
+
+/// 行内公式的另一种定界符与行中间的 `$$`（都是 ASCII：按 `char` 走的下标与字节数相同）。
+const PAREN_OPEN: &str = "\\(";
+const PAREN_CLOSE: &str = "\\)";
+const DOUBLE_DOLLAR: &str = "$$";
+
+/// `$5` 这类开头是数字的 `$…$`，正文里有这些字之一才算公式（否则是金额，整段字面）。
+const MATH_OPERATORS: [char; 10] = ['\\', '^', '_', '=', '+', '-', '*', '/', '<', '>'];
 
 enum NodeKind {
     /// 累积的字面文字。
@@ -171,6 +193,7 @@ impl Parser {
             let c = self.s[self.i];
             match c {
                 '\\' => self.scan_backslash(),
+                '$' => self.scan_dollar(),
                 '`' => self.scan_code(),
                 '<' => self.scan_autolink(),
                 '\n' => self.scan_newline(),
@@ -234,6 +257,15 @@ impl Parser {
 
     fn scan_backslash(&mut self) {
         let nx = self.peek(1);
+        if nx == '(' {
+            // `\(…\)`：行内公式；没有闭合的 `\)` 时照常是转义的 `(`。
+            let body = self.i + PAREN_OPEN.len();
+            if let Some(end) = self.math_close(body, PAREN_CLOSE) {
+                self.at_line_start = false;
+                self.push_math(self.i, end + PAREN_CLOSE.len(), body, end);
+                return;
+            }
+        }
         if nx == '\n' {
             self.append_done(Inline::HardBreak);
             self.i += 2;
@@ -247,6 +279,90 @@ impl Parser {
             self.i += 1;
             self.at_line_start = false;
         }
+    }
+
+    /// `$`（tui-kit.md §3.5「行内公式」）：`$…$` 是行内公式；行中间的 `$$`、`$` 后面紧跟空白或 `(` `{`、闭合的 `$` 前面是
+    /// 空白或后面紧跟字母数字、没有闭合的，都只是字面的 `$`；`$5`、`$USD$` 这类整段字面。
+    fn scan_dollar(&mut self) {
+        self.at_line_start = false;
+        let start = self.i;
+        let next = self.peek(1);
+        if next == '$' {
+            // 行中间的 `$$…$$` 连同里面的字整段字面（里面的行内公式也不排）。
+            let inner = start + DOUBLE_DOLLAR.len();
+            let after = self
+                .math_close(inner, DOUBLE_DOLLAR)
+                .filter(|&end| !self.collect(inner, end).trim().is_empty())
+                .map_or(inner, |end| end + DOUBLE_DOLLAR.len());
+            self.append_text(&self.collect(start, after));
+            self.i = after;
+            return;
+        }
+        let body = start + 1;
+        let close = (!is_ws(next) && next != '(' && next != '{')
+            .then(|| self.math_close(body, "$"))
+            .flatten();
+        let Some(end) = close else {
+            self.append_char('$');
+            self.i += 1;
+            return;
+        };
+        let formula = self.collect(body, end);
+        let after = end + 1;
+        if formula.ends_with(is_ws) || self.s.get(after).is_some_and(|c| c.is_alphanumeric()) {
+            self.append_char('$');
+            self.i += 1;
+            return;
+        }
+        let money = formula != "0"
+            && formula.starts_with(|c: char| c.is_ascii_digit())
+            && !formula.contains(MATH_OPERATORS);
+        let shouted =
+            formula.chars().count() > 1 && formula.chars().all(|c| c.is_ascii_uppercase());
+        if money || shouted {
+            self.append_text(&self.collect(start, after));
+            self.i = after;
+            return;
+        }
+        self.push_math(start, after, body, end);
+    }
+
+    /// 从 `from` 起同一行里第一个没有转义的 `close` 的位置。碰到换行、反引号（行内代码优先）或找了 [`MAX_MATH_CHARS`]
+    /// 个字符还没有时是 `None`。
+    fn math_close(&self, from: usize, close: &str) -> Option<usize> {
+        let limit = self.n.min(from + MAX_MATH_CHARS);
+        (from..limit)
+            .take_while(|&k| self.s[k] != '\n' && self.s[k] != '`')
+            .find(|&k| self.starts_with_at(k, close) && !self.escaped(k))
+    }
+
+    /// 第 `at` 个字符前面是奇数个反斜杠（它被转义了）。
+    fn escaped(&self, at: usize) -> bool {
+        self.s[..at]
+            .iter()
+            .rev()
+            .take_while(|&&c| c == '\\')
+            .count()
+            % 2
+            == 1
+    }
+
+    /// 认出的行内公式（原文 `[start, after)`，正文 `[body, end)`）：排成一行时是 `Inline::Math`，否则原文照写（不支持的
+    /// `\(\unknown{x}\)` 原样，不当作转义）。正文里有播放头的 [`HIDDEN`]（公式还没打完）时也照写原文：显示到播放头为止，
+    /// 不排一个缺字的公式。
+    fn push_math(&mut self, start: usize, after: usize, body: usize, end: usize) {
+        let formula = self.collect(body, end);
+        let typed = (!formula.contains(HIDDEN))
+            .then(|| typeset(&formula, false))
+            .flatten();
+        match typed {
+            Some(text) if !text.contains('\n') => self.append_done(Inline::Math {
+                text,
+                source: self.collect(start, after),
+            }),
+            _ => self.append_text(&self.collect(start, after)),
+        }
+        self.i = after;
     }
 
     fn scan_code(&mut self) {
@@ -321,17 +437,9 @@ impl Parser {
     }
 
     /// 从这里开始的裸 `http://` / `https://` 地址在哪结束（GFM 扩展自动链接），没有时为 `None`：
-    /// 它要在词首、协议后还有东西、且不在链接文字里。地址一直到下一个空白或 `<`，
-    /// 去掉末尾的标点与不成对的 `)`。
+    /// 它要在词首（空白或 `( * _ ~` 之后）、且不在链接文字里；地址怎么结束见 [`url_end`]。
     fn bare_url_end(&self) -> Option<usize> {
         let (s, n, i) = (&self.s, self.n, self.i);
-        let scheme = if self.starts_with_at(i, "https://") {
-            8
-        } else if self.starts_with_at(i, "http://") {
-            7
-        } else {
-            return None;
-        };
         let starts = i == 0 || {
             let p = s[i - 1];
             is_ws(p) || p == '(' || p == '*' || p == '_' || p == '~'
@@ -345,27 +453,7 @@ impl Parser {
         if !starts || in_link_text {
             return None;
         }
-        let mut j = i + scheme;
-        while j < n && !is_ws(s[j]) && s[j] != '<' {
-            j += 1;
-        }
-        while j > i + scheme {
-            let last = s[j - 1];
-            let trimmed = if "?!.,:*_~'\"".contains(last) {
-                true
-            } else if last == ')' {
-                let url = &s[i..j];
-                url.iter().filter(|&&c| c == ')').count()
-                    > url.iter().filter(|&&c| c == '(').count()
-            } else {
-                false
-            };
-            if !trimmed {
-                break;
-            }
-            j -= 1;
-        }
-        (j > i + scheme && is_letter_or_digit(s[i + scheme])).then_some(j)
+        url_end(s, i, UrlText::Markdown)
     }
 
     fn scan_bare_url(&mut self, end: usize) {
@@ -684,4 +772,97 @@ fn is_ascii_punct(c: char) -> bool {
 
 fn is_punct(c: char) -> bool {
     is_ascii_punct(c) || (!is_letter_or_digit(c) && !is_ws(c) && c >= '¡')
+}
+
+/// 网址到这些全角标点为止（[`url_end`]）。
+const FULL_WIDTH_ENDS: &str = "，。；：！？、（）【】「」『』《》\u{3000}";
+
+/// 裸网址出现在哪种文字里（docs/specs/rust-cli/tui-select.md §10「怎么认」）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UrlText {
+    /// 回答的 Markdown：照 GFM，地址到空白或 `<` 为止。
+    Markdown,
+    /// 普通文字（工具输出、你的消息）：`"`、`` ` ``、`>` 也是结尾（它们不能原样出现在网址里，RFC 3986），末尾不成对的
+    /// `]` 也去掉（`['https://a']`）。
+    Plain,
+}
+
+/// `s[i..]` 是裸网址时它的结束下标：`http://` 或 `https://` 开头、协议后是字母或数字；到结尾的字符（空白、`<`、全角
+/// 标点）为止，去掉末尾的
+/// `? ! . , : * _ ~ ' "` 与不成对的 `)`。不看词首：Markdown 与普通文字的词首不同，由调用方看。回答里的裸网址与别处的
+/// 网址共用这一个函数（tui-select.md §10）。
+pub fn url_end(s: &[char], i: usize, text: UrlText) -> Option<usize> {
+    let starts_with = |pat: &str| {
+        pat.chars()
+            .enumerate()
+            .all(|(d, p)| s.get(i + d) == Some(&p))
+    };
+    let scheme = if starts_with("https://") {
+        "https://".len()
+    } else if starts_with("http://") {
+        "http://".len()
+    } else {
+        return None;
+    };
+    let plain = text == UrlText::Plain;
+    // 全角标点（中文里网址后面常紧跟 `，` `。`）也是结尾：它们不会出现在真的网址里。修改原因（2026-11-12）：以前
+    // `https://x.com，然后` 把 `，然后` 也算进网址，点开是错的地址（回答里同样）。
+    let ends = |c: char| {
+        is_ws(c)
+            || c == '<'
+            || FULL_WIDTH_ENDS.contains(c)
+            || (plain && matches!(c, '"' | '`' | '>'))
+    };
+    let mut j = i + scheme;
+    while j < s.len() && !ends(s[j]) {
+        j += 1;
+    }
+    while j > i + scheme {
+        let last = s[j - 1];
+        let unpaired = |open: char, close: char| {
+            let url = &s[i..j];
+            url.iter().filter(|&&c| c == close).count() > url.iter().filter(|&&c| c == open).count()
+        };
+        let trimmed = if "?!.,:*_~'\"".contains(last) {
+            true
+        } else if last == ')' {
+            unpaired('(', ')')
+        } else if last == ']' && plain {
+            unpaired('[', ']')
+        } else {
+            false
+        };
+        if !trimmed {
+            break;
+        }
+        j -= 1;
+    }
+    (j > i + scheme && is_letter_or_digit(s[i + scheme])).then_some(j)
+}
+
+/// 普通文字里的裸网址（[`UrlText::Plain`]）的字节范围。词首是开头，或前一个字符不是 ASCII 的字母或数字（JSON 的
+/// `"https://…"`、`url=https://…`、中文里紧贴汉字的 `见https://…` 都认；`xhttps://…` 不认）。
+pub fn plain_urls(text: &str) -> Vec<std::ops::Range<usize>> {
+    let chars: Vec<char> = text.chars().collect();
+    let bytes: Vec<usize> = text
+        .char_indices()
+        .map(|(at, _)| at)
+        .chain(std::iter::once(text.len()))
+        .collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let starts = i == 0 || !chars[i - 1].is_ascii_alphanumeric();
+        match (chars[i] == 'h' && starts)
+            .then(|| url_end(&chars, i, UrlText::Plain))
+            .flatten()
+        {
+            Some(end) => {
+                out.push(bytes[i]..bytes[end]);
+                i = end;
+            }
+            None => i += 1,
+        }
+    }
+    out
 }

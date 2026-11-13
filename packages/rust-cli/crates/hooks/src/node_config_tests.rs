@@ -119,3 +119,24 @@ fn timeouts_round_and_stay_positive() {
     };
     assert_eq!(rounded.resolved_timeout_ms(60_000.0), 1235.0);
 }
+
+/// `statusMessage` 随转换带进 command hook（hooks.md §14.2：hook 行的显示名用它，执行不看它）。
+#[test]
+fn the_status_message_reaches_the_command_hook() {
+    let (hooks, warnings) = parse(json!({
+        "enabled": true,
+        "events": {"Stop": [{"hooks": [
+            {"type": "command", "command": "notify.sh", "statusMessage": "Checking policy"},
+            {"type": "process", "command": "node", "args": ["check.mjs"]}
+        ]}]}
+    }));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let stop = hooks.matchers(HookEventName::Stop);
+    let status =
+        |index: usize| match stop[0].hooks[index].to_command(DEFAULT_TIMEOUT_MS, &mut Vec::new()) {
+            HookCommand::Command(command) => command.status_message,
+            other => panic!("{other:?}"),
+        };
+    assert_eq!(status(0).as_deref(), Some("Checking policy"));
+    assert_eq!(status(1), None);
+}

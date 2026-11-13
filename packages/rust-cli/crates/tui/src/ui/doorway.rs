@@ -251,6 +251,7 @@ impl App {
     pub(super) fn door_key(&mut self, key: KeyEvent) -> Option<Option<Action>> {
         let ctrl = super::keyboard::ctrl(&key);
         let typed = super::keyboard::is_text(&key);
+        let word_kill = super::keyboard::word_kill(&key);
         let empty = self.composer.is_empty();
         let has_model = self.has_model();
         let families = self.door_families();
@@ -348,6 +349,15 @@ impl App {
                 }
                 KeyCode::Char('c') if ctrl && !secret.expose().is_empty() => {
                     *secret = RedactedString::new(String::new());
+                    Some(None)
+                }
+                // 按词删除（tui-input.md §5）：以前 ctrl / alt 加 ⌫ 只删一个字素。key 只在末尾编辑，删后一个词什么都不做。
+                _ if word_kill.is_some() => {
+                    if word_kill == Some(super::keyboard::WordKill::Left) {
+                        let mut text = secret.expose().to_owned();
+                        super::line_edit::kill_word(&mut text);
+                        *secret = RedactedString::new(text);
+                    }
                     Some(None)
                 }
                 KeyCode::Backspace => {

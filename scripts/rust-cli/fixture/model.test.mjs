@@ -8,6 +8,7 @@ import {
   COMPACT_PROMPT,
   SUBAGENT_AUTHORITY,
   classifyRequest,
+  isCompactSummary,
   countKey,
   countTokens,
   disconnect,
@@ -35,6 +36,18 @@ test("缺省分类：压缩提示是 side，子代理权限句是 subagent，带
     tools,
   };
   assert.equal(classifyRequest({}, compact), "side");
+});
+
+test("压缩的摘要请求：最后一条 user 消息带压缩摘要提示（后面可以再接提醒）；别的请求不是", () => {
+  const summary = {
+    messages: [
+      { role: "user", content: "seed" },
+      { role: "user", content: [{ type: "text", text: COMPACT_PROMPT }] },
+    ],
+  };
+  assert.equal(isCompactSummary(summary), true);
+  assert.equal(isCompactSummary({ messages: [{ role: "user", content: "seed" }] }), false);
+  assert.equal(isCompactSummary(undefined), false);
 });
 
 test("count_tokens：键是工具名与第一行，缺省不改写；给了 normalize 就先改写", () => {
@@ -72,7 +85,10 @@ test("剧本按序回复，用完回 400；count_tokens 用给出的计数；sin
   assert.equal(await proxied.text(), "fixture sink: not forwarded");
 });
 
-test("holdMs：块都结束之后先发出去，等一会儿才写 message_delta / message_stop", async (t) => {
+// 修 bug（FLAKES）：以前在客户端量“读到块结束”到“流结束”的墙上时间（要 ≥ 250 ms）。替身从写出头部起扣 300 ms，客户端
+// 读晚了（负载高时）间隔就短：发请求之后忙等 100 ms，量到的只有 202 ms。现在计时器由测试拨：不拨，尾巴就不会写。
+test("holdMs：块都结束之后先发出去，扣住的计时器到了才写 message_delta / message_stop", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const fixture = await startModelFixture({ main: [{ ...text("held"), holdMs: 300 }] });
   t.after(() => fixture.close());
   const body = { model: "m", stream: true, tools: [{ name: "Read" }], messages: [] };
@@ -83,19 +99,19 @@ test("holdMs：块都结束之后先发出去，等一会儿才写 message_delta
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let seen = "";
-  const started = Date.now();
-  let blockStoppedAt;
+  while (!seen.includes("content_block_stop")) {
+    const { done, value } = await reader.read();
+    assert.ok(!done, seen);
+    seen += decoder.decode(value, { stream: true });
+  }
+  assert.ok(!seen.includes("message_delta") && !seen.includes("message_stop"), seen);
+  t.mock.timers.tick(300);
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
     seen += decoder.decode(value, { stream: true });
-    if (blockStoppedAt === undefined && seen.includes("content_block_stop")) {
-      blockStoppedAt = Date.now() - started;
-      assert.ok(!seen.includes("message_stop"), seen);
-    }
   }
   assert.ok(seen.includes("message_delta") && seen.includes("message_stop"), seen);
-  assert.ok(Date.now() - started - blockStoppedAt >= 250, `${blockStoppedAt}`);
 });
 
 /** 发一个流式主请求，读到连接结束；返回读到的文字与读流是否出错。 */

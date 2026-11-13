@@ -7,6 +7,14 @@ fn t(s: &str) -> Inline {
     Text(s.to_owned())
 }
 
+/// 排好的行内公式与它的原文。
+fn math(text: &str, source: &str) -> Inline {
+    Math {
+        text: text.to_owned(),
+        source: source.to_owned(),
+    }
+}
+
 fn link(content: Vec<Inline>, dest: &str, title: Option<&str>) -> Inline {
     Link {
         content,
@@ -280,4 +288,127 @@ fn autolink_scheme_needs_a_letter_first() {
     assert_eq!(parse("<1a:b>"), vec![t("<1a:b>")]);
     assert_eq!(parse("<mailto:a@b.c>"), vec![auto("mailto:a@b.c", false)]);
     assert_eq!(parse("<a@b>"), vec![t("<a@b>")]);
+}
+
+/* ---- 行内公式（tui-kit.md §3.5；用例取自上游（`vendor/texmath` 的来源）的行内公式测试） ---- */
+
+#[test]
+fn dollar_and_paren_delimited_math_is_typeset_into_one_node() {
+    assert_eq!(parse("$\\alpha^2$"), vec![math("α²", "$\\alpha^2$")]);
+    assert_eq!(
+        parse("\\(\\alpha^2\\)"),
+        vec![math("α²", "\\(\\alpha^2\\)")]
+    );
+    assert_eq!(parse("a $x$ b"), vec![t("a "), math("x", "$x$"), t(" b")]);
+    assert_eq!(
+        parse("$0$"),
+        vec![math("0", "$0$")],
+        "zero is a formula, not money"
+    );
+}
+
+#[test]
+fn math_keeps_markdown_and_shell_contexts() {
+    for (src, want) in [
+        (
+            "**$\\alpha_1$** and \\$5.00 and $\\beta^2$",
+            "α₁ and $5.00 and β²",
+        ),
+        (
+            "`$\\alpha$` $HOME ${HOME} $(echo x) $5 and $10",
+            "$\\alpha$ $HOME ${HOME} $(echo x) $5 and $10",
+        ),
+        ("[x](https://example.com/$HOME) and $\\alpha$", "x and α"),
+        ("$\\left. x \\right|$ $\\text{x_y^z}$", " x | x_y^z"),
+        ("Value: <$x$> and <\\(\\alpha\\)>.", "Value: <x> and <α>."),
+        ("$USD$+$\\alpha$", "$USD$+α"),
+        ("Costs $5; $\\alpha$ and $x^2$.", "Costs $5; α and x²."),
+        ("$HOME then $\\alpha$", "$HOME then α"),
+        (
+            "Run echo $$ to print PID. Then $\\alpha$",
+            "Run echo $$ to print PID. Then α",
+        ),
+        ("a $$ b $x$ c $$ d", "a $$ b $x$ c $$ d"),
+        ("$x$y and $x $", "$x$y and $x $"),
+        ("$a\nb$", "$a b$"),
+    ] {
+        assert_eq!(plain(&parse(src)), want, "{src}");
+    }
+}
+
+#[test]
+fn unsupported_or_oversized_tex_stays_verbatim() {
+    for src in [
+        "\\unknown{x}",
+        "\\frac{a}",
+        "{x",
+        "x}",
+        "^2",
+        "x^2^3",
+        "{a+b}^2",
+        "\\frac{a}{b}^2",
+        "\\sqrt[3]{x}",
+        "\\left x",
+        "\\text{\\alpha}",
+        "\\begin{matrix}a&b\\end{matrix}",
+    ] {
+        let wrapped = format!("\\({src}\\)");
+        assert_eq!(plain(&parse(&wrapped)), wrapped, "{src}");
+    }
+    let long = format!("${}$", "x".repeat(5000));
+    assert_eq!(parse(&long), vec![t(&long)]);
+}
+
+#[test]
+fn a_formula_the_playhead_is_still_in_is_not_typeset() {
+    use crate::markdown::render::HIDDEN;
+    let src = format!("$x{HIDDEN}^2$");
+    assert_eq!(plain(&parse(&src)), src);
+}
+
+/// 普通文字里的网址（docs/specs/rust-cli/tui-select.md §10「怎么认」）：同回答的裸网址，另认引号、`=` 之后的，`"`、
+/// `` ` ``、`>` 是结尾，末尾不成对的 `]` 去掉；字母或数字后面的不认；协议后要有字母或数字。
+#[test]
+fn plain_text_urls_follow_the_bare_url_rule_with_word_starts() {
+    use super::inline_parser::plain_urls;
+    let found = |text: &str| -> Vec<String> {
+        plain_urls(text)
+            .into_iter()
+            .map(|range| text[range].to_owned())
+            .collect()
+    };
+    assert_eq!(
+        found("see https://example.com/a."),
+        ["https://example.com/a"]
+    );
+    assert_eq!(
+        found(r#"{"url": "https://example.com/x?q=1","b":"http://e.com"}"#),
+        ["https://example.com/x?q=1", "http://e.com"]
+    );
+    assert_eq!(found("url=https://e.com/a&b=1"), ["https://e.com/a&b=1"]);
+    assert_eq!(
+        found("`https://e.com/c` and <https://e.com/d>"),
+        ["https://e.com/c", "https://e.com/d"]
+    );
+    assert_eq!(
+        found("['https://e.com/1', 'https://e.com/2']"),
+        ["https://e.com/1", "https://e.com/2"]
+    );
+    assert_eq!(found("(https://e.com/a_(b))"), ["https://e.com/a_(b)"]);
+    // 全角标点是结尾（回答里同样，见下一个测试）。
+    assert_eq!(
+        found("打开 https://例子.com/路径，然后。"),
+        ["https://例子.com/路径"]
+    );
+    assert_eq!(found("（见https://e.com/a）"), ["https://e.com/a"]);
+    assert!(found("xhttps://e.com https:// http://-x ftp://e.com").is_empty());
+}
+
+/// 回答里的裸网址同样到全角标点为止（修改原因 2026-11-12：以前 `，然后` 也算进网址）。
+#[test]
+fn bare_urls_end_at_full_width_punctuation() {
+    assert_eq!(
+        parse("见 https://e.com/a，然后"),
+        vec![t("见 "), auto("https://e.com/a", false), t("，然后")]
+    );
 }

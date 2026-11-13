@@ -197,20 +197,18 @@ fn enter_opens_the_page_esc_goes_back_and_start_plan_has_no_page() {
         0,
     );
     let page = app.usage_page_body(80, 0, 0).expect("the page");
-    let slot: String = page.slot.unwrap().iter().map(|s| s.text.as_ref()).collect();
+    // 页的键（tui-kit.md §4.0「页的键」）：最后一对是 `esc back`。
+    let slot: String = page.keys.iter().map(|s| s.text.as_ref()).collect();
     assert!(slot.contains("range"), "{slot}");
-    // 只有一个计划有详情页：槽里没有 ⇥ plan（同 Puffin）；⇥ 走过它到「This computer」（usage_local.rs）。
+    assert!(slot.ends_with("esc back"), "{slot}");
+    // 只有一个计划有详情页：槽里没有 ⇥ plan（同 Puffin）；⇥ 回到它自己（2026-11-12 起；以前走过它到「This computer」，
+    // 那一页搬到设置的 Stats 段）。
     assert!(!slot.contains("plan"), "{slot}");
-    let local = app
+    let again = app
         .usage_page_key(key(KeyCode::Tab), (0, DEFAULT_RANGE, 0))
         .expect("taken");
-    assert!(
-        matches!(
-            local,
-            Some(Action::Manage(crate::ui::manage::Manage::Usage))
-        ),
-        "{local:?}"
-    );
+    assert!(!matches!(again, Some(Action::Manage(_))), "{again:?}");
+    assert!(matches!(card(&app), Card::UsagePage { entry: 0, .. }));
     app.usage_page_key(key(KeyCode::Esc), (0, DEFAULT_RANGE, 0));
     assert_eq!(card(&app), Card::Usage { entry: 0 });
     // Start Plan 没有详情页：⏎ 留在卡上。
@@ -248,4 +246,16 @@ fn the_page_scrolls_within_its_last_frame() {
         assert_eq!(top, want, "{code:?}");
         at.2 = top;
     }
+}
+
+/// 要不要再画一帧按画出的那一帧的时刻判断（tui.md §4.1）：`/usage` 的卡上刚到的值在那一帧里还在淡入，墙上时钟已过去 1 秒。
+#[test]
+fn a_usage_value_still_fading_in_the_drawn_frame_is_drawn_again() {
+    let mut app = app();
+    let arrived = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    app.overlay = Some(Overlay::Card(Card::Usage { entry: 0 }));
+    app.usage_plans.arrived = Some(arrived);
+    let tick = std::time::Duration::from_millis(super::TICK_MS);
+    assert!(app.animating(arrived + tick));
+    assert!(!app.animating(arrived + tick * super::fade::TICKS.unsigned_abs() as u32));
 }

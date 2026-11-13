@@ -53,7 +53,10 @@ pub(crate) async fn session_on_machines(
     clock: Arc<dyn rust_cli_kernel_api::clock::Clock>,
 ) -> Session {
     let store = Arc::new(MemoryStore::default());
-    store.create(meta()).await.unwrap();
+    store
+        .create(meta(), rust_cli_kernel_api::testing::no_facts())
+        .await
+        .unwrap();
     let ids = Arc::new(SequentialIds::default());
     let runner = Arc::new(QueryLoop::new(QueryParts {
         model,
@@ -69,9 +72,12 @@ pub(crate) async fn session_on_machines(
         operations: rust_cli_kernel_api::env::Operations::new(Generation::new("g1"), ids.clone()),
         non_interactive: false,
         limits: rust_cli_query::RequestLimits::default(),
+        prefixes: None,
     }));
     Session::spawn(
         SessionDeps {
+            journal: Arc::new(rust_cli_kernel_api::input_journal::NoJournal),
+            policy: rust_cli_kernel_api::session_policy::SessionPolicy::default(),
             agents: Arc::new(rust_cli_kernel_api::agents::NoAgentSignals),
             cron: Arc::new(rust_cli_kernel_api::cron::NoCron),
             store,
@@ -79,6 +85,7 @@ pub(crate) async fn session_on_machines(
             runner,
             compactor: Arc::new(NeverCompact),
             machines: registry,
+            tools: Arc::new(rust_cli_kernel_api::testing::NoTools),
             max_turns: None,
             hooks: Arc::new(rust_cli_kernel_api::testing::NoHooks),
             commands: Arc::new(rust_cli_kernel_api::user_command::NoUserCommands),
@@ -97,17 +104,33 @@ pub(crate) async fn session_on_machines(
             directory_rules: Arc::new(rust_cli_kernel_api::orchestration::NoDirectoryRules),
             peers: crate::PeerDeps::off(),
             detached: None,
+            hold_queue: false,
+            forks: Arc::default(),
+            frontend_prompt: None,
         },
         SessionState {
+            pending_inputs: Vec::new(),
             meta: meta(),
             messages,
             earlier: Vec::new(),
             selection: selection(),
             mode: PermissionMode::Default.into(),
             checkpoints: Vec::new(),
+            reverted: Vec::new(),
             start: rust_cli_kernel_api::session_api::StartSource::Startup,
             turn: None,
             last_turn_failed: false,
+            turns: Vec::new(),
+            inputs: Vec::new(),
+            sources: Vec::new(),
+            output_heads: Vec::new(),
+            tool_times: Vec::new(),
+            plans: Vec::new(),
+            draft: None,
+            additional_directories: Vec::new(),
+            preferences: Default::default(),
+            session_rules: Vec::new(),
+            prompt: crate::PromptPin::created(Default::default()),
         },
         Opened::Loaded,
     )
@@ -149,7 +172,7 @@ async fn an_idle_session_starts_a_turn_for_a_notice_and_acks_after_the_commit() 
     );
     assert_eq!(env.acked(), [1]);
     let view = session.view().await.unwrap();
-    assert!(!view.running && view.background.is_empty());
+    assert!(view.running.is_none() && view.background.is_empty());
     assert_eq!(notices_in(&view.messages).len(), 1);
     // 通知原文作为 user 消息发给模型。
     let text = task_notification(&shell_notice(1, "b1"));
@@ -180,7 +203,7 @@ async fn a_notice_during_a_turn_joins_it_before_queued_input() {
     session.send(submit("c2", "next turn")).await;
     let view = session.view().await.unwrap();
     // 回合还在跑：通知不开新回合、不 ack，仍算后台工作。
-    assert!(view.running);
+    assert!(view.running.is_some());
     assert_eq!(view.background, [ShellTaskId::new("b1")]);
     assert!(env.acked().is_empty());
     session.send(answer("c3", interaction)).await;
@@ -251,8 +274,9 @@ async fn a_slash_steer_waits_while_a_notice_and_a_plain_steer_join() {
         id: CommandId::new(id),
         command: Command::Submit {
             text: text.to_owned(),
-            attachments: Vec::new(),
+            extras: Default::default(),
             delivery: Delivery::Steer,
+            target: None,
         },
     };
     session.send(steer("c2", "/greet Ada")).await;

@@ -44,8 +44,3 @@ impl SshTarget {
         format!("ssh:{}", self.destination)
     }
 }
-
-/// POSIX shell 的单引号转义：远端的登录 shell 把 ssh 收到的命令串再解析一次。
-pub fn quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "'\\''"))
-}

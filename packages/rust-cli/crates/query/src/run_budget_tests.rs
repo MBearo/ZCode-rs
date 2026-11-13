@@ -261,11 +261,11 @@ async fn the_request_max_tokens_itself_is_unchanged() {
     assert_eq!(sent_for(OPUS_5_5).await.max_tokens, 128_000);
 }
 
-/// 工作线 F121（model.md §11.1）：借卡片形状的 GLM 的 `max_tokens` 按目录（能力里的输出上限 384,000），不用卡片的
-/// 128000；请求体自己的值同样不按窗口余量压低（预算只交给补丁）。
+/// 工作线 F121（model.md §11.1）：GLM 的 `max_tokens` 按目录（能力里的输出上限 384,000），不用卡片的 128000；请求体自己的
+/// 值同样不按窗口余量压低（预算只交给补丁）。MO-1 起 GLM 没有卡片的请求参数（配置路），不写 thinking（F121 时写）。
 #[tokio::test]
 async fn glm_takes_the_configured_output_limit() {
     let sent = sent_for(GLM_5_3).await;
     assert_eq!(sent.max_tokens, 384_000);
-    assert!(sent.thinking.is_some());
+    assert_eq!(sent.thinking, None);
 }

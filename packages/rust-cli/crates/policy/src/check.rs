@@ -12,7 +12,7 @@ pub enum AskKind {
     /// 命中带 content 的 ask 规则：bypass 也要询问。
     Rule,
     /// 安全检查（敏感文件、后台 `&`）：allow 规则盖不过；yolo 放行，guarded 与其他模式询问，hook 放行之后仍询问；
-    /// 自动模式不经分类器。工作线 F76：guarded 改回询问（用户决定 2026-10-23，F68 曾按 bypass 放行）。后台 `&` 的这一问
+    /// 自动模式交分类器、不做 acceptEdits 的模拟（auto-classifier.md §16.2）。工作线 F76：guarded 改回询问（用户决定 2026-10-23，F68 曾按 bypass 放行）。后台 `&` 的这一问
     /// 在 guarded 下不产生（工作线 F80，同 Node，Bash 检查按模式决定）。
     ///
     /// 修复线 F68（审计 P1）：以前按“安全检查一律 bypass 也问”处理，bypass 下写 `.bashrc`、`.git/…` 仍询问，`-p` 里
@@ -20,15 +20,11 @@ pub enum AskKind {
     Safety,
     /// bypass 也要询问、allow 规则盖不过的安全检查（危险删除、guarded 的危险命令）；自动模式不经分类器。
     Immune,
+    /// plan 模式本身的询问（写入、不是只读的 MCP 工具）：allow 规则盖不过；自动模式里问人，不经分类器
+    /// （docs/specs/rust-cli/auto-classifier.md §16.2）。
+    PlanFloor,
     /// 其他理由。
     Other,
-}
-
-impl AskKind {
-    /// 安全检查（两种都算）：allow 规则盖不过，自动模式不经分类器。
-    pub fn is_safety(&self) -> bool {
-        matches!(self, Self::Safety | Self::Immune)
-    }
 }
 
 /// 一次工具专属检查的结果。

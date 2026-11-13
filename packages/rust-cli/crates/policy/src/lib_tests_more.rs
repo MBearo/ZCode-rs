@@ -6,8 +6,8 @@ struct Verdict(ClassifierVerdict);
 
 #[async_trait]
 impl AutoClassifier for Verdict {
-    async fn classify(&self, request: ClassifierRequest) -> ClassifierVerdict {
-        assert_eq!(request.tool, "Bash");
+    async fn classify(&self, request: ClassifyRequest<'_>) -> ClassifierVerdict {
+        assert_eq!(request.tool.name(), "Bash");
         self.0.clone()
     }
 }
@@ -24,7 +24,10 @@ async fn auto_mode_takes_the_accept_edits_fast_path_then_asks_the_classifier() {
     );
     assert_eq!(
         bash(&blocked, PermissionMode::Auto, "git push").await,
-        deny(texts::classifier_blocked("Pushes to the default branch"))
+        deny(texts::classifier_blocked(
+            "Pushes to the default branch",
+            Some("Bash")
+        ))
     );
     let allowed =
         PolicyGate::default().with_classifier(Arc::new(Verdict(ClassifierVerdict::Allow)));
@@ -32,15 +35,7 @@ async fn auto_mode_takes_the_accept_edits_fast_path_then_asks_the_classifier() {
         bash(&allowed, PermissionMode::Auto, "git push").await,
         allow()
     );
-    // 安全路径不经分类器，仍然询问。
-    let sensitive = decide(
-        &allowed,
-        PermissionMode::Auto,
-        "Write",
-        json!({"file_path": "/w/.zcode/settings.json"}),
-    )
-    .await;
-    assert!(matches!(sensitive, PermissionDecision::Ask { .. }));
+    // 敏感文件 C2 起交分类器（以前问人）：见 lib_tests_auto.rs。
 }
 
 #[tokio::test]

@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod auto_mode;
 pub mod syntax;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -268,13 +269,13 @@ pub struct PermissionRules {
     pub version: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<SourcedRule>,
-    /// 工作目录以外、也算“工作目录”的目录。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub additional_directories: Vec<crate::env::EnvPath>,
     /// 没有人能回答询问（例如后台子代理）：询问直接按拒绝
     /// 处理，拒绝的文本就是询问的文本。
     #[serde(default)]
     pub avoid_prompts: bool,
+    /// 自动模式的设置（docs/specs/rust-cli/auto-classifier.md §16.6）：入口与规则一起组装、一起替换，判决链与分类器读同一份。
+    #[serde(default)]
+    pub auto_mode: auto_mode::AutoModeSettings,
 }
 
 impl PermissionRules {
@@ -299,6 +300,10 @@ pub struct ProjectRules {
     pub deny: Vec<PermissionRule>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ask: Vec<PermissionRule>,
+    /// 记住的附加工作目录（规则集的 `additionalDirectories`；Node 不认、读写都保留，
+    /// docs/specs/rust-cli/permission-updates.md §2.3、§6.2）。判决链不读它：TUI 与 `-p` 启动时作内核缺省。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_directories: Vec<crate::env::EnvPath>,
 }
 
 impl ProjectRules {

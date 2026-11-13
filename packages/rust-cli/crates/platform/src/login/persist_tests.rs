@@ -116,3 +116,49 @@ async fn a_team_default_keeps_only_the_node_fields() {
             "options": {"reasoningLevel": "high"}})
     );
 }
+
+/// 用户决定（2026-11-11，platform.md §13.4）：系统凭据库不可用时退出照 Node 的纯删除能成功。共享的 OAuth 键、身份与来源
+/// 删掉；别的键不动。
+#[tokio::test]
+async fn logout_succeeds_when_the_system_store_is_unavailable() {
+    let golden: serde_json::Value = serde_json::from_str(include_str!(
+        "../../tests/fixtures/credential-v2-golden.json"
+    ))
+    .unwrap();
+    let sealed = &golden["values"][0]["os"];
+    let dir = tempfile::tempdir().unwrap();
+    let paths = StoragePaths::resolve(&Default::default(), dir.path(), dir.path());
+    let secret = crate::credentials::CredentialSecret {
+        explicit: None,
+        explicit_file: None,
+        platform: "linux".to_owned(),
+        home: "/home/dev".to_owned(),
+        username: "dev".to_owned(),
+    };
+    let store = crate::credentials::CredentialStore::new(
+        paths.credentials(),
+        &secret,
+        std::sync::Arc::new(crate::testing::MemoryKeyStore::unavailable()),
+    );
+    let provider = "account:zai-individual-coding-plan";
+    let identity = format!("account-provider:{provider}:identity");
+    let source = format!("account-provider:{provider}:auth-source");
+    let record = serde_json::json!({
+        "oauth:active_provider": sealed,
+        "oauth:zai:access_token": sealed,
+        "zcodejwttoken": sealed,
+        identity: sealed,
+        source: sealed,
+        "interop:keep": sealed,
+    });
+    write(paths.credentials().as_path(), record.to_string()).await;
+    let providers = [crate::account::CodingPlanProvider {
+        provider: provider.to_owned(),
+        family: "zai".to_owned(),
+        model: models::GLM_5_3_ACCOUNT.to_owned(),
+    }];
+    super::forget_connections(&store, &providers).await.unwrap();
+    let left: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&read_text(paths.credentials().as_path()).await.unwrap()).unwrap();
+    assert_eq!(left.keys().collect::<Vec<_>>(), ["interop:keep"]);
+}

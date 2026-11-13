@@ -146,13 +146,19 @@ fn last_of(spot: Spot, live: bool) -> Last {
 /// 回合结束那一行接 `tail`（两种视图相同，不能展开，修复线 F118）。
 fn render(cell: &cells::Cell<'_>, ctx: &Ctx<'_>, opened: bool, tail: Option<&str>) -> Rc<Rendered> {
     if cell.kind == Kind::Duration {
-        return Rendered::new(cells::duration_cell(cell, tail, ctx));
+        return Rendered::new(cells::duration_cell(cell, tail, None, ctx));
     }
+    // 回答的链接由 Markdown 定；别的块里的网址设成链接（tui-select.md §10）。
+    let made = if cell.kind == Kind::Agent {
+        Rendered::answer
+    } else {
+        Rendered::cell
+    };
     if ctx.expanded {
-        return Rendered::new(cells::lines(cell, ctx));
+        return made(cells::lines(cell, ctx), false);
     }
     let (lines, expandable) = cells::lay_out(cell, ctx, opened);
-    Rendered::cell(lines, expandable)
+    made(lines, expandable)
 }
 
 /// transcript 的全部行。
@@ -406,9 +412,10 @@ pub fn lines(app: &App, cache: &mut Cache, ctx: &Ctx<'_>) -> Layout {
                 stopping,
                 ctx.width,
                 ctx.ink,
+                ctx.lang,
             );
             rode |= on;
-            (Rendered::new(lines), None)
+            (Rendered::answer(lines, false), None)
         } else if cell.kind == Kind::Group && (cell.live() || moving || counted(cell, view)) {
             let open = ctx.expanded || opened;
             let shape = Shape {
@@ -445,6 +452,11 @@ pub fn lines(app: &App, cache: &mut Cache, ctx: &Ctx<'_>) -> Layout {
         {
             // 通知的记号与种类从背景淡入（Puffin `notice_fade`）。
             (Rendered::cell(lines, false), None)
+        } else if let (true, Kind::Duration) = (moving, cell.kind) {
+            // 回合结束那一行刚到达：回合的页脚换成过去时，`✻` 落定、`· done …` 升起（tui-kit.md §4.0「尾巴」）。
+            let age = motion.notice_age(cell_key, tick);
+            let lines = cells::duration_cell(cell, still_here, age, &live_ctx);
+            (Rendered::new(lines), None)
         } else if moving {
             (render(cell, &live_ctx, opened, still_here), None)
         } else {

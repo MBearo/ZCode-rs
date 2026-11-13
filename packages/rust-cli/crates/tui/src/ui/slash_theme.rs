@@ -25,13 +25,6 @@ pub(crate) fn theme_set(lang: Lang, choice: ThemeChoice) -> String {
     }
 }
 
-pub(crate) fn theme_failed(lang: Lang, reason: &str) -> String {
-    match lang {
-        Lang::En => format!("Unable to save the theme: {reason}"),
-        Lang::Zh => format!("无法保存主题：{reason}"),
-    }
-}
-
 /// 头一行的说明（Puffin：rich 时 `shows at once · ⏎ keeps it · esc puts back 原来的`，plain 时说这个终端不显示颜色）。
 fn note(lang: Lang, rich: bool, was: &str) -> String {
     let name = schemes::name(was);

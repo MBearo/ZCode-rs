@@ -38,6 +38,9 @@ pub enum Capability {
     Git,
     /// 建目录（F110：主 env 上的自动记忆目录）。F110 的执行器报告它。
     Dirs,
+    /// 客户端报告（不是端口）：它认得 `mcp.events` 的 `reply_lost` 项（v5r-mcp3，remote-exec.md §18.3、§22.4）。旧客户端
+    /// 解不开新的流项、会断开整条连接，所以执行器只给报告了它的客户端送。
+    McpReplyLost,
 }
 
 impl Capability {
@@ -67,6 +70,7 @@ impl Capability {
             Self::Env => "env",
             Self::Git => "git",
             Self::Dirs => "dirs",
+            Self::McpReplyLost => "mcp_reply_lost",
         }
     }
 }
@@ -104,6 +108,15 @@ impl Capabilities {
             Capability::Git,
             Capability::Dirs,
         ]))
+    }
+
+    /// 客户端在 hello 里报告的：端口的名字（R1 起照写，执行器不读）与它认得的新的流项（v5r-mcp3，remote-exec.md §18.3）。
+    pub fn client() -> Self {
+        Self::of(
+            Capability::PORTS
+                .into_iter()
+                .chain([Capability::McpReplyLost]),
+        )
     }
 
     pub fn contains(&self, capability: Capability) -> bool {

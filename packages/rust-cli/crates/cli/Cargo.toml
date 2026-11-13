@@ -21,6 +21,31 @@ doctest = false
 [features]
 # 读对照数据的测试只在完整的源码仓库编译（docs/specs/rust-cli/export.md §5）；不传给依赖。
 parity = []
+# 云端的部件（docs/specs/rust-cli/deployment.md §14）：共用的 PG 会话库（pg-store）与常驻的 `zcode-rs serve`。缺省不带：
+# 本机的 zcode 与上传到远端的执行器不链接 PG 驱动（sqlx、sea-orm）。云端的镜像用 `--features cloud` 构建；仓库里的检查
+# 与测试脚本总带上它（scripts/rust-cli/cargo-features.mjs）。
+cloud = ["dep:rust-cli-pg-store"]
+
+# 要 `cloud` 的测试与示例：没有这个特性时不编译（它们用 PG 会话库、库形态的入口，或起 `zcode-rs serve`）。
+[[test]]
+name = "pg_modes"
+required-features = ["cloud"]
+
+[[test]]
+name = "pg_node_parity"
+required-features = ["cloud"]
+
+[[test]]
+name = "pg_cli_shared"
+required-features = ["cloud"]
+
+[[test]]
+name = "serve"
+required-features = ["cloud"]
+
+[[example]]
+name = "pg_migrate"
+required-features = ["cloud"]
 
 [dependencies]
 anyhow.workspace = true
@@ -31,9 +56,12 @@ base64.workspace = true
 # 执行器的 npm 平台包：解 gzip、核对 sha512 / sha256（F100，remote-exec.md §26.4）。
 flate2.workspace = true
 sha2.workspace = true
+# 执行器的 npm 平台包：读 tar（只读进内存，不用 unpack；README §3.2.1）。
+tar.workspace = true
 # 界面的服务端口（界面语言的写回、登录）返回 BoxFuture（docs/specs/rust-cli/tui-kit.md §2.2）；执行器下载与 `/usage` 的单飞（Shared）。
 futures-util.workspace = true
 rust-cli-base.workspace = true
+rust-cli-relay-connect.workspace = true
 rust-cli-env-local.workspace = true
 # 远端执行（docs/specs/rust-cli/remote-exec.md §18）：执行器模式与只给测试的 loopback。
 rust-cli-env-remote.workspace = true
@@ -50,8 +78,12 @@ rust-cli-headless.workspace = true
 # `app-server --stdio`：App 协议的前端（app-protocol.md §3.7）。
 rust-cli-protocol-core.workspace = true
 rust-cli-protocol-zcode.workspace = true
+# `app-server --stdio --protocol v5`：ZCode Protocol v5 的前端（protocol-v5.md，F141）。
+rust-cli-protocol-v5.workspace = true
 # 配置文件的 hooks 段与快照（docs/specs/rust-cli/config.md）。
 rust-cli-hooks.workspace = true
+# 系统凭据库（docs/specs/rust-cli/platform.md §13.8）：平台层 SystemKeyStore 的本机实现。
+rust-cli-keyring.workspace = true
 rust-cli-kernel-api.workspace = true
 # 远端机器的清单 machines.json（R3，remote-exec.md §20.3）。
 # 只给测试的 SSH 入口（remote-exec.md §19.11）：连接状态机与 SSH 的连接、部署。
@@ -60,12 +92,17 @@ rust-cli-memory.workspace = true
 rust-cli-model.workspace = true
 rust-cli-net.workspace = true
 rust-cli-node-store.workspace = true
+rust-cli-pg-store = { workspace = true, optional = true }
 rust-cli-paths.workspace = true
 # 本机跨会话通信（docs/specs/rust-cli/cross-session.md）。
 rust-cli-peers.workspace = true
 rust-cli-platform.workspace = true
+# 插件存储：市场、安装与插件设置的写侧，读侧的清单（docs/specs/rust-cli/plugin-store.md）。
+rust-cli-plugin-store.workspace = true
 # `zcode login` 打开浏览器（docs/specs/rust-cli/platform.md §5.6）。
 rust-cli-proc.workspace = true
+# 发行版的模型请求处理（docs/specs/rust-cli/model.md §5.4）：入口注入模型端口。
+rust-cli-request-security-edition.workspace = true
 # stream-json 输入的 MCP prewait 按模型卡片判断能不能用工具搜索（headless.md §6）。
 rust-cli-prompts.workspace = true
 rust-cli-runtime.workspace = true
@@ -80,6 +117,8 @@ rust-cli-tui-kit.workspace = true
 rust-cli-vendor-rg = { path = "../../vendor/rg" }
 # 内嵌的 ugrep：zcode 以 `ugrep` 的名字启动时直接跑它（embedded-search.md §3、§7，F53）。
 rust-cli-vendor-ugrep = { path = "../../vendor/ugrep" }
+# App 前端层解析输入里的 `plugin://` 链接（docs/specs/rust-cli/context.md §15.11）。
+regex.workspace = true
 # 部署配置的 JSON（docs/specs/rust-cli/deployment.md §6）：类型化的解析，未知字段报错。
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
@@ -108,9 +147,13 @@ mimalloc.workspace = true
 windows-sys = { workspace = true, features = ["Win32_System_Registry"] }
 
 [dev-dependencies]
+rust-cli-pg-store = { workspace = true, features = ["testing"] }
+rust-cli-node-store = { workspace = true, features = ["testing"] }
 futures-util.workspace = true
 rust-cli-context.workspace = true
 rust-cli-kernel-api = { workspace = true, features = ["testing"] }
+# 进程内组装平台层的测试用内存里的系统凭据库（platform.md §13.8）。
+rust-cli-platform = { workspace = true, features = ["testing"] }
 # 测试直接组装判决链（产品代码经 runtime 组装；规则语法在 kernel-api，F125）。
 rust-cli-policy.workspace = true
 rust-cli-tools.workspace = true
@@ -122,6 +165,12 @@ tempfile.workspace = true
 # fs：测试读回写出的文件（README §4）。
 tokio = { workspace = true, features = ["fs", "macros", "rt", "time"] }
 tokio-util.workspace = true
+# `zcode plugin` 的集成测试现生成 zip 市场的包（plugin-store.md §16）。
+zip.workspace = true
+
+# 伪终端里起真实进程的交互界面（tests/project_plugin_dirs.rs，18-mcp-trust.md §11.5）。
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { workspace = true, features = ["fs", "pty", "termios"] }
 
 # Windows 的真实进程测试给子进程发控制台事件（tests/windows_process.rs，工作线 F66）。
 [target.'cfg(windows)'.dev-dependencies]

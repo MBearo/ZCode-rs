@@ -4,8 +4,10 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use rust_cli_kernel_api::classifier::ClassifierInput;
 use rust_cli_kernel_api::machine_param::MachineParam;
 use rust_cli_kernel_api::permission::PermissionDecision;
+use rust_cli_kernel_api::subagent_runs::SubagentStart;
 use rust_cli_kernel_api::tool::{
     PromptContext, Tool, ToolError, ToolOutput, ToolProgress, ToolUseContext, Validation, invalid,
 };
@@ -13,13 +15,13 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use crate::Core;
 use crate::child::Parent;
 use crate::definitions::{AgentDefinition, GENERAL_PURPOSE};
 use crate::live::{AgentState, LiveAgent};
 use crate::report::{self, Ending};
 use crate::routing;
 use crate::spawn;
+use crate::{Core, SubagentLaunch};
 use rust_cli_kernel_api::tool_names;
 
 pub(crate) const NAME: &str = tool_names::AGENT;
@@ -49,11 +51,13 @@ fn with_display(mut output: ToolOutput, entry: &LiveAgent, mut display: Value) -
 }
 
 fn launched_output(entry: &LiveAgent) -> ToolOutput {
-    with_display(
+    let output = with_display(
         rust_cli_kernel_api::tool::text(report::launched(entry.agent.as_str())),
         entry,
         serde_json::json!({ "status": "async_launched" }),
-    )
+    );
+    // 后台派生、前台停放转后台：会话起了一项后台工作（K-W1，docs/specs/rust-cli/session-lifecycle.md §10.28）
+    crate::views::background_launch(entry).attach(output)
 }
 
 fn parse_input(input: &Value) -> Result<Input, String> {
@@ -65,6 +69,18 @@ pub struct AgentTool {
 }
 
 impl AgentTool {
+    /// 不用 `Agent.json` 时的描述与 schema：fork 打开时是 fork 写法（修复线 L-A，agents.md §8.1.1）；关着、缺省在前台时是
+    /// 缺省前台的写法（agents.md §8.2.4）。
+    fn other_text(&self) -> Option<&'static rust_cli_prompts::agents::ToolText> {
+        if self.core.fork {
+            return rust_cli_prompts::agents::fork_tool();
+        }
+        match self.core.launch {
+            SubagentLaunch::Background => None,
+            SubagentLaunch::Foreground => rust_cli_prompts::agents::foreground_tool(),
+        }
+    }
+
     async fn definition(
         &self,
         input: &Input,
@@ -75,7 +91,11 @@ impl AgentTool {
         if self.core.fork && wanted == crate::fork::FORK {
             return Ok(crate::fork::definition());
         }
-        let definitions = self.core.catalog.definitions(&context.workspace).await;
+        let definitions = self
+            .core
+            .catalog
+            .definitions(&context.workspace, &context.additional_directories)
+            .await;
         if let Some(found) = definitions.iter().find(|agent| agent.agent_type == wanted) {
             return Ok(found.clone());
         }
@@ -92,6 +112,10 @@ impl AgentTool {
 
 #[async_trait]
 impl Tool for AgentTool {
+    fn classifier_input(&self, input: &Value) -> ClassifierInput {
+        crate::classifier_input::agent(input)
+    }
+
     fn name(&self) -> &str {
         NAME
     }
@@ -101,14 +125,12 @@ impl Tool for AgentTool {
         MachineParam::Delegates
     }
 
+    /// fork 写法没有 `run_in_background`（修复线 L-A，agents.md §8.1.1）；缺省前台的写法换了它的说明（agents.md §8.2.4）。
     fn input_schema(&self) -> Value {
-        // fork 打开时用对照实现的 fork 写法：没有 `run_in_background`（修复线 L-A，agents.md §8.1.1）。
-        if self.core.fork
-            && let Some(fork) = rust_cli_prompts::agents::fork_tool()
-        {
-            return fork.input_schema.clone();
+        match self.other_text() {
+            Some(text) => text.input_schema.clone(),
+            None => rust_cli_prompts::definition(NAME).schema.clone(),
         }
-        rust_cli_prompts::definition(NAME).schema.clone()
     }
 
     /// Agent 的 schema 是宽松对象（agents.md §2，修复线 F51）：schema 外的键（例如删掉的 `model`，F51b 删掉的
@@ -118,12 +140,10 @@ impl Tool for AgentTool {
     }
 
     fn description(&self, _context: &PromptContext) -> String {
-        if self.core.fork
-            && let Some(fork) = rust_cli_prompts::agents::fork_tool()
-        {
-            return fork.description.clone();
+        match self.other_text() {
+            Some(text) => text.description.clone(),
+            None => rust_cli_prompts::definition(NAME).description.clone(),
         }
-        rust_cli_prompts::definition(NAME).description.clone()
     }
 
     /// 权限交给子代理自己的工具，Agent 本身算只读。
@@ -181,9 +201,12 @@ impl Tool for AgentTool {
         };
         // 子代理里派生时同样按参数（以前总在前台：子会话没有 actor 接收通知）。嵌套的后台子代理的
         // 通知送给派生它的子代理（owner），由 `routing` 投递（agents.md §5.1）。fork 打开时一律在后台（对照实现
-        // 同样，修复线 L-A）。
-        let background =
-            self.core.fork || input.run_in_background.unwrap_or(true) || definition.background;
+        // 同样，修复线 L-A）。模型没给参数时按缺省的启动方式（agents.md §8.2.3）。
+        let background = self.core.fork
+            || input
+                .run_in_background
+                .unwrap_or(self.core.launch == SubagentLaunch::Background)
+            || definition.background;
         let fork = definition.agent_type == crate::fork::FORK && self.core.fork;
         // fork 继承父会话已提交的对话（agents.md §8.1.2）；会话 actor 是它的 owner。
         let inherited = if fork {
@@ -210,6 +233,15 @@ impl Tool for AgentTool {
             .and_then(|owner| core.live.get(owner))
             .map_or(1, |owner| owner.depth + 1);
         let (agent, child) = spawn::ids(core);
+        // 子代理的模型与档位：Agent 的 `effort` 优先于定义的，按子代理的模型可选的档位对档（model-options.md §12.2）。
+        let intent = input.effort.clone().or_else(|| definition.effort.clone());
+        let (selection, execution) = spawn::selections(
+            core.ports.model.as_ref(),
+            &parent,
+            (fork, definition.model.as_deref()),
+            intent.as_deref(),
+        )
+        .await;
         let entry = LiveAgent {
             agent,
             child,
@@ -219,17 +251,11 @@ impl Tool for AgentTool {
             depth,
             tool_use: Some(context.tool_use.clone()),
             description: input.description.clone(),
-            // fork 总用父运行的模型与档位（`effort` 参数忽略）。
-            selection: if fork {
-                parent.selection.clone()
-            } else {
-                spawn::selection(
-                    &parent.selection,
-                    definition.model.as_deref(),
-                    input.effort.clone().or_else(|| definition.effort.clone()),
-                )
-            },
-            mode: spawn::mode(parent.mode, definition.permission_mode),
+            selection,
+            execution,
+            // 派生那一刻的模式取调用上下文里的（调用之前现读的），不是父运行开始时的；之后跟随父会话（agents.md §4.1.3）。
+            mode: spawn::mode(context.mode, definition.permission_mode),
+            follow: context.session_ops.live_mode().map(crate::child::Follow),
             definition: Arc::new(definition),
             workspace: context.workspace.clone(),
             // 执行管线已按 Agent 的 `machine` 换好了机器（R3）：远端时记下它，子代理的工具缺省在那里跑。
@@ -245,6 +271,12 @@ impl Tool for AgentTool {
             shown: crate::live::Shown::default(),
             delivered: Vec::new(),
             fork_prefix: inherited.map(Arc::new),
+            // 派生它的运行不许用的工具（session-lifecycle.md §10.15）：取自调用上下文里这次运行的工具，名单只在那里。
+            disallowed_tools: context.tools.disallowed().to_vec(),
+            additional_directories: context.additional_directories.clone(),
+            preferences: parent.preferences,
+            prompt: parent.prompt.clone(),
+            session_rules: context.session_rules.clone(),
         };
         let first = if fork {
             rust_cli_prompts::agents::fork_directive(&input.prompt)
@@ -259,6 +291,18 @@ impl Tool for AgentTool {
                 })?;
         // 子会话里后台命令的通知送给这个子代理（agents.md §5.2）。
         crate::shell_notices::watch(core, &entry);
+        // 派生的事实交给会话（session-lifecycle.md §10.56）：主线程的会话 actor 记进子代理表，记下之后子代理才跑；子代理里派生的由 ChildSink 丢掉。
+        context
+            .session_ops
+            .subagent_started(SubagentStart {
+                tool_use: context.tool_use.clone(),
+                agent: entry.agent.clone(),
+                child: entry.child.clone(),
+                agent_type: entry.definition.agent_type.clone(),
+                description: entry.description.clone(),
+                background,
+            })
+            .await;
         if background {
             let output = launched_output(&entry);
             spawn::background(core, entry, opening);
@@ -285,7 +329,7 @@ impl Tool for AgentTool {
             return Ok(launched_output(&entry));
         }
         match (finished.ending, finished.error) {
-            (Ending::Killed, _) => Err(ToolError::Cancelled),
+            (Ending::Killed(_), _) => Err(ToolError::Cancelled),
             (_, Some(error)) => Err(ToolError::Failed {
                 message: error.to_string(),
             }),

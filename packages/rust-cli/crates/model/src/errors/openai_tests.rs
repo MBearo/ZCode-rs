@@ -58,7 +58,7 @@ fn statuses_and_codes_map_like_the_anthropic_table() {
     assert!(
         matches!(bad.error, ModelError::InvalidRequest { ref message } if message == "not json")
     );
-    assert_eq!(bad.class, Class::AccessDenied);
+    assert_eq!(bad.class, Class::NotFound);
     let server = failure(500, "");
     assert!(
         matches!(server.error, ModelError::Server { status: 500, ref message } if message == "HTTP 500")

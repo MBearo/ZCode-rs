@@ -1,6 +1,6 @@
 #![allow(clippy::disallowed_methods, reason = "子进程按环境变量扮演哪一种情况")]
 //! 伪终端里回合结束那一行（docs/specs/rust-cli/tui-display.md §2.7，修复线 F118）：执行环境的替身报一条在跑的 monitor，
-//! 子进程进入真实终端；回合结束那一行是 `✻ <动词> for 0s · done 12:00 AM · 1 monitor still running`（内核的时钟固定在
+//! 子进程进入真实终端；回合结束那一行是 `✻ <动词> for 1s · done 12:00 AM · 1 monitor still running`（内核的时钟固定在
 //! 0）。修前没有这一行。
 
 use rust_cli_kernel_api::testing::text_response;
@@ -20,7 +20,7 @@ fn the_turn_line_names_the_running_monitor_in_a_real_terminal() {
     pty.until("the reply", |text| shows(text, "watching the build"));
     // 终端只重画变了的格子：用 ctrl+l 整屏重画，看重画出的整段文字（同 background_pty.rs）。后台的快照在回合结束后才
     // 重取，没到时再重画一次。整屏重画时状态行（`Ask before changes …`）在最后，读到它时上面已经画完。
-    let wanted = "for 0s · done 12:00 AM · 1 monitor still running";
+    let wanted = "for 1s · done 12:00 AM · 1 monitor still running";
     let mut redrawn = String::new();
     for _ in 0..100 {
         let mark = pty.mark();

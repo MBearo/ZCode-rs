@@ -32,7 +32,8 @@ async fn subscribing_without_a_position_starts_at_the_next_event() {
 }
 
 use futures_util::FutureExt;
-use rust_cli_kernel_api::ids::{ToolUseId, TurnId};
+use rust_cli_kernel_api::ids::{MessageId, ToolUseId, TurnId};
+use rust_cli_kernel_api::message::ContentBlock;
 use rust_cli_kernel_api::model::BlockDelta;
 use rust_cli_kernel_api::orchestration::QueryEvent;
 use rust_cli_kernel_api::tool::{ToolOutput, ToolProgress};
@@ -42,7 +43,9 @@ fn delta(response: u32, index: usize, text: &str) -> KernelEvent {
     KernelEvent::StreamDelta {
         turn: TurnId::new("t1"),
         response,
+        message: MessageId::new(format!("msg_{response}")),
         index,
+        tool_use: None,
         delta: BlockDelta::Text(text.to_owned()),
     }
 }
@@ -72,7 +75,9 @@ fn agent(id: &str, event: QueryEvent) -> KernelEvent {
 fn child_delta(text: &str) -> QueryEvent {
     QueryEvent::Delta {
         message: 0,
+        id: MessageId::new("msg_child"),
         index: 1,
+        tool_use: None,
         delta: BlockDelta::Thinking(text.to_owned()),
     }
 }
@@ -122,6 +127,7 @@ fn only_the_latest_output_progress_of_a_tool_is_replayed() {
             is_error: false,
             display: serde_json::Value::Null,
         },
+        cancelled: false,
     });
     let seqs: Vec<u64> = replay(&log, 0).iter().map(|event| event.seq).collect();
     assert_eq!(seqs, vec![2, 3, 4]);
@@ -156,7 +162,9 @@ fn subagent_deltas_merge_like_stream_deltas() {
         "agent_tool",
         QueryEvent::Delta {
             message: 0,
+            id: MessageId::new("msg_child"),
             index: 2,
+            tool_use: None,
             delta: BlockDelta::Text("x".to_owned()),
         },
     ));
@@ -207,13 +215,18 @@ async fn the_revision_counts_state_changes_only() {
     let delta = |text: &str| KernelEvent::StreamDelta {
         turn: TurnId::new("turn_1"),
         response: 0,
+        message: MessageId::new("msg_1"),
         index: 0,
+        tool_use: None,
         delta: BlockDelta::Text(text.to_owned()),
     };
     assert_eq!(log.revision(), 0);
     log.append(KernelEvent::TurnStarted {
         turn: TurnId::new("turn_1"),
         command: None,
+        origin: rust_cli_kernel_api::session_api::TurnOrigin::Input,
+        started_at: 0,
+        works: Vec::new(),
     });
     log.append(delta("a"));
     log.append(delta("b"));
@@ -223,6 +236,7 @@ async fn the_revision_counts_state_changes_only() {
         used_tokens: 1,
         max_tokens: 2,
         compact_at: None,
+        window: None,
     });
     assert_eq!(log.revision(), 2);
     let replay: Vec<(u64, u64)> = log
@@ -233,6 +247,26 @@ async fn the_revision_counts_state_changes_only() {
         .await;
     // TurnStarted、两片合成一段的增量、标题、用量。
     assert_eq!(replay, vec![(1, 1), (3, 1), (4, 2), (5, 2)]);
+}
+
+/// 工作线 F147：块的开始只供显示，不加 revision；补发时原样留在它的增量之前，不打断增量的合段。
+#[test]
+fn a_block_start_is_replayed_before_its_deltas_without_a_revision() {
+    let log = EventLog::new();
+    let start = KernelEvent::StreamBlockStart {
+        turn: TurnId::new("t1"),
+        response: 0,
+        index: 0,
+        block: ContentBlock::Text {
+            text: String::new(),
+        },
+    };
+    log.append(start.clone());
+    log.append(delta(0, 0, "a"));
+    log.append(delta(0, 0, "b"));
+    assert_eq!(log.revision(), 0);
+    let all: Vec<KernelEvent> = replay(&log, 0).into_iter().map(|e| e.event).collect();
+    assert_eq!(all, vec![start, delta(0, 0, "ab")]);
 }
 
 /// 工作线 F120：没有订阅方落后时，条目封顶在 `RETAIN` 附近，最近的照常补发；以前会话开多久就留多久。
@@ -301,4 +335,25 @@ fn outputs_still_supersede_their_own_after_old_entries_are_dropped() {
         .filter(|event| matches!(event, KernelEvent::ToolProgress { .. }))
         .collect();
     assert_eq!(outputs, vec![&output("b1", "three")]);
+}
+
+/// 补发的合段保留增量所属的 assistant 与工具调用（K-I3，session-lifecycle.md §10.13）：工具输入的两段合成一段之后仍对得上调用。
+#[test]
+fn a_merged_tool_input_keeps_its_message_and_call() {
+    let log = EventLog::new();
+    let input = |text: &str| KernelEvent::StreamDelta {
+        turn: TurnId::new("t1"),
+        response: 0,
+        message: MessageId::new("msg_a"),
+        index: 1,
+        tool_use: Some(tool("toolu_1")),
+        delta: BlockDelta::InputJson(text.to_owned()),
+    };
+    log.append(input("{\"a\":"));
+    log.append(input("1}"));
+    let events: Vec<_> = replay(&log, 0)
+        .into_iter()
+        .map(|event| event.event)
+        .collect();
+    assert_eq!(events, vec![input("{\"a\":1}")]);
 }

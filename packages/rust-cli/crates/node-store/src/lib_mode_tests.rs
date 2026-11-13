@@ -330,7 +330,10 @@ fn rust_cli_fs_read(path: &std::path::Path) -> Vec<u8> {
 async fn the_database_is_created_with_its_directory_on_first_use() {
     let t = TestStore::new();
     assert!(!t.store.paths().database().as_path().exists());
-    t.store.create(meta("sess_1", "/w", "")).await.unwrap();
+    t.store
+        .create(meta("sess_1", "/w", ""), crate::tests::batch(None, vec![]))
+        .await
+        .unwrap();
     let ledger = t.rows("select count(*) from schema_migration");
-    assert_eq!(ledger[0][0], Value::from(24));
+    assert_eq!(ledger[0][0], Value::from(25));
 }

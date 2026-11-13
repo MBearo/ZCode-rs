@@ -79,6 +79,21 @@ pub fn text_response(parts: &[&str]) -> String {
     stream
 }
 
+/// 非流式请求的回复（provider-errors.md §3.6）：一条完整的消息，内容是 `content`。
+pub fn whole_message(content: Value) -> String {
+    json!({
+        "id": "msg_whole", "type": "message", "role": "assistant", "model": models::GLM_5_3,
+        "content": content, "stop_reason": "end_turn", "stop_sequence": null,
+        "usage": {"input_tokens": 25, "cache_creation_input_tokens": 0,
+                  "cache_read_input_tokens": 0, "output_tokens": 3}})
+    .to_string()
+}
+
+/// 一段纯文本的非流式回复。
+pub fn whole_text(text: &str) -> String {
+    whole_message(json!([{"type": "text", "text": text}]))
+}
+
 /// 测试用的快速重试：不抖动，等待几毫秒。
 pub fn fast_retry(max_retries: u32) -> RetryPolicy {
     RetryPolicy {
@@ -140,6 +155,7 @@ pub fn request(prompt: &str, source: QuerySource) -> ModelRequest {
         tools: Vec::new(),
         tool_choice: None,
         max_tokens: 1024,
+        stop_sequences: Vec::new(),
         thinking: None,
         temperature: None,
         betas: Vec::new(),

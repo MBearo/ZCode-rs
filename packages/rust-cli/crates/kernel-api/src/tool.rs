@@ -14,6 +14,7 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::classifier::{ClassifierInput, RunTranscript};
 use crate::controller_services::ControllerServices;
 use crate::env::{EnvError, OperationContext, WorkspaceRef};
 use crate::ids::{AgentId, RunId, SessionId, ToolUseId};
@@ -22,6 +23,7 @@ use crate::mcp::McpToolInfo;
 use crate::message::{Message, ToolResultContent};
 use crate::orchestration::{Interactions, SessionOps};
 use crate::permission::{PermissionDecision, PermissionMode};
+use crate::run_tools::RunTools;
 use crate::store::ArtifactStore;
 
 /// 用户拒绝工具调用时的结果文字：执行管线（tools）与主循环取消排队的调用（query）
@@ -85,8 +87,20 @@ pub struct ToolUseContext {
     pub tool_use: ToolUseId,
     /// 子代理里的调用带子代理 ID。
     pub agent: Option<AgentId>,
+    /// 这次调用所属的顶层会话：子代理里是启动它的会话；None 是 `session` 自己（同 [`crate::orchestration::QueryRequest::root`]）。
+    /// 工具发的旁路请求（WebSearch、WebFetch）与它的 hook 事件带上它，经宿主取账号凭据的来源按它找会话（21-request-auth.md §14）。
+    pub root: Option<SessionId>,
     pub workspace: WorkspaceRef,
     pub mode: PermissionMode,
+    /// 会话的附加工作目录（docs/specs/rust-cli/session-dirs.md §3.3）：判决的工作目录、Skill 工具与 Agent 工具的发现按它；与
+    /// `mode`、`workspace` 出自同一个 `RunView`。
+    pub additional_directories: Vec<crate::env::EnvPath>,
+    /// 会话级的权限规则层（docs/specs/rust-cli/permission-updates.md §3）：判决链接在规则快照之后；与 `mode` 出自同一个 `RunView`。
+    pub session_rules: Vec<crate::permission::SourcedRule>,
+    /// 这次运行看到的工具（[`RunTools`]，docs/specs/rust-cli/tools-more.md §3.5）：ToolSearch 从它搜，Agent 工具从它取派生的
+    /// 子代理继承的禁用名单（session-lifecycle.md §10.15）。主循环的执行器给这次运行的那一份（子代理的是按 agent 定义过滤的）；
+    /// 不经主循环的调用（斜杠命令、`@` 提及、bash 模式、压缩后的文件恢复）给主线程注册表、没有名单。
+    pub tools: Arc<RunTools>,
     pub cancel: CancellationToken,
     /// 这次调用在哪台机器上执行：缺省是会话的主 env，工具写了 `machine` 时换成那台额外机器（remote-exec.md §15.8.1）。
     /// Git 与 worktree 也在这台机器上。
@@ -100,6 +114,9 @@ pub struct ToolUseContext {
     /// `interactions` 是同一个输出端。
     pub session_ops: Arc<dyn SessionOps>,
     pub operation: OperationContext,
+    /// 这一步的对话摘录（自动模式的分类器用，auto-classifier.md §15.5）：主循环的执行器给；不经主循环的调用（斜杠命令、`@`
+    /// 提及、bash 模式、压缩后的恢复）为 None。skill 的 `!` 命令沿用 Skill 这次调用的上下文。
+    pub transcript: Option<Arc<RunTranscript>>,
 }
 
 /// 运行中提交新输入时，这个工具是被取消（Cancel）还是继续跑完（Block）。缺省 Block。
@@ -158,6 +175,10 @@ pub enum ToolError {
     Environment(#[from] EnvError),
     #[error("{message}")]
     Failed { message: String },
+    /// 工具自己的失败，另带只给界面的数据（[`ToolOutput::display`] 的形状）：给模型的文字与 [`ToolError::Failed`] 相同，执行管线把 `display`
+    /// 放进结果（Bash 失败、超时的大输出的头部，docs/specs/rust-cli/shell-permissions.md §1.3.1）。
+    #[error("{message}")]
+    FailedWithDisplay { message: String, display: Value },
     #[error("not implemented: {what}")]
     Unsupported { what: String },
 }
@@ -277,6 +298,10 @@ pub trait Tool: Send + Sync {
     ) -> PermissionDecision {
         PermissionDecision::Passthrough
     }
+
+    /// 给自动模式的分类器看的内容（auto-classifier.md §15.3）。必需方法：每个工具写明，漏写是编译错误，“该判的工具没写”
+    /// 不会静默放行。
+    fn classifier_input(&self, input: &Value) -> ClassifierInput;
 
     /// 内置权限检查的判决主体（docs/specs/rust-cli/shell-permissions.md §4.1）：工具自己没有意见时，判决链按它检查这次
     /// 输入（Skill 放行时也按它先查 deny 规则）。None：只有整个工具的规则与 [`Tool::check_permissions`]。

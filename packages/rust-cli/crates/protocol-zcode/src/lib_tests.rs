@@ -43,3 +43,24 @@ async fn the_storage_state_goes_from_checking_to_ready() {
     assert_eq!(ready["params"]["sequence"], 2);
     assert_eq!(ready["params"]["schemaVersion"], 1);
 }
+
+/// 路由表（app-protocol.md §15.1）：一个会话只归一个工作区，重复登记同一个工作区没事，换工作区拒绝且不改；Host 的位
+/// 只升不降。
+#[tokio::test]
+async fn a_session_is_routed_to_one_workspace() {
+    let scope = TaskScope::root("test", |_| {});
+    let (out, _host_in) = duplex(1 << 16);
+    let (peer, _writer) = connection::start(out, &scope.spawner(), Options::default());
+    let context = Context::new(peer, Arc::new(FixedClock(5)));
+    assert_eq!(context.workspace_of("s1"), None);
+    context.route("s1", "/w/a").unwrap();
+    context.route("s1", "/w/a").unwrap();
+    assert_eq!(
+        context.route("s1", "/w/b"),
+        Err(context::RouteConflict("/w/a".to_owned()))
+    );
+    assert_eq!(context.workspace_of("s1").as_deref(), Some("/w/a"));
+    assert!(!context.host_routes());
+    context.set_host_routes();
+    assert!(context.host_routes());
+}

@@ -1,4 +1,4 @@
-//! 终端按键的入口（docs/specs/rust-cli/tui-input.md §9，修复线 F65）：松开事件、alt 码与 AltGr（`Keyboard`）、Windows 上
+//! 终端按键的入口（docs/specs/rust-cli/tui-input.md §9，修复线 F65）：松开事件与 AltGr（`Keyboard`）、Windows 上
 //! 没有括号粘贴时的 paste burst（`PasteBurst`），之后交给 [`App::dispatch`] 或 [`App::on_paste`]。缓存的文字作为一次
 //! 粘贴，走与括号粘贴相同的路径。
 use std::time::Instant;
@@ -59,7 +59,6 @@ impl App {
 
     /// 焦点变化（`Event::FocusGained` / `FocusLost`）。
     pub fn focus_changed(&mut self) {
-        self.keys.keyboard.focus_changed();
         // 离开窗口之后终端不再报告鼠标，存的位置不再对应它（tui-select.md §9）。
         self.clear_hover();
     }

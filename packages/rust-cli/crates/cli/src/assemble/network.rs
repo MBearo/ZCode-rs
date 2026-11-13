@@ -8,7 +8,7 @@ use std::fmt;
 use std::io;
 use std::path::Path;
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use rust_cli_base::js::string::trim;
 use rust_cli_base::secret::EnvSnapshot;
 use rust_cli_net::{CaBundle, NetworkPolicy, NoProxy, TrustRoots};
@@ -47,10 +47,41 @@ impl fmt::Display for InvalidProxy {
 
 impl std::error::Error for InvalidProxy {}
 
-/// 出口策略，以及启动时要写到 stderr 的警告（`NODE_EXTRA_CA_CERTS` 用不了时）。
+/// 出口策略，以及启动时要写到 stderr 的警告（`NODE_EXTRA_CA_CERTS` 用不了时）。`ZCODE_AGENT_CA_CERT` 读不出时没有策略：
+/// 入口按形态决定启动退出还是每个请求报错（config.md §2.4.1）。
 pub(crate) struct Network {
-    pub(crate) policy: NetworkPolicy,
+    pub(crate) policy: Result<NetworkPolicy, CaUnreadable>,
     pub(crate) warnings: Vec<String>,
+}
+
+/// `ZCODE_AGENT_CA_CERT` 读不出（config.md §2.4.1，D14）：变量里写的路径与系统的原因。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CaUnreadable {
+    path: String,
+    reason: String,
+}
+
+impl CaUnreadable {
+    /// 交互界面、`-p` 启动退出时的文字：变量是用户在终端里给的，写出变量名。
+    pub(crate) fn startup_error(&self) -> String {
+        format!(
+            "{AGENT_CA_CERT}: cannot read {}: {}",
+            self.path, self.reason
+        )
+    }
+
+    /// App 每个出网请求报的文字：路径来自设置页，用户认得的是「CA 证书文件」，不写变量名。
+    pub(crate) fn request_error(&self) -> String {
+        format!(
+            "cannot read the CA certificate file {}: {}",
+            self.path, self.reason
+        )
+    }
+
+    /// 系统的原因（日志用：不写路径，路径是用户本机的）。
+    pub(crate) fn reason(&self) -> &str {
+        &self.reason
+    }
 }
 
 /// 按环境快照算出口策略。`cwd` 是 CA 文件相对路径的基准（与 Node 的 `readFileSync` 相同，相对进程 cwd）。
@@ -58,17 +89,17 @@ pub(crate) async fn network(env: &EnvSnapshot, cwd: &Path) -> Result<Network> {
     let proxy = proxy(env)?;
     let mut warnings = Vec::new();
     let roots = match ca_source(env) {
-        None => TrustRoots::Platform,
-        Some(CaSource::Agent(value)) => agent_roots(value, cwd).await?,
-        Some(CaSource::Extra(value)) => extra_roots(value, cwd, &mut warnings).await,
+        None => Ok(TrustRoots::Platform),
+        Some(CaSource::Agent(value)) => agent_roots(value, cwd).await,
+        Some(CaSource::Extra(value)) => Ok(extra_roots(value, cwd, &mut warnings).await),
     };
     Ok(Network {
-        policy: NetworkPolicy {
+        policy: roots.map(|roots| NetworkPolicy {
             proxy,
             no_proxy: no_proxy(env),
             roots,
             ..NetworkPolicy::default()
-        },
+        }),
         warnings,
     })
 }
@@ -173,12 +204,15 @@ pub(crate) fn ca_source(env: &EnvSnapshot) -> Option<CaSource> {
         .map(|path| CaSource::Extra(path.to_owned()))
 }
 
-/// `ZCODE_AGENT_CA_CERT`：读不出时报错退出（config.md D14）；没有可用证书时照常，所有 HTTPS 请求都在证书
-/// 校验时失败（Node 的 `ca` 相同），运行日志记一条警告。
-async fn agent_roots(value: String, cwd: &Path) -> Result<TrustRoots> {
+/// `ZCODE_AGENT_CA_CERT`：读不出时交给入口（启动退出或每个请求报错，config.md §2.4.1）；没有可用证书时照常，所有 HTTPS 请求
+/// 都在证书校验时失败（Node 的 `ca` 相同），运行日志记一条警告。
+async fn agent_roots(value: String, cwd: &Path) -> Result<TrustRoots, CaUnreadable> {
     let bytes = read(&cwd.join(&value))
         .await
-        .map_err(|reason| anyhow!("{AGENT_CA_CERT}: cannot read {value}: {reason}"))?;
+        .map_err(|reason| CaUnreadable {
+            path: value.clone(),
+            reason,
+        })?;
     let bundle = CaBundle::from_pem(&bytes);
     if let Some(problem) = bundle.problem() {
         tracing::warn!(

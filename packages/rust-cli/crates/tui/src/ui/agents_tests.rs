@@ -27,6 +27,9 @@ fn entry(id: &str, status: SubagentStatus, ended_ago_ms: Option<u64>) -> Subagen
         activity: None,
         parked: false,
         machine: Default::default(),
+        tool_use: None,
+        started_at_ms: 0,
+        ended_at_ms: None,
     }
 }
 
@@ -476,6 +479,7 @@ fn rows_carry_the_subagent_figures() {
             tool_use: ToolUseId::new("a1"),
             name: "Agent".into(),
             input: serde_json::json!({"description": "look", "prompt": "p"}),
+            started_at: 0,
         },
     );
     feed(
@@ -495,6 +499,7 @@ fn rows_carry_the_subagent_figures() {
                     "agentType": "Explore",
                 }}),
             },
+            cancelled: false,
         },
     );
     let figures = |tokens: u64, last: f64, avg: f64| SubagentFigures {

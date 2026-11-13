@@ -14,6 +14,18 @@ const CODES: [&str; 4] = [
     "model_context_window_exceeded",
 ];
 
+/// 结束原因里表示“上下文窗口用满”的写法（provider-errors.md §2.3 的“窗口用满”，PROVIDER-RETRY）：Anthropic 的
+/// `model_context_window_exceeded`，另有别家的同义值（Node 的 `CONTEXT_LIMIT_FINISH_REASONS`）。以前只认第一个，其余是
+/// `Unknown`：没有输出时被当成空回复重试，有输出时静默结束。
+pub(super) const CONTEXT_LIMIT_FINISHES: [&str; 6] = [
+    "context_exceeded",
+    "context_length_exceeded",
+    "context_window_exceeded",
+    "model_context_exceeded",
+    "model_context_window_exceeded",
+    "prompt_too_long",
+];
+
 /// 单独出现就算的说法。
 const PHRASES: [&str; 4] = [
     "prompt is too long",

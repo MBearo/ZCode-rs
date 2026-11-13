@@ -51,21 +51,24 @@ fn a_light_terminal_gets_the_darker_accent_lightness() {
     assert_eq!(t.err, hex("#b84d49").color());
 }
 
+/// 行内代码（tui-kit.md §3.5，2026-11-12）：色相 190 的青字，深色背景 `L 0.82 C 0.09`、浅色 `L 0.48 C 0.12`；底是字色向背景
+/// 混合（深色 85%、浅色 88%）。以前是“冷灰”（彩度 0.035 / 0.055）加半色调的反引号。
 #[test]
-fn inline_code_is_a_cool_grey_and_its_backticks_are_halfway_to_the_background() {
-    let dark = Theme::from(hex("#d6d8dc"), hex("#15161a"));
-    assert_eq!(fg_of(dark.code_ink), hex("#c3dced").color());
-    assert_eq!(fg_of(dark.tick), hex("#6c7984").color());
-    // 浅色背景上彩度高一档（0.055），否则看不出冷色。
-    let light = Theme::from(hex("#22262c"), hex("#fbfbf9"));
-    assert_eq!(fg_of(light.code_ink), hex("#03293d").color());
-    assert_eq!(fg_of(light.tick), hex("#7f929b").color());
+fn inline_code_is_cyan_on_a_tinted_ground() {
+    for (fg, bg, l, c, ground) in [
+        (hex("#d6d8dc"), hex("#15161a"), 0.82, 0.09, 0.85),
+        (hex("#22262c"), hex("#fbfbf9"), 0.48, 0.12, 0.88),
+    ] {
+        let t = Theme::from(fg, bg);
+        let ink = Rgb::oklch(l, c, 190.0);
+        assert_eq!(fg_of(t.code_ink), ink.color());
+        assert_eq!(t.code_ink.bg_color(), ink.mix(bg, ground).color());
+    }
 }
 
 #[test]
-fn plain_inline_code_has_no_colour_and_dim_backticks() {
-    assert_eq!(Theme::PLAIN.code_ink, Style::DEFAULT);
-    assert_eq!(Theme::PLAIN.tick, Style::DIM);
+fn plain_inline_code_is_cyan_without_a_ground() {
+    assert_eq!(Theme::PLAIN.code_ink, Style::fg(Color::CYAN));
 }
 
 #[test]
@@ -379,8 +382,15 @@ fn rgb_string(c: Rgb) -> String {
     format!("Rgb({},{},{})", c.r, c.g, c.b)
 }
 
-/// Scala `Theme` 的 `toString`。
-fn scala_string(t: &Theme) -> String {
+/// Scala `Theme` 的 `toString`。行内代码的两项照 Puffin 的公式算（色相 `hue`、正文的亮度、彩度 0.035 / 0.055 的字，向背景
+/// 混合一半的反引号；`Theme.from` 的色相是 237，具名主题是它 brand 的色相）：2026-11-12 起本工程的行内代码是有意的差异
+/// （tui-kit.md §3.5，另有自己的用例），其余的 token 仍与 Scala 逐位相同。
+fn scala_string(t: &Theme, hue: f64) -> String {
+    let (fg, bg) = (t.fg.unwrap(), t.bg.unwrap());
+    let dark = bg.lightness() < 0.5;
+    let ink = Rgb::oklch(fg.lightness(), if dark { 0.035 } else { 0.055 }, hue);
+    let (puffin_code_ink, puffin_tick) =
+        (Style::fg(ink.color()), Style::fg(ink.mix(bg, 0.5).color()));
     let y = t.syntax;
     let syntax = [
         y.keyword, y.string, y.number, y.function, y.ty, y.constant, y.key,
@@ -406,12 +416,23 @@ fn scala_string(t: &Theme) -> String {
         t.quiet.raw().to_string(),
         option_string(t.add_bg, color_string),
         option_string(t.del_bg, color_string),
-        t.code_ink.raw().to_string(),
-        t.tick.raw().to_string(),
+        puffin_code_ink.raw().to_string(),
+        puffin_tick.raw().to_string(),
         format!("Syntax({syntax})"),
         t.paints.to_string(),
     ];
     format!("Theme({})", fields.join(","))
+}
+
+/// Puffin 的 `Theme.from` 给行内代码的色相（brand 的色相）。
+const FROM_HUE: f64 = 237.0;
+
+/// 具名主题 brand 的色相（Puffin 的行内代码用它）。
+fn brand_hue(t: &Theme) -> f64 {
+    let Color::TrueColor(r, g, b) = t.brand else {
+        unreachable!("rich 主题的 brand 是真彩")
+    };
+    Rgb::new(r, g, b).to_oklch().2
 }
 
 fn fnv1a(text: &str) -> u64 {
@@ -448,7 +469,10 @@ fn key_rgb(c: Rgb) -> String {
 #[test]
 fn the_benchmark_theme_is_scalas_to_the_bit() {
     assert_eq!(
-        scala_string(&Theme::from(Rgb::new(214, 216, 220), Rgb::new(21, 22, 26))),
+        scala_string(
+            &Theme::from(Rgb::new(214, 216, 220), Rgb::new(21, 22, 26)),
+            FROM_HUE
+        ),
         BENCH_THEME
     );
 }
@@ -464,18 +488,23 @@ fn every_derivation_is_scalas_to_the_bit() {
             "from {} {}\t{}",
             key_rgb(f),
             key_rgb(b),
-            scala_string(&t)
+            scala_string(&t, FROM_HUE)
         );
     }
     let (mut own, mut on_terminal) = (String::new(), String::new());
     for s in schemes::all() {
         for dark in [false, true] {
             let t = Theme::scheme(s, dark, None);
-            let _ = writeln!(own, "scheme {} {dark}\t{}", s.id, scala_string(&t));
+            let _ = writeln!(
+                own,
+                "scheme {} {dark}\t{}",
+                s.id,
+                scala_string(&t, brand_hue(&t))
+            );
             for &(f, b) in &pairs[..24] {
                 let t = Theme::scheme(s, dark, Some((f, b)));
                 let key = format!("scheme {} {dark} on {} {}", s.id, key_rgb(f), key_rgb(b));
-                let _ = writeln!(on_terminal, "{key}\t{}", scala_string(&t));
+                let _ = writeln!(on_terminal, "{key}\t{}", scala_string(&t, brand_hue(&t)));
             }
         }
     }

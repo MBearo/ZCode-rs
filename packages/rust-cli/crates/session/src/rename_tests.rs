@@ -1,4 +1,5 @@
 //! 不带参数的 `/rename`（titles.md §8.2）：真实的会话 actor 与主循环，脚本模型给起名的回复。
+use rust_cli_kernel_api::admission::Refusal;
 use std::sync::Arc;
 
 use rust_cli_kernel_api::ids::SessionId;
@@ -100,6 +101,25 @@ async fn the_model_names_the_session() {
     );
 }
 
+/// MO-2（model-options.md §4.4、§12.2，D5）：起名请求在配置路（没有自己的卡片）上取 provider 的第一档（补丁按它求值）。修改：以前
+/// 用会话的档位（这里会话没有档位，补丁会取最后一档）。
+#[tokio::test]
+async fn the_name_request_takes_the_first_level_on_the_config_path() {
+    let side = Arc::new(
+        ScriptedModel::new(vec![text_response(&["{\"name\":\"flaky-login-test\"}"])])
+            .levels(Some(vec!["disabled".to_owned(), "enabled".to_owned()])),
+    );
+    let built = after_one_turn(side.clone()).await;
+    built
+        .session
+        .send(envelope("n1", Command::GenerateName))
+        .await;
+    assert_eq!(
+        side.requests()[0].selection.reasoning.as_deref(),
+        Some("disabled")
+    );
+}
+
 const NO_NAME: &str =
     "Could not generate a name: no conversation context yet. Usage: /rename <name>";
 
@@ -116,6 +136,7 @@ async fn without_a_conversation_no_request_is_sent() {
     assert_eq!(
         ack,
         Ack::Rejected {
+            refusal: Refusal::Unavailable,
             reason: NO_NAME.to_owned()
         }
     );
@@ -134,6 +155,7 @@ async fn an_unusable_reply_keeps_the_title() {
         assert_eq!(
             ack,
             Ack::Rejected {
+                refusal: Refusal::Unavailable,
                 reason: NO_NAME.to_owned()
             },
             "{reply}"
@@ -167,6 +189,7 @@ async fn a_newer_rename_wins_over_the_generated_name() {
     assert_eq!(
         busy,
         Ack::Rejected {
+            refusal: Refusal::Busy,
             reason: "A session name is being generated.".to_owned()
         }
     );

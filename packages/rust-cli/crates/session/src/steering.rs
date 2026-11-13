@@ -9,10 +9,11 @@
 
 use std::sync::Arc;
 
+use rust_cli_kernel_api::hook_runs;
 use rust_cli_kernel_api::hooks::{HookEvent, HookEventName, HookOutcome, HookRunner};
 use rust_cli_kernel_api::ids::{CommandId, MessageId};
 use rust_cli_kernel_api::orchestration::{Absorbed, AbsorbedNotice, Steered};
-use rust_cli_kernel_api::session_api::{KernelEvent, NoticeLevel};
+use rust_cli_kernel_api::session_api::{DropReason, InputFate, Joined, KernelEvent, NoticeLevel};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
@@ -35,11 +36,11 @@ pub(crate) struct Claimed {
     pub(crate) abort: CancellationToken,
 }
 
-/// 交回结局后 actor 的回复：出了队、可以并入的插话（领取之后被取回的不在其中），与并入的每条通知（按顺序）的
-/// attachment 消息 ID。
+/// 交回结局后 actor 的回复：出了队、可以并入的插话（领取之后被取回的不在其中）与它们的 attachment 消息 ID，与并入的
+/// 每条通知（按顺序）的 attachment 消息 ID。
 #[derive(Default)]
 pub(crate) struct Settled {
-    pub(crate) absorbed: Vec<CommandId>,
+    pub(crate) absorbed: Vec<(CommandId, MessageId)>,
     pub(crate) notices: Vec<MessageId>,
 }
 
@@ -102,28 +103,67 @@ impl Actor {
 
     /// 结局：并入与丢弃的出队（丢弃时发提示）；留下的记下结果（回合结束后由 `start_next` 取用）。并入的通知（按顺序）
     /// 各得到一个 attachment 的消息 ID，返回给主循环；提交之后按它出通道（C8）。同时返回出了队、可以并入的插话。
-    pub(crate) fn settle_steering(
+    ///
+    /// 并入的插话在这一步里套用它的执行配置（session-lifecycle.md §10.25，主会话审定 2026-11-06）：模式与 plan 马上是会话的，这一轮之后的
+    /// 判决按它；模型写成会话的选择，这一次运行不换，下一轮用它。按通道顺序套用，后一条的胜。
+    pub(crate) async fn settle_steering(
         &mut self,
         fates: Vec<(CommandId, Fate)>,
         notices: Vec<NoticeKey>,
     ) -> Settled {
         let mut absorbed = Vec::new();
+        // 领取之后被取回（`Dequeue`）的插话不在队列里了：每一种结局都只处理还在的。
         for (command, fate) in fates {
-            if !self.inbox.contains_input(&command) {
-                continue;
-            }
             match fate {
                 Fate::Absorbed => {
-                    self.inbox.remove_input(&command);
-                    absorbed.push(command);
+                    let Some(queued) = self.inbox.remove_input(&command) else {
+                        continue;
+                    };
+                    // 套用落库失败：同回合里别的写入失败，中止这一轮、之后的提交一律拒绝（这条插话也就进不了对话）
+                    if let Err(error) = self.adopt(&queued.input.extras.config).await {
+                        self.fail(error);
+                    }
+                    // attachment 的消息 ID 由 actor 给：提交它的批次带这条插话的命令 ID（效果记录，session-lifecycle.md
+                    // §10.3）。以前主循环自己取，并入的插话落库时没有命令 ID。
+                    let id = self.deps.ids.message();
+                    if let Some(running) = &mut self.running {
+                        running.inputs.push((id.clone(), command.clone()));
+                        let turn = running.turn.clone();
+                        self.input_fate(
+                            command.clone(),
+                            InputFate::Started {
+                                turn,
+                                joined: Joined::Absorbed,
+                            },
+                        );
+                    }
+                    absorbed.push((command, id));
                 }
                 Fate::Dropped(notice) => {
-                    self.inbox.remove_input(&command);
-                    // 只供显示，排在本次工具边界的 queued_command 之前（先给出 notices）。
+                    // 先在账本里记取消，再从内存队列去掉（`discard_input`）；失败时这条留在队列里（账本里仍是待处理），
+                    // 其余结局照常处理，并入通知的消息 ID 仍按顺序给出。领取之后被取回的不在队列里了，跳过。
+                    match self.discard_input(&command).await {
+                        Ok(Some(_)) => {}
+                        Ok(None) => continue,
+                        Err(error) => {
+                            let reason = self.store_failed(error);
+                            tracing::warn!(%reason, "durable steering cancellation failed");
+                            continue;
+                        }
+                    }
+                    self.input_fate(
+                        command.clone(),
+                        InputFate::Dropped {
+                            why: DropReason::Blocked,
+                        },
+                    );
+                    // 只供显示，排在本次工具边界的 queued_command 之前（先给出 notices）。正文是 hook 的阻塞说明拼成的一段，没有种类，
+                    // 前端显示原文（query.md §4.2）。
                     if let Some(text) = notice {
                         self.log.append(KernelEvent::SystemNotice {
                             level: NoticeLevel::Warning,
                             text,
+                            kind: None,
                         });
                     }
                 }
@@ -186,6 +226,8 @@ impl ActorSink {
                 Some(hooks) => hooks.run(*event, claimed.abort.clone()).await,
                 None => HookOutcome::default(),
             };
+            // hook 行的事实（§10.51）：挂在在跑的回合上
+            hook_runs::report(self, HookEventName::UserPromptSubmit, None, &outcome).await;
             if claimed.abort.is_cancelled() {
                 // 中止：这条没有可信的结果，回合结束后重跑 hook。
                 fates.push((command, Fate::Waits(None)));
@@ -247,15 +289,21 @@ impl ActorSink {
         for item in taken {
             match item {
                 Taken::Prompt(command, outcome, text) => {
-                    if !settled.absorbed.contains(&command) {
+                    let Some(id) = settled
+                        .absorbed
+                        .iter()
+                        .find_map(|(absorbed, id)| (*absorbed == command).then(|| id.clone()))
+                    else {
                         continue;
-                    }
+                    };
                     if let Some(title) = outcome.session_title.clone() {
                         self.title(title).await;
                     }
                     absorbed.push(Absorbed::Prompt(Steered {
+                        command: Some(command),
                         text,
                         after: outcome.messages,
+                        id: Some(id),
                     }));
                 }
                 Taken::Notice(text) => absorbed.push(Absorbed::Notice(AbsorbedNotice {

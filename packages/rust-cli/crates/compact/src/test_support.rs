@@ -12,7 +12,8 @@ use rust_cli_kernel_api::message::{
     AssistantMessage, AttachmentMessage, CompactTrigger, ContentBlock, Message, ToolResultContent,
     Usage, UserMessage, UserOrigin,
 };
-use rust_cli_kernel_api::model::{ModelError, ModelSelection};
+use rust_cli_kernel_api::metering::{CallStatus, Metered, ModelCall};
+use rust_cli_kernel_api::model::{ModelError, ModelSelection, QuerySource};
 use rust_cli_kernel_api::orchestration::{
     CompactRequest, ContextRequest, OrchestrationError, QueryError, QueryRequest, QueryRunner,
     QueryStop, RunSink, ToolRegistry,
@@ -25,7 +26,8 @@ use serde_json::json;
 
 use crate::CompactPorts;
 
-/// 摘要子循环的一次回答。
+/// 摘要子循环的一次回答。像真的主循环一样，每次请求都经输出端交出计量（`summary_request_<序号>`，有首字时刻）：成功时与回复同批，
+/// 上下文超限时单独交。
 pub(crate) enum Reply {
     Text(String),
     PromptTooLong(String),
@@ -58,7 +60,22 @@ impl QueryRunner for ScriptedRunner {
         sink: Arc<dyn RunSink>,
         _abort: Abort,
     ) -> Result<QueryStop, QueryError> {
-        self.requests.lock_unpoisoned().push(request);
+        let index = {
+            let mut requests = self.requests.lock_unpoisoned();
+            requests.push(request.clone());
+            requests.len()
+        };
+        let call = |status| ModelCall {
+            first_token_at_ms: Some(150),
+            ..ModelCall::new(
+                MessageId::new(format!("summary_request_{index}")),
+                QuerySource::Compact,
+                request.selection.clone(),
+                100,
+                200,
+                status,
+            )
+        };
         let reply = self
             .replies
             .lock_unpoisoned()
@@ -66,17 +83,20 @@ impl QueryRunner for ScriptedRunner {
             .expect("no scripted reply left");
         match reply {
             Reply::Text(text) => {
-                sink.commit_message(Message::Assistant(AssistantMessage {
+                let reply = Message::Assistant(AssistantMessage {
                     id: MessageId::new("summary_reply"),
                     content: vec![ContentBlock::Text { text }],
                     model: "m".to_owned(),
                     stop_reason: None,
                     usage: None,
-                }))
-                .await?;
+                });
+                sink.commit_metered(Some(reply), Metered::Model(call(CallStatus::Completed)))
+                    .await?;
                 Ok(QueryStop::Completed)
             }
             Reply::PromptTooLong(message) => {
+                sink.commit_metered(None, Metered::Model(call(CallStatus::Error)))
+                    .await?;
                 Err(QueryError::Model(ModelError::PromptTooLong { message }))
             }
         }
@@ -169,7 +189,11 @@ pub(crate) fn request(messages: Vec<Message>, trigger: CompactTrigger) -> Compac
         messages,
         mode: None,
         agent: None,
+        root: None,
         initial_token_gap: None,
+        additional_directories: Vec::new(),
+        preferences: Default::default(),
+        prompt: Default::default(),
     }
 }
 

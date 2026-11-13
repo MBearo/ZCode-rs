@@ -6,6 +6,7 @@
 //!   是输入与通知的唯一 owner（docs/specs/rust-cli/query.md §5）：通知提交为消息之后才 ack。
 //! - [`TaskListStore`]：任务清单（Task v2）的存储。文件是唯一事实源；本地实现另把清单投影到 Node 的
 //!   `todo` 表，只供显示。
+//! - [`StoredSubagent`]：库里的子代理（`StoreQueries::subagents` 的结果，docs/specs/rust-cli/session-lifecycle.md §10.46）。
 
 use std::sync::Arc;
 
@@ -19,6 +20,45 @@ use crate::ids::{AgentId, SessionId, ToolUseId};
 use crate::orchestration::{ContextBuilder, QueryRunner, ToolRegistry};
 use crate::store::{Fact, StoreError};
 use crate::tool::ToolOutput;
+
+/// 库里的一个子代理（[`crate::store::StoreQueries::subagents`]，docs/specs/rust-cli/session-lifecycle.md §10.46）：父会话活动分支上一个 Agent 调用
+/// 关联到的子会话，与子会话最后的回答。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredSubagent {
+    /// 派生它的 Agent 调用。
+    pub tool_use: ToolUseId,
+    pub child: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_type: Option<String>,
+    /// 调用的说明（input 的 `description`，没有时取 `prompt`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// 调用在库里的结局。
+    pub call: StoredCall,
+    /// 调用开始（Unix 毫秒）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
+    /// 结束：调用结束 → 子会话最后一条回答完成 → 子会话最后更新，取第一个有的。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at_ms: Option<u64>,
+    /// 子会话最后一条回答的文字（没有文字时是它的错误）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+/// Agent 调用在库里的结局（tool part 的状态）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StoredCall {
+    Completed,
+    Failed {
+        error: String,
+    },
+    /// 没有结果（进程在调用中途结束）。
+    Unfinished,
+}
 
 /// Agent 工具的 `ToolOutput.display` 里放子代理信息的键（`{agentId, childSessionId, agentType, …}`）。
 pub const DISPLAY_KEY: &str = "agent";
@@ -84,6 +124,12 @@ pub trait AgentSignals: Send + Sync {
     /// 还在跑、或已结束但通知还没有 ack 的后台子代理，只有子代理、不问执行环境（回合结束那一行的“等它们完成”，
     /// tui-display.md §2.7，F118）。[`AgentSignals::background`] 另外还算子代理子会话里的后台命令（要问执行环境）。
     async fn background_agents(&self, _session: &SessionId) -> Vec<AgentId> {
+        Vec::new()
+    }
+
+    /// 会话 `session` 自己的任务清单（docs/specs/rust-cli/agents.md §7.2，K-S9）：顺序同清单文件；子会话没有自己的清单，读到空。
+    /// 会话的视图与冷快照都经它读，所以活会话与冷读同值。
+    async fn task_list(&self, _session: &SessionId) -> Vec<TaskRecord> {
         Vec::new()
     }
 

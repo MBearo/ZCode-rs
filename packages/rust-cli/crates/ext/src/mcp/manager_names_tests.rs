@@ -82,3 +82,29 @@ async fn a_long_name_is_logged_once() {
         [format!("mcp__files__{}", "b".repeat(117))]
     );
 }
+
+/// 只给界面的工具（`_meta.ui.visibility` 不含 `"model"`，ext.md §4.11）：模型用的工具表与查找都没有它，`/mcp` 的工具数也不算它。
+/// 旧代码把它发给模型。
+#[tokio::test]
+async fn app_only_tools_are_not_sent_to_the_model() {
+    let listing = server(json!({"tools": {}}), None, |method, _| match method {
+        "tools/list" => Some(Ok(json!({"tools": [
+            {"name": "read", "inputSchema": {"type": "object"}},
+            {"name": "open_panel", "inputSchema": {"type": "object"}, "_meta": {"ui": {"visibility": ["app"]}}},
+        ]}))),
+        _ => None,
+    });
+    let fake = Arc::new(FakeMcp::default().with("files", listing));
+    let scope = TaskScope::root("test", |_| {});
+    let manager = manager(fake, &scope);
+    manager.start(workspace(), vec![stdio("files")]);
+    manager.wait_ready().await;
+    let names: Vec<String> = manager
+        .tools()
+        .iter()
+        .map(|tool| tool.name().to_owned())
+        .collect();
+    assert_eq!(names, ["mcp__files__read"]);
+    assert!(manager.find("mcp__files__open_panel").is_none());
+    assert_eq!(manager.server_infos()[0].tools, 1);
+}

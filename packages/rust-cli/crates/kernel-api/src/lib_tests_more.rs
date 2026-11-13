@@ -239,6 +239,7 @@ fn l13_facts_commands_and_rules_round_trip() {
             tool: "Bash".to_owned(),
             content: Some("rm:*".to_owned()),
         }],
+        additional_directories: vec![crate::env::EnvPath::new("/Users/dev/extra")],
     };
     round_trip(&rules);
     let sourced = rules.sourced();
@@ -315,18 +316,41 @@ async fn the_recording_sink_absorbs_only_its_steering() {
     assert!(sink.take_absorbed().await.is_empty());
 }
 
-/// L18：只供显示的系统提示随事件流往返（前端经序列化收到它）。
+/// L18：只供显示的系统提示随事件流往返（前端经序列化收到它）。SMALL-3 起带种类与参数（query.md §3 的 Stop hooks）：要按语言显示整句的前端据它取文案。
 #[test]
 fn system_notices_round_trip() {
-    use crate::session_api::{KernelEvent, NoticeLevel};
+    use crate::session_api::{KernelEvent, NoticeKind, NoticeLevel};
     let event = KernelEvent::SystemNotice {
         level: NoticeLevel::Warning,
-        text: "UserPromptSubmit operation blocked by hook:\nno".to_owned(),
+        text: "A hook blocked the turn from ending 9 consecutive times".to_owned(),
+        kind: Some(NoticeKind::StopHookLimit { blocked: 9 }),
     };
     let value = serde_json::to_value(&event).unwrap();
     assert_eq!(value["type"], "system_notice");
     assert_eq!(value["level"], "warning");
+    assert_eq!(
+        value["kind"],
+        serde_json::json!({"stop_hook_limit": {"blocked": 9}})
+    );
     assert_eq!(serde_json::from_value::<KernelEvent>(value).unwrap(), event);
+}
+
+/// 没有种类的提示（插话被拦下，正文是 hook 的说明）不写 `kind`；没有这个键的形状读成没有种类。
+#[test]
+fn a_notice_without_a_kind_has_no_kind_key() {
+    use crate::session_api::{KernelEvent, NoticeLevel};
+    let event = KernelEvent::SystemNotice {
+        level: NoticeLevel::Warning,
+        text: "UserPromptSubmit operation blocked by hook:\nno".to_owned(),
+        kind: None,
+    };
+    let value = serde_json::to_value(&event).unwrap();
+    assert!(value.get("kind").is_none(), "{value}");
+    let without = serde_json::json!({"type": "system_notice", "level": "warning", "text": "UserPromptSubmit operation blocked by hook:\nno"});
+    assert_eq!(
+        serde_json::from_value::<KernelEvent>(without).unwrap(),
+        event
+    );
 }
 
 /// L35：模型通知随子循环事件（子代理的进度）与内核事件（主线程）往返（stall-visibility.md §5）。
@@ -345,7 +369,7 @@ fn model_notices_round_trip_in_query_and_kernel_events() {
     assert_eq!(value["type"], "model_notice");
     assert_eq!(value["notice"]["type"], "stalled");
     assert_eq!(serde_json::from_value::<QueryEvent>(value).unwrap(), event);
-    let event = KernelEvent::ModelNotice { notice };
+    let event = KernelEvent::ModelNotice { notice, at: 7 };
     let value = serde_json::to_value(&event).unwrap();
     assert_eq!(value["type"], "model_notice");
     assert_eq!(serde_json::from_value::<KernelEvent>(value).unwrap(), event);
@@ -557,7 +581,7 @@ fn operations_build_local_contexts_from_the_shared_ids() {
 
     use crate::clock::Ids;
     use crate::env::{Operations, Origin};
-    use crate::ids::{EnvironmentId, Generation, OperationId, OwnerEpoch, SessionId};
+    use crate::ids::{EnvironmentId, Generation, OperationId, SessionId};
 
     let ids: Arc<dyn Ids> = Arc::new(crate::testing::SequentialIds::default());
     let operations = Operations::new(Generation::new("g1"), ids.clone());
@@ -567,10 +591,7 @@ fn operations_build_local_contexts_from_the_shared_ids() {
     let first = operations.next(EnvironmentId::new("local"), origin.clone());
     let message = ids.message();
     let second = operations.next(EnvironmentId::new("local"), origin.clone());
-    assert_eq!(
-        (first.generation.as_str(), first.owner_epoch),
-        ("g1", OwnerEpoch::LOCAL)
-    );
+    assert_eq!(first.generation.as_str(), "g1");
     // 同一个序列：操作 ID 与消息 ID 交替取号。
     assert_eq!(
         (

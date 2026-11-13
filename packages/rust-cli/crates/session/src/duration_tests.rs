@@ -12,8 +12,9 @@ use rust_cli_kernel_api::hooks::{HookEventName, HookOutcome};
 use rust_cli_kernel_api::ids::{AgentId, SessionId};
 use rust_cli_kernel_api::model::ModelError;
 use rust_cli_kernel_api::session_api::{
-    Command, KernelEvent, SequencedEvent, SessionHandle, TurnOutcome,
+    Command, KernelEvent, SequencedEvent, SessionHandle, TurnOutcome, TurnTime,
 };
+use rust_cli_kernel_api::store::SessionStore;
 use rust_cli_kernel_api::testing::{ManualClock, ScriptedModel, text_response, tool_use_response};
 use rust_cli_kernel_api::turn_duration::TurnDuration;
 use serde_json::json;
@@ -150,7 +151,10 @@ async fn an_interrupted_turn_has_no_duration_line() {
     let mut events = built.session.subscribe(None);
     built.session.send(submit("c1", "hi")).await;
     until(&mut events, started).await;
-    built.session.send(envelope("c2", Command::Interrupt)).await;
+    built
+        .session
+        .send(envelope("c2", Command::Interrupt { target: None }))
+        .await;
     let seen = until(&mut events, finished).await;
     assert!(matches!(
         seen.last().map(|event| &event.event),
@@ -281,4 +285,113 @@ async fn after_waiting_for_background_agents_the_line_counts_from_the_first_wait
     assert_eq!((third.waiting_agents, third.duration_ms), (0, 11_000));
     let fourth = gated_turn(&built, &mut events, parts, "c4", (12_000, 13_000)).await;
     assert_eq!((fourth.waiting_agents, fourth.duration_ms), (0, 1_000));
+}
+
+/// `TurnFinished` 带的结束时刻与用时，与回合记录（视图与库里的）同值（session-lifecycle.md §10.36）。
+fn finished_time(seen: &[SequencedEvent]) -> TurnTime {
+    seen.iter()
+        .find_map(|event| match &event.event {
+            KernelEvent::TurnFinished { time, .. } => Some(*time),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no TurnFinished in {seen:?}"))
+}
+
+/// 视图与库里这个会话最后一个回合记录的结束时刻与用时。
+async fn recorded_time(built: &crate::test_support::Built) -> (Option<TurnTime>, Option<TurnTime>) {
+    let view = built.session.view().await.unwrap();
+    let loaded = built
+        .store
+        .load(&rust_cli_kernel_api::ids::SessionId::new("sess_1"))
+        .await
+        .unwrap();
+    let time = |turns: &[rust_cli_kernel_api::store::TurnRecord]| {
+        turns.last().and_then(|record| record.ended.as_ref()?.time)
+    };
+    (time(&view.turns), time(&loaded.turns))
+}
+
+/// 修 bug（session-lifecycle.md §10.36）：以前 `TurnFinished` 与回合记录都不带回合结束的时刻，前端的冷读算不出与活会话同一个值。
+/// 现在 actor 在回合结束时算一次：等回答的 5 秒不算进用时，事件、视图、库与回合结束那一行同值。
+#[tokio::test]
+async fn the_turn_end_and_active_time_are_one_fact_in_the_event_the_record_and_the_line() {
+    let model = Arc::new(ScriptedModel::new(vec![
+        tool_use_response("toolu_1", "AskUserQuestion", &json!({"question": "which?"})),
+        text_response(&["thanks"]),
+    ]));
+    let clock = shanghai(1_000);
+    let mut setup = Setup::new(model);
+    setup.tools = vec![Arc::new(crate::tests::AskingTool)];
+    setup.clock = clock.clone();
+    let built = setup.build().await;
+    let mut events = built.session.subscribe(None);
+    built.session.send(submit("c1", "ask me")).await;
+    let interaction = crate::tests::asked(&mut events).await;
+    clock.set(6_000);
+    built
+        .session
+        .send(crate::tests::answer("c2", interaction))
+        .await;
+    let seen = until(&mut events, |event| line(event).is_some()).await;
+    let time = finished_time(&seen);
+    assert_eq!(
+        time,
+        TurnTime {
+            ended_at: 6_000,
+            active_ms: 0,
+        }
+    );
+    let duration = seen.iter().find_map(|event| line(&event.event)).unwrap();
+    assert_eq!(
+        (duration.finished_at_ms, duration.duration_ms),
+        (time.ended_at, time.active_ms)
+    );
+    assert_eq!(recorded_time(&built).await, (Some(time), Some(time)));
+}
+
+/// 中断与失败的回合也带（v4 的这两种也有结束时刻；回合结束那一行照旧没有中断的）。
+#[tokio::test]
+async fn interrupted_and_failed_turns_also_record_when_they_ended() {
+    let gate = Arc::new(Notify::new());
+    let clock = shanghai(1_000);
+    let mut setup = Setup::new(Arc::new(GatedModel::new(gate)));
+    setup.clock = clock.clone();
+    let built = setup.build().await;
+    let mut events = built.session.subscribe(None);
+    built.session.send(submit("c1", "hi")).await;
+    until(&mut events, started).await;
+    clock.set(4_000);
+    built
+        .session
+        .send(envelope("c2", Command::Interrupt { target: None }))
+        .await;
+    let seen = until(&mut events, finished).await;
+    let interrupted = TurnTime {
+        ended_at: 4_000,
+        active_ms: 3_000,
+    };
+    assert_eq!(finished_time(&seen), interrupted);
+    assert_eq!(
+        recorded_time(&built).await,
+        (Some(interrupted), Some(interrupted))
+    );
+
+    let model = Arc::new(ScriptedModel::new(vec![vec![Err(
+        ModelError::InvalidRequest {
+            message: "bad request".to_owned(),
+        },
+    )]]));
+    let clock = shanghai(2_000);
+    let mut setup = Setup::new(model);
+    setup.clock = clock.clone();
+    let built = setup.build().await;
+    let mut events = built.session.subscribe(None);
+    built.session.send(submit("c1", "hi")).await;
+    let seen = until(&mut events, finished).await;
+    let failed = TurnTime {
+        ended_at: 2_000,
+        active_ms: 0,
+    };
+    assert_eq!(finished_time(&seen), failed);
+    assert_eq!(recorded_time(&built).await, (Some(failed), Some(failed)));
 }

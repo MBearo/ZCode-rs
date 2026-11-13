@@ -2,7 +2,7 @@
 //! 排在已有结果之后，随第一批带消息的提交落库；更早的、没有结果的 tool_use 只去掉这些块，文字留着。
 use std::sync::Arc;
 
-use rust_cli_kernel_api::ids::{MessageId, OwnerEpoch, SessionId, ToolUseId};
+use rust_cli_kernel_api::ids::{MessageId, SessionId, ToolUseId};
 use rust_cli_kernel_api::message::{
     AssistantMessage, ContentBlock, Message, StopReason, ToolResultContent, UserMessage, UserOrigin,
 };
@@ -68,9 +68,11 @@ fn result(id: &str, owner: &str, call: &str) -> Message {
 /// 存储里有这段历史，会话从存储打开；模型按序回两段文字。
 async fn resumed(history: Vec<Message>) -> (Built, Arc<ScriptedModel>) {
     let store = Arc::new(MemoryStore::default());
-    store.create(meta()).await.unwrap();
+    store
+        .create(meta(), rust_cli_kernel_api::testing::no_facts())
+        .await
+        .unwrap();
     let batch = FactBatch {
-        owner_epoch: OwnerEpoch::LOCAL,
         command: None,
         facts: history
             .iter()
@@ -333,9 +335,11 @@ async fn a_result_the_store_supplied_in_memory_is_never_stored() {
         },
     });
     let store = Arc::new(MemoryStore::default());
-    store.create(meta()).await.unwrap();
+    store
+        .create(meta(), rust_cli_kernel_api::testing::no_facts())
+        .await
+        .unwrap();
     let batch = FactBatch {
-        owner_epoch: OwnerEpoch::LOCAL,
         command: None,
         facts: stored_history
             .iter()

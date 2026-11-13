@@ -10,7 +10,7 @@
 // HOME、PATH 与 TMPDIR（不碰真实的 ~/.zcode）。父进程（node-interop-check.mjs 或单独运行）构建二进制、建临时
 // 目录、启动子进程、读回结果。
 //
-// 单独运行：node scripts/rust-cli/node-interop-runtime.mjs [--node-root <装好依赖的检出>] [--only <场景,…>]
+// 单独运行：HOME=<临时目录> CARGO_HOME=… RUSTUP_HOME=… node scripts/rust-cli/node-interop-runtime.mjs [--node-root <装好依赖的检出>] [--only <场景,…>]
 import { execFileSync, spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
@@ -26,6 +26,7 @@ import {
   writeProviderConfig,
 } from "./node-interop-runtime-harness.mjs";
 import { runScenarios } from "./node-interop-runtime-scenarios.mjs";
+import { refuseRealHome } from "./node-interop-home.mjs";
 import { ensureTypeScript, importNode, nodeRootFromArgs, repoRoot } from "./node-root.mjs";
 
 const RESULT = "runtime-result.json";
@@ -192,9 +193,25 @@ async function child(nodeRoot, base, binaries, only) {
     });
     return entries.map((entry) => entry.data?.payload?.targetMessageId);
   }
+  /**
+   * rust-cli 的回合记录里的文件改动（`rust-cli/turn` 的 `data.ended.files`，session-lifecycle.md §10.42）：回合的第一条消息 → `[路径, 增, 删]`。
+   * 本工程的 entry，Node 不读；这里只为与 Node 的冷读摘要比对。
+   */
+  async function rustTurnFiles(sessionID) {
+    const entries = await store.sessionEntries({ sessionID, type: "rust-cli/turn" });
+    return new Map(
+      entries
+        .filter((entry) => entry.data?.ended?.files)
+        .map((entry) => [
+          entry.data.first,
+          entry.data.ended.files.map((file) => [file.path, file.additions, file.deletions]),
+        ]),
+    );
+  }
   const ctx = {
     nodeRoot,
     nodeFileRewinds,
+    rustTurnFiles,
     layout,
     model,
     node,
@@ -230,7 +247,8 @@ if (argv.includes("--child")) {
   // Node 的运行时可能留下后台计时器（遥测、轮询）；结果已写完，直接退出。
   process.exit(0);
 } else if (import.meta.filename === resolve(process.argv[1] ?? "")) {
-  // 单独运行：构建、建临时目录、跑、打印。
+  // 单独运行：构建、建临时目录、跑、打印。HOME 或 `ZCODE_*` 指向真实用户目录时什么都不做（node-store.md §6.1）
+  refuseRealHome("node-interop-runtime");
   const { nodeRoot, args } = nodeRootFromArgs(argv);
   ensureTypeScript(import.meta.filename, nodeRoot, args);
   const only = args.includes("--only") ? args[args.indexOf("--only") + 1].split(",") : [];

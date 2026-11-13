@@ -16,6 +16,7 @@
 //! | `output` / `interpret` | 输出解析、退出码语义 |
 //! | `command` / `http` / `prompt` | 执行器 |
 //! | `run` | 并发执行 |
+//! | `runs` / `display` | 每个 hook 的运行事实与它的文字（来源、结局、原因、stderr、时刻；脱敏） |
 //! | `fold` / `fold_session` | 按事件合并成 [`HookOutcome`] |
 //! | `persist` | 超过 10000 字符的输出落盘（经 ArtifactStore） |
 //! | `texts` | 模型可见的文本 |
@@ -27,7 +28,9 @@
 mod command;
 pub mod config;
 mod consts;
+mod display;
 mod effective;
+mod elicitation;
 mod fold;
 mod fold_session;
 mod http;
@@ -38,11 +41,13 @@ mod matcher;
 pub mod node_config;
 mod on_error;
 mod output;
+mod permission_updates;
 mod persist;
 mod plugin;
 mod prompt;
 mod result;
 mod run;
+mod runs;
 mod texts;
 pub mod workspace_digest;
 
@@ -141,11 +146,14 @@ impl HookEngine {
         *loaded = Arc::new(load(config, loaded.plugins.clone()));
     }
 
-    /// 登记插件的 hooks（runtime 在插件加载后调用，hooks.md §2.2）；设置快照保留。读改写在同一把
-    /// 写锁里，与 [`HookEngine::replace`] 不会互相冲掉。
-    pub fn register_plugins(&self, plugins: Vec<PluginHooks>) {
-        let mut loaded = self.loaded.write_unpoisoned();
-        *loaded = Arc::new(load(loaded.config.clone(), plugins));
+    /// 带上插件的 hooks（runtime 构造内核时一次给，hooks.md §2.2）：插件在内核组装时就加载好了（ext.md §4.0），之后
+    /// 不再改；[`HookEngine::replace`] 换设置快照时留着它们。
+    pub fn with_plugins(self, plugins: Vec<PluginHooks>) -> Self {
+        let config = self.snapshot().config.clone();
+        Self {
+            loaded: RwLock::new(Arc::new(load(config, plugins))),
+            ..self
+        }
     }
 
     fn snapshot(&self) -> Arc<Loaded> {
@@ -212,27 +220,43 @@ impl HookRunner for HookEngine {
         let event_name = event.name.as_str();
         if outside(event.name) {
             // 结果按配置顺序排列（不按完成顺序）。
-            done.sort_by_key(|(index, _)| *index);
+            done.sort_by_key(|done| done.ran.index);
             let summaries: Vec<_> = done
                 .into_iter()
-                .map(|(index, executed)| interpret::outside(executed, &hooks[index].display()))
+                .map(|done| {
+                    interpret::outside(done.executed, &hooks[done.ran.index].hook.display())
+                })
                 .collect();
-            return fold_session::outside(event.name, &summaries);
+            return match event.name {
+                // 结论交给发起询问的一方（ext，docs/specs/rust-cli/ext.md §3.13.6）
+                HookEventName::Elicitation | HookEventName::ElicitationResult => {
+                    elicitation::fold(event.name, &summaries)
+                }
+                _ => fold_session::outside(event.name, &summaries),
+            };
         }
+        // 每个跑了的 hook 的运行事实（hooks.md §14.2）：原始结果先看一次，解释之后拼上结局
+        let mut runs = Vec::with_capacity(done.len());
         let mut results: Vec<_> = done
             .into_iter()
-            .map(|(index, executed)| {
-                let hook = &hooks[index];
+            .map(|run::Done { ran, executed }| {
+                let selected = &hooks[ran.index];
+                let hook = &selected.hook;
                 let display = hook.display();
+                let observed = runs::Observed::of(&executed, event.name);
                 // Node 配置的 `onError: "deny"`（修复线 F68）：PreToolUse 的这个 hook 出错时拦下工具。
-                if event.name == HookEventName::PreToolUse && hook.denies_on_error() {
+                let result = if event.name == HookEventName::PreToolUse && hook.denies_on_error() {
                     let timeout = run::timeout_ms(hook, batch.default_timeout_ms);
                     let result = interpret::repl(executed.clone(), &display, event_name);
-                    return on_error::deny(&executed, result, &display, timeout);
-                }
-                interpret::repl(executed, &display, event_name)
+                    on_error::deny(&executed, result, &display, timeout)
+                } else {
+                    interpret::repl(executed, &display, event_name)
+                };
+                runs.push(runs::run(selected, &ran, &observed, &result, event.name));
+                result
             })
             .collect();
+        runs.sort_by_key(|run| run.index);
         // 超过 10000 字符的输出先落盘、换成预览，再折叠（hooks.md §4.5，修复线 F15）。
         persist::results(
             self.ports.artifacts.as_ref(),
@@ -247,7 +271,7 @@ impl HookRunner for HookEngine {
             hook_name: &hook_name,
         };
         use HookEventName as E;
-        match event.name {
+        let outcome = match event.name {
             E::PreToolUse => fold::pre_tool_use(&fold, &results),
             E::PostToolUse => fold::post_tool_use(&fold, &results),
             E::PostToolUseFailure => fold::post_tool_use_failure(&fold, &results),
@@ -261,7 +285,8 @@ impl HookRunner for HookEngine {
             ),
             E::SessionStart | E::SubagentStart => fold_session::session_start(&fold, &results),
             _ => fold_session::generic(&fold, &results),
-        }
+        };
+        HookOutcome { runs, ..outcome }
     }
 
     /// `/goal` 的停止条件（会话级 Stop prompt hook，docs/specs/rust-cli/goal.md §5）：不看配置与信任，
@@ -286,6 +311,7 @@ impl HookRunner for HookEngine {
                 session: request.event.session.clone(),
                 run: request.event.context.run.clone(),
                 agent: request.event.context.agent.clone(),
+                root: request.event.context.root.clone(),
             },
             default_model: default_model.as_ref(),
             ids: self.ports.ids.as_ref(),

@@ -331,3 +331,23 @@ fn the_speed_of_a_completed_call() {
         assert_eq!(OutputSpeed::of(&ended), None, "{status:?}");
     }
 }
+
+/// 调用的起止是计量的两个时刻（session-lifecycle.md §10.37）；时钟往回拨时结束夹到开始。
+#[test]
+fn a_tool_call_time_is_its_metered_start_and_end() {
+    let call = |started_at_ms, completed_at_ms| ToolCall {
+        tool_use: ToolUseId::new("toolu_1"),
+        name: "Read".into(),
+        started_at_ms,
+        completed_at_ms,
+        status: CallStatus::Completed,
+        output_bytes: 0,
+    };
+    let time = |started_at, ended_at| ToolTime {
+        tool_use: ToolUseId::new("toolu_1"),
+        started_at,
+        ended_at,
+    };
+    assert_eq!(call(1_000, 1_250).time(), time(1_000, 1_250));
+    assert_eq!(call(1_000, 990).time(), time(1_000, 1_000));
+}

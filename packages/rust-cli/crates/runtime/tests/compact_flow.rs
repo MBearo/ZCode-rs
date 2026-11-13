@@ -58,8 +58,9 @@ mod flow {
     fn submit(text: &str) -> Command {
         Command::Submit {
             text: text.to_owned(),
-            attachments: Vec::new(),
+            extras: Default::default(),
             delivery: Delivery::Queue,
+            target: None,
         }
     }
 
@@ -87,6 +88,7 @@ mod flow {
                 search_tools: false,
                 task_tools: None,
                 limits: Default::default(),
+                additional_directories: Vec::new(),
             },
         );
         let id = kernel
@@ -99,6 +101,9 @@ mod flow {
                 selection: selection(),
                 mode: PermissionMode::Default,
                 plan: false,
+                persistence: rust_cli_kernel_api::session_api::Persistence::Immediate,
+                additional_directories: Vec::new(),
+                preferences: Default::default(),
             })
             .await
             .unwrap();

@@ -100,7 +100,7 @@ pub fn dim(text: &str) -> String {
 }
 
 /// 用户可调用的命令（TUI 的斜杠补全）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserCommand {
     /// 调用名（skill 名；插件 skill 是 `<插件名>:<名字>`）。
     pub name: String,
@@ -111,6 +111,20 @@ pub struct UserCommand {
     /// 不在补全里列出（`user-invocable: false`），但仍是命令：用户输入时会话给出提示。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
+    /// 从哪类目录来（docs/specs/rust-cli/ext.md §2.7）：App 的 `/` 面板按它分区；TUI 的补全不读它。
+    #[serde(default)]
+    pub kind: UserCommandKind,
+}
+
+/// 用户命令从哪类目录来（docs/specs/rust-cli/ext.md §2.7）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserCommandKind {
+    /// `skills/` 目录的 skill（managed、用户、项目、附加目录、插件的）。
+    #[default]
+    Skill,
+    /// `commands/` 目录的自定义命令与内置的提示词命令。
+    Command,
 }
 
 /// 展开出的一条消息的种类。
@@ -150,8 +164,13 @@ pub enum Expansion {
 
 #[async_trait]
 pub trait UserCommands: Send + Sync {
-    /// 这个工作区里的命令，按 skill 的优先级顺序（ext.md §2.1）；`user-invocable: false` 的标为 `hidden`。
-    async fn commands(&self, workspace: &WorkspaceRef) -> Vec<UserCommand>;
+    /// 这个工作区里的命令，按 skill 的优先级顺序（ext.md §2.1）；`user-invocable: false` 的标为 `hidden`。`additional` 是会话的
+    /// 附加工作目录（docs/specs/rust-cli/session-dirs.md §3.3）。
+    async fn commands(
+        &self,
+        workspace: &WorkspaceRef,
+        additional: &[crate::env::EnvPath],
+    ) -> Vec<UserCommand>;
 
     /// 展开一条以 `/` 开头的输入。`context` 是 `!` 命令经 Bash 与判决链执行时用的工具上下文
     /// （取消令牌是本回合的中止信号）。
@@ -163,7 +182,11 @@ pub struct NoUserCommands;
 
 #[async_trait]
 impl UserCommands for NoUserCommands {
-    async fn commands(&self, _workspace: &WorkspaceRef) -> Vec<UserCommand> {
+    async fn commands(
+        &self,
+        _workspace: &WorkspaceRef,
+        _additional: &[crate::env::EnvPath],
+    ) -> Vec<UserCommand> {
         Vec::new()
     }
 

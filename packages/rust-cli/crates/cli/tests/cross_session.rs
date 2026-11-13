@@ -423,7 +423,6 @@ fn entries(sandbox: &Sandbox, kind: &str) -> Vec<(String, Value)> {
 /// 把扣住的消息的到期时刻改成收到的时刻：等价于“扣住的时长已经过去”。到期时刻是数据（cross-session.md §2.4），
 /// 测试这样拨时间，不靠真实时间的余量。
 fn expire_now(sandbox: &Sandbox, msg_id: &str, mut data: Value) {
-    use rust_cli_kernel_api::ids::OwnerEpoch;
     use rust_cli_kernel_api::store::{Fact, FactBatch, SessionStore};
     data["held"]["expiresAt"] = data["receivedAt"].clone();
     let fact = Fact::Entry {
@@ -433,7 +432,6 @@ fn expire_now(sandbox: &Sandbox, msg_id: &str, mut data: Value) {
     };
     with_latest(sandbox, async |store, session| {
         let batch = FactBatch {
-            owner_epoch: OwnerEpoch::LOCAL,
             command: None,
             facts: vec![fact],
             turn: None,
@@ -558,7 +556,7 @@ fn a_held_message_survives_reopening_the_session() {
 
 /// 给 A 最新的会话写入一个压缩点（压缩提交的边界与摘要）：之后的冷读取里，压缩点之前的消息只供显示。
 fn compact_latest(sandbox: &Sandbox) {
-    use rust_cli_kernel_api::ids::{MessageId, OwnerEpoch};
+    use rust_cli_kernel_api::ids::MessageId;
     use rust_cli_kernel_api::message::{
         CompactBoundary, CompactTrigger, ContentBlock, Message, SystemMessage, UserMessage,
         UserOrigin,
@@ -583,7 +581,6 @@ fn compact_latest(sandbox: &Sandbox) {
         }),
     ];
     let batch = FactBatch {
-        owner_epoch: OwnerEpoch::LOCAL,
         command: None,
         facts: messages
             .into_iter()

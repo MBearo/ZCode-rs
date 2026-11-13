@@ -119,9 +119,9 @@ pub(crate) fn output_text(output: &ToolOutput) -> String {
 pub(crate) struct TextEnv {
     pub(crate) home: String,
     pub(crate) files: std::sync::Mutex<Vec<(String, String)>>,
-    /// `fetch_url` 的脚本：URL → 响应；记录收到的 URL。
+    /// `fetch_url` 的脚本：URL → 响应；记录收到的请求。
     pub(crate) pages: Vec<(String, rust_cli_kernel_api::env_web::FetchedUrl)>,
-    pub(crate) fetched: std::sync::Mutex<Vec<String>>,
+    pub(crate) fetched: std::sync::Mutex<Vec<rust_cli_kernel_api::env_web::FetchUrl>>,
 }
 
 impl TextEnv {
@@ -150,6 +150,13 @@ impl TextEnv {
     }
 
     pub(crate) fn fetched(&self) -> Vec<String> {
+        self.requests()
+            .into_iter()
+            .map(|request| request.url)
+            .collect()
+    }
+
+    pub(crate) fn requests(&self) -> Vec<rust_cli_kernel_api::env_web::FetchUrl> {
         self.fetched.lock_unpoisoned().clone()
     }
 }
@@ -233,10 +240,11 @@ impl Fetch for TextEnv {
         _workspace: &WorkspaceRef,
         request: rust_cli_kernel_api::env_web::FetchUrl,
     ) -> Result<rust_cli_kernel_api::env_web::FetchedUrl, rust_cli_kernel_api::env::EnvError> {
-        self.fetched.lock_unpoisoned().push(request.url.clone());
+        let url = request.url.clone();
+        self.fetched.lock_unpoisoned().push(request);
         self.pages
             .iter()
-            .find(|(url, _)| *url == request.url)
+            .find(|(page, _)| *page == url)
             .map(|(_, page)| page.clone())
             .ok_or_else(unsupported)
     }

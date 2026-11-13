@@ -97,7 +97,7 @@ async fn typed_slashes_search_the_transcript_including_folded_blocks() {
         "weighing the options",
         "decided: the options are clear",
     )]);
-    // 界面用固定时钟：收起的思考没有用时，一行只有 `Thought`（flow.rs 的同名修复）。
+    // 界面的时钟不走：思考的时长是 0，收拢行是 `Thought`（tui.md §8 界面的时钟）。
     let setup = Setup {
         ui_clock: Some(Arc::new(FixedClock(0))),
         ..rich()

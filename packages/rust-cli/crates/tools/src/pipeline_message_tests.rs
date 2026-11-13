@@ -36,6 +36,13 @@ fn loaded() -> Message {
 
 #[async_trait]
 impl Tool for Loader {
+    fn classifier_input(
+        &self,
+        _input: &serde_json::Value,
+    ) -> rust_cli_kernel_api::classifier::ClassifierInput {
+        rust_cli_kernel_api::classifier::ClassifierInput::Skip
+    }
+
     fn name(&self) -> &str {
         "Skill"
     }

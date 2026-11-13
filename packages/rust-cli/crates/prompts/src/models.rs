@@ -7,6 +7,10 @@
 //! 上下文窗口、媒体、WebSearch）只取 Node 的生效模型配置；卡片只留配置里没有的内容（身份段、请求
 //! 默认值、silent turn 提醒、任务工具）。`system_turns` 与 `context_window` 只在模型端口答不出能力时
 //! 作回退（[`mid_conversation_system`]、[`context_window`]）。
+//!
+//! 卡片的字段分四类（docs/specs/rust-cli/model-options.md §4.3）：身份与上限只取模型自己的卡片；请求参数（adaptive
+//! thinking、缺省 effort、每轮 effort）也只取模型自己的卡片（卡片路，[`card`]）；内核行为另由 [`behavior`] 给，GLM 借
+//! opus 的。
 
 use std::sync::OnceLock;
 
@@ -58,69 +62,110 @@ pub fn card(model: &str) -> Option<&'static ModelCard> {
     catalog().iter().find(|card| card.id == id)
 }
 
-/// 卡片的行为形状（工作线 F121，docs/specs/rust-cli/model.md §11.1）：决定请求形状的五项。身份（营销名、知识截止）与
-/// 上限（输出上限、窗口）不在这里——那两类只取模型自己的卡片（[`card`]）。
+/// 卡片的内核行为（docs/specs/rust-cli/model-options.md §4.3）：不进请求参数、只给内核规则用的几项。身份、上限与请求
+/// 参数不在这里——那三类只取模型自己的卡片（[`card`]）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Shape {
-    pub adaptive_thinking: bool,
-    pub default_effort: Option<&'static str>,
+pub struct Behavior {
+    /// 模型端口答不出能力时，对话中间的 system 的回退（[`mid_conversation_system`]）。
     pub system_turns: bool,
-    pub per_turn_effort: bool,
     pub silent_turn_reminder: bool,
 }
 
-/// 这个模型的行为形状：有卡片的模型用自己的卡片；GLM（`rust_cli_base::models::is_glm`）按 opus 处理，借
-/// `GLM_SHAPE_CARD` 那张卡片的形状（用户决定 2026-10-30，生产也生效）；别的模型没有。
-pub fn shape(model: &str) -> Option<Shape> {
+/// 这个模型的内核行为：有卡片的模型用自己的卡片；GLM（`rust_cli_base::models::is_glm`）按 opus 处理，借
+/// `GLM_SHAPE_CARD` 那张卡片的内核行为（用户决定 2026-10-30）；别的模型没有。有内核行为的模型任务工具缺省关
+/// （agents.md §7.1）。
+///
+/// 修改（MODEL-OPTIONS 的 MO-1，model.md §11.1）：以前叫 `Shape`，GLM 还借 adaptive thinking、缺省 effort 与每轮 effort；
+/// 用户 2026-11-09 定「glm 和 opus 模型的参数并不一样……这些都是动态」，请求参数改为只照配置，借的只剩这两项。
+pub fn behavior(model: &str) -> Option<Behavior> {
     let card = card(model).or_else(|| {
         rust_cli_base::models::is_glm(model)
             .then(|| card(rust_cli_base::models::GLM_SHAPE_CARD))
             .flatten()
     })?;
-    Some(Shape {
-        adaptive_thinking: card.adaptive_thinking,
-        default_effort: card.default_effort.as_deref(),
+    Some(Behavior {
         system_turns: card.system_turns,
-        per_turn_effort: card.per_turn_effort,
         silent_turn_reminder: card.silent_turn_reminder,
     })
 }
 
-/// 卡片认识的 effort 档位（`--effort` 的取值，cli-args.md §1.4）。
-pub const EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
-
-/// 主循环等请求里 `output_config.effort` 的值（修复线 F23，model.md §11）：有行为形状时是选择的档位，没有档位时是卡片的
-/// 缺省；没有形状时没有——推理字段只由配置的 option map 写（同 Node）。借形状的 GLM（F121）只认卡片的档位：目录给的
-/// 档位（`enabled` 等）不是 effort，用卡片的缺省。
+/// 主循环等请求里 `output_config.effort` 的值（修复线 F23，model.md §11）：模型有自己的卡片时是选择的档位，没有档位时是
+/// 卡片的缺省；没有卡片时没有——推理字段只由配置的 option map 写（同 Node，model-options.md §4.2 的配置路）。
 ///
 /// 修 bug：以前选择的档位优先、不看卡片，没有卡片的模型（例如 GLM-5.1 的 `enabled` 档位）也把档位写进
 /// `output_config.effort`，而它的 option map 只写 `thinking`，请求体留下 `"effort":"enabled"`。
+/// 修改（MO-1）：F121 时 GLM 借 opus 的卡片、只认卡片的 5 档，选 `enabled` 或 `disabled` 都写缺省 `medium`。
 pub fn card_effort(model: &str, reasoning: Option<&str>) -> Option<String> {
-    let shape = shape(model)?;
-    let own_card = card(model).is_some();
+    let card = card(model)?;
     reasoning
-        .filter(|level| own_card || EFFORT_LEVELS.contains(level))
-        .or(shape.default_effort)
+        .or(card.default_effort.as_deref())
         .map(str::to_owned)
 }
 
-/// 请求的输出上限的缺省（与上限）：有卡片的模型是卡片的值；借形状的 GLM 是目录的 `max_output_tokens`（`configured`，
-/// 工作线 F121：上限只按目录）；都没有时 None（调用方用没有卡片时的值）。
+/// 旁路请求（WebSearch、WebFetch 摘要、prompt hook、`/rename`）的档位（docs/specs/rust-cli/model-options.md §4.4、§12.2）：
+/// 模型有自己的卡片（卡片路）时是会话选的 `chosen`；否则（配置路）是 provider 的第一档（`offered` 是这个选择可选的档位，
+/// 同 Node `auxiliaryModelOptions` 的 `values[0]`），答不出时是 `chosen`。
+///
+/// 修改（MO-2，D5）：以前四处都用会话的档位，配置路上补丁按它求值；只有标题照 Node 取第一档。
+pub fn side_reasoning(
+    model: &str,
+    chosen: Option<&str>,
+    offered: Option<&[String]>,
+) -> Option<String> {
+    match offered {
+        Some(offered) if card(model).is_none() => offered.first().cloned(),
+        _ => chosen.map(str::to_owned),
+    }
+}
+
+/// 档位里表示「关思考」的写法（界面把这三个显示成「关」）。
+const THINKING_OFF_LEVELS: [&str; 3] = ["disabled", "none", "off"];
+
+/// 要关思考的旁路请求（自动模式的分类器，docs/specs/rust-cli/auto-classifier.md §15.6.3、model-options.md §12.4）的档位：provider
+/// 有「关」这一档时是它（补丁写 provider 自己的「关」），没有时是第一档（最接近关，同 [`side_reasoning`]），答不出时是 `chosen`。
+/// 卡片模型也一样：平台层的补丁在冲突时优先，请求里写的 `thinking: disabled` 关不掉它；显式覆盖的卡片路没有补丁，档位不进请求体。
+pub fn quiet_reasoning(chosen: Option<&str>, offered: Option<&[String]>) -> Option<String> {
+    let Some(offered) = offered else {
+        return chosen.map(str::to_owned);
+    };
+    offered
+        .iter()
+        .find(|level| {
+            THINKING_OFF_LEVELS
+                .iter()
+                .any(|off| level.eq_ignore_ascii_case(off))
+        })
+        .or_else(|| offered.first())
+        .cloned()
+}
+
+/// 卡片模型的选择没有档位时请求用的档位（docs/specs/rust-cli/model-options.md 待确认 6）：provider 有卡片的缺省 effort
+/// 这一档时是它，否则 None（补丁照平台层的规则取最后一档）。
+///
+/// 修 bug（D4）：选择没有档位（TUI 的 `auto`）时卡片写 `effort: medium`，补丁却按最后一档求值（卡片模型是 `max`），补丁优先，
+/// 实际发的是 `max`。“没有档位”在内核与平台层各解释了一次；现在由内核定下这一档，交给补丁。
+pub fn card_level(model: &str, offered: Option<&[String]>) -> Option<String> {
+    let default = card(model)?.default_effort.as_deref()?;
+    offered?.iter().find(|level| *level == default).cloned()
+}
+
+/// 请求的输出上限的缺省（与上限）：有卡片的模型是卡片的值；没有卡片的模型是目录的 `max_output_tokens`（`configured`，显式覆盖时
+/// 是内置规则）；都没有时 None（调用方用没有卡片时的值）。
+///
+/// 修改（MO-3，model-options.md 待确认 9）：以前只有 GLM 按目录（工作线 F121），别的没有卡片的模型用 32000 / 128000，与 Node
+/// 主循环的基线（配置的 max）不同。
 pub fn card_output_limit(model: &str, configured: Option<u64>) -> Option<u32> {
     match card(model) {
         Some(card) => Some(card.max_output_tokens),
-        None if rust_cli_base::models::is_glm(model) => {
-            configured.map(|limit| u32::try_from(limit).unwrap_or(u32::MAX))
-        }
-        None => None,
+        None => configured.map(|limit| u32::try_from(limit).unwrap_or(u32::MAX)),
     }
 }
 
 /// 模型是否接受对话中间的 `role: system` 消息：`configured` 是生效配置的 `supportsMidConversationSystem`
-/// （模型端口答得出时，唯一来源；GLM 由平台层设为真，F121）；答不出时（测试替身、没有配置）按行为形状的 `system_turns`
-/// 回退（model.md §11）。
+/// （模型端口答得出时，唯一来源，GLM 也一样，MO-1）；答不出时（测试替身、没有配置）按内核行为的 `system_turns` 回退
+/// （model.md §11）。
 pub fn mid_conversation_system(model: &str, configured: Option<bool>) -> bool {
-    configured.unwrap_or_else(|| shape(model).is_some_and(|shape| shape.system_turns))
+    configured.unwrap_or_else(|| behavior(model).is_some_and(|behavior| behavior.system_turns))
 }
 
 /// 没有卡片、配置也没给窗口时的上下文窗口（压缩的窗口与 ToolSearch 的自动门槛共用，docs/specs/rust-cli/compact.md §2）。

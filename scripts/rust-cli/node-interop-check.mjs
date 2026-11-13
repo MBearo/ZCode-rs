@@ -25,7 +25,7 @@
 //    `session.revert`）Node 能读、能续写。
 // 11. Node 的真实运行时（修复线 F12，`node-interop-runtime.mjs`）：bootstrap 的 `createZCodeApp` 跑真实回合、回退、
 //    文件回退与压缩，与真实的 `zcode -p` 和 `node_kernel`（`/compact`、`/rewind`、`/fork`、`--fork-session` 的 `Fork`）轮流写同一个会话，
-//    比模型请求里的历史、冷读取、消息结构、App 协议 schema 与两边的改动摘要。
+//    比模型请求里的历史、冷读取、消息结构、App 协议 schema 与两边的改动摘要（PROJ-FACTS 起含本工程回合记录里的文件改动）。
 // 12. 双进程并发写与迁移竞争（修复线 F12，`node-interop-race.mjs`）：不同会话、同一会话、锁与等待、迁移竞争。
 // 13. 会话的改名与删除（修复线 F29，`node-interop-manage.mjs`）：两边改名、软删除后另一边读到的标题、来源与列表一致，
 //    首条输入相同。
@@ -46,7 +46,8 @@
 // 19. 工具结果的位置键（工作线 F81，`node-interop-tool-order.mjs`，node-store.md §4.6）：Node 读得出带位置键的 tool part
 //    与续写时补的中断结果，过 App 的 strict schema；Node 续写之后 rust-cli 冷读取的顺序不变。
 // 20. 压缩前已加载的工具（工作线 F82，`node-interop-compact.mjs`，compact.md §3.5）：存在 `compaction` part 的
-//    `metadata.rustCli`，Node 读得出、strict 的 `compactBoundary` 不变、App 的 schema 通过，rust-cli 读回。
+//    `metadata.rustCli`，Node 读得出、strict 的 `compactBoundary` 不变、App 的 schema 通过，rust-cli 读回；Node 的 v4 冷读
+//    合成出压缩标记（重做线 EXP-DEFECTS-5：rust 照 Node 另写时间线记录，compact.md §6）。
 // 21. Node 写的被杀会话（工作线 F86、F88，`node-interop-node-killed.mjs`，node-store.md §4.6、session-lifecycle.md
 //    §6.3.2）：Node 写一个被杀的步骤（running、completed、pending 三个没有 rust-cli 标记的 tool part），真实的
 //    `zcode -p -r` 续写两轮，请求里有只在内存补的中断结果（Node 的文字，按声明顺序夹在 Node 写的结果中间）、两轮的前段
@@ -64,12 +65,42 @@
 // 25. MCP 服务器绑定到远端机器（R5，`node-interop-mcp-machines.mjs`，remote-exec.md §22.2）：绑定在 rust-cli 的旁路文件里，
 //    Node 读共用的配置文件没有诊断、服务器照常；对照：服务器里直接写 `machine` 时 Node 报 `config_mcp_server_invalid`
 //    并跳过它。
+// 28. Bash 的输出头部（PROJ-GAPS，`node-interop-output-head.mjs`，node-store.md §4.6 第 7 条）：rust-cli 写的 tool part 的
+//    `state.metadata.display` 与 Node 按同一份事实算出的相同，Node 的读法与 v4 的冷读合成读出它；Node 写的 Bash display rust-cli 读回。
+// 29. 工具调用的开工与结束（TOOL-TIME，`node-interop-tool-time.mjs`，node-store.md §4.6 第 4 条）：rust-cli 写的 tool part 的 `state.time`
+//    是计量的起止，Node 的 v4 冷读合成读出它；Node 写的 completed part 的 `state.time` rust-cli 冷读的 `tool_times` 读回。
+// 30. 上传的图片（ATTACHMENTS，`node-interop-upload.mjs`，node-store.md §4.4.1）：rust-cli 写的 Artifact（data URL 文字）Node 按 URI 读回，
+//    用户消息的 file part 是 Node 上传图片的写法，Node 的冷恢复读出同一张图、v4 的冷读合成给出这个 URI 的附件；rust-cli 读回同一个引用。
+// 31. 项目配置只读扩展声明（PROJECT-CONFIG，`node-interop-project-config.mjs`，config.md §1.1）：同一份项目文件写了 yolo、
+//    `allowedTools` 与存储位置，Node 的 `createConfig` 不用它们（`enabledPlugins` 照常），真实的 `zcode -p` 把会话写进 Node 解析出的
+//    缺省库、不建项目指定的存储根，Node 读到这个会话的模式是 build。
+// 32. 编辑重发（REWIND，`node-interop-rewind-edit.mjs`，session-lifecycle.md §10.53）：rust-cli 照 `ReplaceInput` 写的事实（回退游标与新输入两批带同一个
+//    命令 id），Node 的冷恢复与 rust-cli 的冷读取给出同一条活动分支，新输入的 user 行带编辑的命令。
+// 33. v5 的 fork（FORK-V5，`node-interop-fork-as.mjs`，session-lifecycle.md §10.57）：rust-cli 分到调用方给的 id、带一份计划的 fork，再用同一个 id
+//    分一次：第二次不写；Node 读出会话行与正好第一轮的历史、续写，rust-cli 读回；计划随 fork 进了新会话。
+// 35. v5 的侧聊（SIDECHAT-V5，`node-interop-fork-as.mjs`，session-lifecycle.md §10.58）：rust-cli 分出侧聊到调用方给的 id，再用同一个 id 分一次：
+//    第二次不写；Node 读出 selection_side_chat 的会话行、只给模型看的继承历史与侧聊边界、同一份历史，续写，rust-cli 读回。
+// 36. hooks 的预信任记录（HOST-PORT-V5，`node-interop-hook-trust.mjs`，config.md §4.2、§4.5）：两边对同一份项目配置算出同一个 bundle 与声明 digest；
+//    真实的 `zcode-rs hooks trust grant`（App 的 v5 `hooks.trustGrant` 是同一段代码）写的记录 Node 读成已信任，Node 写的 rust 读成已信任。
+// 37. 凭据的 `enc:v2`（CRED-V2，`node-interop-credentials.mjs`，platform.md §13）：系统凭据库换成同一个 JSON 文件（Node 注入
+//    `keyStore`，rust-cli 用 debug 构建的 `_ZCODE_ASSUME_KEYRING_FILE`）。App 用系统密钥写的登录 rust-cli 读得出、能用；rust-cli 写的
+//    项目位置 App 读得出；App 的旧 v1 登录 rust-cli 照 v1 读写、不迁移、不碰凭据库，App 之后读时迁移、读得出 rust-cli 写的 v1 值；rust-cli 先写时
+//    建密钥，Node 独立 CLI 读得出。
+// 39. 远程 MCP 服务器的 OAuth 令牌（MCP-OAUTH，`node-interop-mcp-oauth.mjs`，ext.md §3.12.4）：Node 的 `publishCanonicalCredentials` 写的令牌
+//    rust-cli 的 `zcode -p` 调 MCP 工具时带上；快过期时 rust-cli 在 Node 的刷新锁里刷新、按 Node 的键写回，Node 的 `loadCredentialPair`
+//    与运行期 `token()` 读出它（系统凭据库是同一个 JSON 文件）。
+// 38. 插件的配置值与敏感值（PLUG-P0，`node-interop-plugin-options.mjs`，ext.md §4.9）：Node 的 `savePluginOptions` 写用户级与项目层（敏感值进
+//    `plugin-secrets.json`），Node 的 `createConfig` + `withPluginSecrets` 与真实的 `zcode -p --plugin-dir` 交给插件 hook 的值相同。
+// 39. 插件存储（PLUG-P2，`node-interop-plugin-store.mjs`，plugin-store.md §14、§16）：真实的 `zcode-rs plugin …` 与 Node 的插件写（持同一把
+//    存储锁）互相加载、卸载、更新对方装的插件；两个进程并发安装不丢记录；一边持锁或暂存时被杀，另一边照样写；rust 刷新市场前收尾
+//    Node 提交之后崩溃留下的事务，Node 之后不回滚到旧清单。
 // 4. 界面语言（tui.md §7.1）：rust-cli 写 `~/.zcode/cli/config.json` 的 `ui.locale`（crates/platform/examples/
 //    ui_locale.rs），Node 的 `loadFileConfig` 读出同一个值、其余字段不变；Node 的 `updateUiLocaleInFileConfig`
 //    改写后 rust-cli 读出；同一份输入两边写出的文本逐字节相同。
 //
-// 用法：node scripts/rust-cli/node-interop-check.mjs [--node-root <装好依赖的检出>]
-// 没有装依赖的检出时给出提示并以 2 退出；比对失败以 1 退出。
+// 用法：HOME=<临时目录> CARGO_HOME=… RUSTUP_HOME=… node scripts/rust-cli/node-interop-check.mjs [--node-root <装好依赖的检出>]
+// HOME 是真实的家目录、或 `ZCODE_*` 的路径落在它里面时拒绝运行（node-store.md §6.1）；没有装依赖的检出时给出提示。两种都以 2 退出；
+// 比对失败以 1 退出。
 import { execFileSync } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -79,6 +110,7 @@ import { isDeepStrictEqual } from "node:util";
 import { checkCompat, checkProviderImport, checkStoragePaths } from "./node-interop-compat.mjs";
 import { checkCompactCarried } from "./node-interop-compact.mjs";
 import { checkFork } from "./node-interop-fork.mjs";
+import { checkRememberedRules } from "./node-interop-ruleset.mjs";
 import { checkMachines } from "./node-interop-machines.mjs";
 import { checkMcpMachines } from "./node-interop-mcp-machines.mjs";
 import { checkManage } from "./node-interop-manage.mjs";
@@ -86,6 +118,17 @@ import { checkForkAgent } from "./node-interop-fork-agent.mjs";
 import { checkRecords } from "./node-interop-records.mjs";
 import { checkSentinel } from "./node-interop-sentinel.mjs";
 import { checkToolOrder } from "./node-interop-tool-order.mjs";
+import { checkOutputHead } from "./node-interop-output-head.mjs";
+import { checkPluginOptions } from "./node-interop-plugin-options.mjs";
+import { checkMcpOAuth } from "./node-interop-mcp-oauth.mjs";
+import { checkPluginStore } from "./node-interop-plugin-store.mjs";
+import { checkProjectConfig } from "./node-interop-project-config.mjs";
+import { checkHookTrust } from "./node-interop-hook-trust.mjs";
+import { checkUpload } from "./node-interop-upload.mjs";
+import { checkRewindEdit } from "./node-interop-rewind-edit.mjs";
+import { checkSubagents } from "./node-interop-subagents.mjs";
+import { checkForkAs, checkSideChat } from "./node-interop-fork-as.mjs";
+import { checkToolTime } from "./node-interop-tool-time.mjs";
 import { nodeHistoryReader, rustText } from "./node-interop-history.mjs";
 import {
   checkDefaultModel,
@@ -96,14 +139,18 @@ import {
 import { checkInitialModel } from "./node-interop-model.mjs";
 import { checkRace } from "./node-interop-race.mjs";
 import { checkAppLogin } from "./node-interop-app-login.mjs";
+import { checkCredentials } from "./node-interop-credentials.mjs";
 import { checkDevice } from "./node-interop-device.mjs";
 import { checkHeaders } from "./node-interop-headers.mjs";
 import { checkModelIo } from "./node-interop-model-io.mjs";
 import { checkTeam } from "./node-interop-team.mjs";
 import { buildRuntimeBinaries, checkRuntime } from "./node-interop-runtime.mjs";
 import { checkUsage } from "./node-interop-usage.mjs";
+import { refuseRealHome } from "./node-interop-home.mjs";
 import { ensureTypeScript, importNode, nodeRootFromArgs, repoRoot } from "./node-root.mjs";
 
+// 最先：HOME 或 `ZCODE_*` 指向真实用户目录时什么都不做（node-store.md §6.1）
+refuseRealHome("node-interop");
 const { nodeRoot, args } = nodeRootFromArgs(process.argv.slice(2));
 ensureTypeScript(import.meta.filename, nodeRoot, args);
 
@@ -365,6 +412,7 @@ try {
         deny: [{ tool: "WebFetch" }, { tool: "Write" }],
       },
     );
+    await checkRememberedRules({ nodeRoot, store, rust, dir, written, projectID, expectEqual });
 
     // 项目的持久模式（config.md §2.2）：Node 读本工程写的值（acceptEdits → edit，dontAsk → build，guarded），本工程
     // 读 Node 写的值（guarded（修复线 F20 起不再读成 bypassPermissions），plan，Node 整份改写后不再有本工程的模式名）。
@@ -452,8 +500,16 @@ try {
     const compactions = (await store.messages({ sessionID: compactedID }))
       .flatMap((m) => m.parts)
       .filter((part) => part.type === "compaction");
-    expectEqual("one compaction part", compactions.length, 1);
-    const boundary = parseCompactBoundaryPayload(compactions[0].compactBoundary);
+    // 一次压缩两个 compaction part，同 Node：先是时间线记录上带 timelineStatus 的，再是摘要上带边界的（compact.md §6，
+    // 重做线 EXP-DEFECTS-5 起；以前只有摘要那一个）。
+    expectEqual(
+      "one compaction: its timeline record, then the boundary",
+      compactions.map((part) => (part.compactBoundary ? "boundary" : part.timelineStatus)),
+      ["completed", "boundary"],
+    );
+    const boundary = parseCompactBoundaryPayload(
+      compactions.find((part) => part.compactBoundary)?.compactBoundary,
+    );
     const compactedLoaded = rust("read", dir, compactedID);
     const first = compactedLoaded.messages[0];
     expectEqual(
@@ -772,6 +828,7 @@ try {
       nodeHistory,
       rustText,
       expectEqual,
+      written,
       node: { nodeRuntime, persistence, createMessageId, createPartId, createTurnId },
     };
     await checkToolOrder(continuing);
@@ -780,6 +837,20 @@ try {
     await checkRecords(continuing);
     // 第二十七段：fork 子代理的子会话（修复线 L-A，node-interop-fork-agent.mjs）。
     await checkForkAgent(continuing);
+    // 第二十八段：Bash 的输出头部（PROJ-GAPS，node-interop-output-head.mjs）。
+    await checkOutputHead(continuing);
+    // 第二十九段：工具调用的开工与结束（TOOL-TIME，node-interop-tool-time.mjs）。
+    await checkToolTime(continuing);
+    // 第三十段：上传的图片（ATTACHMENTS，node-interop-upload.mjs）。
+    await checkUpload(continuing);
+    // 第三十二段：编辑重发之后的活动分支（REWIND，node-interop-rewind-edit.mjs）。
+    await checkRewindEdit(continuing);
+    // 第三十三段：Node 写的子代理关联（SUBAGENT-ROWS，node-interop-subagents.mjs）。
+    await checkSubagents(continuing);
+    // 第三十四段：v5 的 fork（FORK-V5，node-interop-fork-as.mjs）。
+    await checkForkAs(continuing);
+    // 第三十五段：v5 的侧聊（SIDECHAT-V5，node-interop-fork-as.mjs）。
+    await checkSideChat(continuing);
   } finally {
     store.close();
   }
@@ -809,47 +880,36 @@ try {
     expectEqual,
     binaries: runtimeBinaries,
   });
+  // 第十四段起要 rust-cli 二进制的各段共用的参数（合入 HOST-PORT-V5 时文件到了行数上限，同形的参数收成一份）。
+  const withZcode = { nodeRoot, expectEqual, zcode: runtimeBinaries.zcode };
   // 第十二段：双进程并发写与迁移竞争。
   await checkRace({ nodeRoot, repoRoot, base: join(dir, "race"), expectEqual, example });
   // 第十四段：Team Plan 与 z.ai 登录（工作线 F47）。
-  const team = await checkTeam({
-    nodeRoot,
-    repoRoot,
-    base: join(dir, "team"),
-    expectEqual,
-    zcode: runtimeBinaries.zcode,
-    rust,
-  });
+  const team = await checkTeam({ ...withZcode, repoRoot, base: join(dir, "team"), rust });
   // 第十五段：个人套餐照 App 的登录（工作线 F50）。
-  const appLogin = await checkAppLogin({
-    nodeRoot,
+  const appLogin = await checkAppLogin({ ...withZcode, repoRoot, base: join(dir, "app-login") });
+  // 第三十七段：凭据的 enc:v2 与系统凭据库（CRED-V2）。
+  const credentials = await checkCredentials({
+    ...withZcode,
     repoRoot,
-    base: join(dir, "app-login"),
-    expectEqual,
-    zcode: runtimeBinaries.zcode,
+    base: join(dir, "credentials"),
   });
   // 第十六段：设备身份（工作线 F52）。
-  const device = await checkDevice({
-    nodeRoot,
-    base: join(dir, "device"),
-    expectEqual,
-    zcode: runtimeBinaries.zcode,
-  });
+  const device = await checkDevice({ ...withZcode, base: join(dir, "device") });
   // 第十七段：模型请求头（工作线 F64）。
-  const headers = await checkHeaders({
-    nodeRoot,
-    repoRoot,
-    base: join(dir, "headers"),
-    expectEqual,
-    zcode: runtimeBinaries.zcode,
-  });
+  const headers = await checkHeaders({ ...withZcode, repoRoot, base: join(dir, "headers") });
   // 第二十三段：模型轨迹（工作线 F91）。
-  const modelIo = await checkModelIo({
-    nodeRoot,
-    base: join(dir, "model-io"),
-    expectEqual,
-    zcode: runtimeBinaries.zcode,
-  });
+  const modelIo = await checkModelIo({ ...withZcode, base: join(dir, "model-io") });
+  // 第三十一段：项目配置只读扩展声明（PROJECT-CONFIG）。
+  await checkProjectConfig({ ...withZcode, base: join(dir, "project-config") });
+  // 第三十六段：hooks 的预信任记录两边互读（HOST-PORT-V5）。
+  await checkHookTrust({ ...withZcode, base: join(dir, "hook-trust") });
+  // 第三十八段：插件的配置值与敏感值（PLUG-P0）。
+  await checkPluginOptions({ ...withZcode, base: join(dir, "plugin-options") });
+  // 第三十九段：远程 MCP 服务器的 OAuth 令牌两边互用（MCP-OAUTH）。
+  const mcpOAuth = await checkMcpOAuth({ ...withZcode, base: join(dir, "mcp-oauth") });
+  // 第四十段：插件存储两边共写（PLUG-P2）。
+  await checkPluginStore({ ...withZcode, base: join(dir, "plugin-store") });
   if (failures.length) {
     console.error(`node-interop: ${failures.length} mismatch(es)\n${failures.join("\n")}`);
     process.exitCode = 1;
@@ -865,6 +925,7 @@ try {
         "new sessions (Node resolveInitialModelSelection); /mcp enable and disable write the enabled field Node reads; " +
         "Node reads a config whose MCP servers rust-cli binds to remote machines (in its own side file) without diagnostics; " +
         "a rust-cli fork from a user input keeps that turn and is read and continued by Node, and a Node fork is read by rust-cli; " +
+        "a v5 fork into a session id the caller names is written once, keeps the plan of its ExitPlanMode call and is read and continued by Node, and so is a v5 side chat, whose inherited history Node reads as model-only; " +
         "the usage rows rust-cli writes (the session title row under the Node name session_title, " +
         "outside turn_usage as Node's recordModelUsageFact and recordTurnUsageFact write it) match " +
         "Node's rows column by column and Node's usage " +
@@ -905,7 +966,19 @@ try {
         "including the reply text and the tool calls in Node's shape; " +
         "tool calls on a remote machine keep their machine field in the inputs Node reads and the App schema accepts, " +
         "the machine list reminder reaches Node's model context, and remote checkpoints are rust-cli entries Node " +
-        "does not see while rust-cli reads them back.",
+        "does not see while rust-cli reads them back; a project file's permission mode, allowed tools and " +
+        "storage settings are read by neither side (Node's createConfig and a real `zcode -p` that writes to Node's default db); " +
+        "both sides compute the same workspace hook digests, and a hook pretrust written by `zcode-rs hooks trust grant` (the code of the " +
+        "App's v5 hooks.trustGrant) is read as trusted by Node, and one written by Node by rust-cli; " +
+        "enc:v2 credentials round-trip through a shared fake system store: rust-cli uses an App login sealed with the system " +
+        `key and the App reads the location rust-cli sealed (${credentials.appReadsRustV2}), rust-cli keeps an old enc:v1 ` +
+        `App login v1 without the store (${credentials.rustKeepsV1}), and Node's standalone CLI reads a key rust-cli sealed first ` +
+        `(${credentials.nodeReadsRustKey}); remote MCP OAuth tokens are shared: rust-cli sends the token Node published ` +
+        `(${mcpOAuth.rustUsesNodeToken}), refreshes it under Node's lock and keys, and Node reads rust-cli's pair ` +
+        `(${mcpOAuth.nodeReadsRustPair}); ` +
+        "plugins installed by `zcode-rs plugin` load and uninstall in Node and Node's installs load and update in rust-cli, " +
+        "concurrent installs from both keep every record, either side recovers the storage lock and stages of the other " +
+        "killed mid-way, and rust-cli settles Node's dead marketplace transaction so Node does not roll back.",
     );
   }
 } finally {

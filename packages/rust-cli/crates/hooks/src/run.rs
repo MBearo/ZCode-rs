@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use rust_cli_kernel_api::clock::Ids;
+use rust_cli_kernel_api::clock::{Clock, Ids};
 use rust_cli_kernel_api::env::{OperationContext, Operations, Origin, WorkspaceRef};
 use rust_cli_kernel_api::hooks::{HookContext, HookEventName, HookHttp};
 use rust_cli_kernel_api::ids::SessionId;
@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 use crate::command::{self, CommandRun};
 use crate::config::HookCommand;
 use crate::http::{self, HttpPolicy};
+use crate::matcher::Selected;
 use crate::prompt::{self, PromptRun};
 use crate::result::{Executed, HookResult};
 
@@ -37,6 +38,8 @@ pub struct HookPorts {
     pub operations: Operations,
     /// 超过 10000 字符的 hook 输出落在这里（与工具结果同一个存储，hooks.md §4.5）。
     pub artifacts: Arc<dyn ArtifactStore>,
+    /// 每个 hook 开始与结束的时刻（运行事实，hooks.md §14.2）。
+    pub clock: Arc<dyn Clock>,
 }
 
 /// 一次事件的执行参数。
@@ -65,6 +68,7 @@ pub(crate) fn timeout_ms(hook: &HookCommand, default: u64) -> u64 {
 }
 
 fn operation(ports: &HookPorts, batch: &Batch<'_>) -> OperationContext {
+    // owner epoch 来自 hook 上下文（会话的租约 epoch；没有时是本机）。
     ports.operations.next(
         batch.workspace.environment.clone(),
         match &batch.context.run {
@@ -124,6 +128,8 @@ async fn execute(
                     session: batch.session.clone(),
                     run: batch.context.run.clone(),
                     agent: batch.context.agent.clone(),
+                    // 子代理里触发的 hook 属于启动它的顶层会话：经宿主取账号凭据的来源按它找会话（21-request-auth.md §14）
+                    root: batch.context.root.clone(),
                 },
                 default_model: default_model.as_ref(),
                 hook,
@@ -143,19 +149,41 @@ async fn execute(
     }
 }
 
-/// 并发执行，按完成顺序返回 `(在 hooks 里的位置, 结果)`。
+/// 一个 hook 跑过：在选出的 hook 里的位置、开始与结束的时刻（引擎的时钟）。
+pub(crate) struct Ran {
+    pub index: usize,
+    pub started_at: u64,
+    pub ended_at: u64,
+}
+
+/// 一个 hook 跑完：跑过的事实与原始结果。
+pub(crate) struct Done {
+    pub ran: Ran,
+    pub executed: Executed,
+}
+
+/// 并发执行，按完成顺序返回。
 pub(crate) async fn run_all(
     ports: &HookPorts,
     batch: &Batch<'_>,
-    hooks: &[HookCommand],
+    hooks: &[Selected],
     cancel: &CancellationToken,
-) -> Vec<(usize, Executed)> {
+) -> Vec<Done> {
     let mut running: FuturesUnordered<_> = hooks
         .iter()
         .enumerate()
-        .map(|(index, hook)| {
+        .map(|(index, selected)| {
             let cancel = cancel.clone();
-            async move { (index, execute(ports, batch, hook, cancel).await) }
+            async move {
+                let started_at = ports.clock.now_ms();
+                let executed = execute(ports, batch, &selected.hook, cancel).await;
+                let ran = Ran {
+                    index,
+                    started_at,
+                    ended_at: ports.clock.now_ms(),
+                };
+                Done { ran, executed }
+            }
         })
         .collect();
     let mut done = Vec::with_capacity(hooks.len());

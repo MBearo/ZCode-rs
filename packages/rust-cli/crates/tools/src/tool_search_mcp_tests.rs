@@ -18,7 +18,8 @@ use tokio::sync::{mpsc, watch};
 
 use super::*;
 use crate::test_more::{Ctx, output_text};
-use crate::tool_search::{ToolCatalog, ToolSearchTool};
+use crate::tool_search::ToolSearchTool;
+use rust_cli_kernel_api::run_tools::RunTools;
 
 #[test]
 fn queries_name_servers_by_prefix_and_by_word() {
@@ -123,6 +124,13 @@ struct Mcp(String, McpToolInfo);
 
 #[async_trait]
 impl Tool for Mcp {
+    fn classifier_input(
+        &self,
+        _input: &serde_json::Value,
+    ) -> rust_cli_kernel_api::classifier::ClassifierInput {
+        rust_cli_kernel_api::classifier::ClassifierInput::Skip
+    }
+
     fn name(&self) -> &str {
         &self.0
     }
@@ -175,24 +183,20 @@ impl rust_cli_kernel_api::testing::RegistryOverride for Registry {
 }
 
 struct Rig {
-    catalog: Arc<ToolCatalog>,
     registry: Arc<Registry>,
 }
 
 fn rig(pending: &[&str]) -> Rig {
-    let catalog = Arc::new(ToolCatalog::default());
     let states: Vec<(&str, McpServerState)> = pending
         .iter()
         .map(|name| (*name, McpServerState::Pending))
         .collect();
     let registry = Arc::new(Registry {
-        search: Arc::new(ToolSearchTool::new(catalog.clone())),
+        search: Arc::new(ToolSearchTool::new(Default::default())),
         late: Mutex::default(),
         mcp: Arc::new(Connections(watch::channel(view(&states)).0)),
     });
-    let shared: Arc<dyn ToolRegistry> = registry.clone();
-    catalog.bind(&shared);
-    Rig { catalog, registry }
+    Rig { registry }
 }
 
 /// 过 `after_ms` 后 `server` 连上，带来 `mcp__<server>__lookup`。
@@ -219,9 +223,20 @@ fn connect_after(rig: &Rig, server: &'static str, after_ms: u64) {
 }
 
 async fn search(rig: &Rig, query: &str) -> (String, u64) {
-    let tool = ToolSearchTool::new(rig.catalog.clone());
+    search_in_run(rig, query, &[]).await
+}
+
+/// 同 [`search`]，这次运行不许用 `disallowed`（每轮的禁用名单，session-lifecycle.md §10.15）：调用上下文里这次运行的工具是
+/// 注册表去掉它们。
+async fn search_in_run(rig: &Rig, query: &str, disallowed: &[&str]) -> (String, u64) {
+    let tool = ToolSearchTool::new(Default::default());
     let (progress, _) = mpsc::channel(1);
-    let context = Ctx::new(Arc::new(ScriptedInteractions::default())).build();
+    let disallowed: Vec<String> = disallowed.iter().map(|name| (*name).to_owned()).collect();
+    let registry: Arc<dyn ToolRegistry> = rig.registry.clone();
+    let context = ToolUseContext {
+        tools: Arc::new(RunTools::new(registry, &disallowed)),
+        ..Ctx::new(Arc::new(ScriptedInteractions::default())).build()
+    };
     let start = tokio::time::Instant::now();
     let output = tool
         .call(json!({"query": query}), context, progress)
@@ -273,6 +288,18 @@ async fn a_query_naming_a_server_that_is_not_connecting_does_not_wait() {
     let (text, waited) = search(&rig, "select:mcp__fast__lookup").await;
     assert_eq!(waited, 300);
     assert_eq!(text, "<ref:mcp__fast__lookup>");
+}
+
+/// 这次运行不许用的 MCP 工具：等它的服务器连上、重搜之后仍搜不到（重搜取的工具同样去掉名单里的）。
+#[tokio::test(start_paused = true)]
+async fn a_tool_the_run_disallows_stays_hidden_after_the_wait() {
+    let rig = rig(&["slow"]);
+    connect_after(&rig, "slow", 800);
+    let hidden = "mcp__slow__lookup";
+    assert_eq!(
+        search_in_run(&rig, &format!("select:{hidden}"), &[hidden]).await,
+        ("No matching deferred tools found".to_owned(), 800)
+    );
 }
 
 fn rig2() -> Rig {

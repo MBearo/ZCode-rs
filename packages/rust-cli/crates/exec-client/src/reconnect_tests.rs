@@ -1,7 +1,7 @@
 //! 断线与重连（remote-exec.md §18.5）：心跳判死、同一个调用 ID 补发、流按 `resume_after` 续上、执行器换了实例时有副作用
 //! 的调用以 Interrupted 结束、重连失败时以 Disconnected 结束。
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use rust_cli_exec_transport::fault::Faults;
@@ -322,6 +322,8 @@ async fn after_a_restart_with_the_same_ledger_mutations_are_resent() {
 struct Flaky {
     inner: std::sync::Arc<crate::test_support::FaultyConnector>,
     fails: std::sync::atomic::AtomicU32,
+    /// 之后的这么多次连接永远不返回（像中转收下连接、不回响应，评审 CR-01）。
+    hangs: std::sync::atomic::AtomicU32,
     reject: std::sync::Mutex<Option<String>>,
     connects: std::sync::atomic::AtomicU32,
 }
@@ -331,6 +333,7 @@ impl Flaky {
         std::sync::Arc::new(Self {
             inner,
             fails: std::sync::atomic::AtomicU32::new(0),
+            hangs: std::sync::atomic::AtomicU32::new(0),
             reject: std::sync::Mutex::new(None),
             connects: std::sync::atomic::AtomicU32::new(0),
         })
@@ -350,6 +353,15 @@ impl rust_cli_exec_transport::Connector for Flaky {
         self.connects.fetch_add(1, Ordering::SeqCst);
         if let Some(message) = self.reject.lock().unwrap().clone() {
             return Err(rust_cli_exec_transport::LinkError::Rejected(message));
+        }
+        if self
+            .hangs
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+        {
+            std::future::pending::<()>().await;
         }
         let failing = self
             .fails
@@ -607,4 +619,62 @@ async fn retrying_now_skips_the_rest_of_the_backoff() {
     .unwrap();
     assert_eq!(flaky.connects(), 2);
     client.close().await;
+}
+
+/// 修复（F142，评审 CR-01）：连接器的 `connect()` 永远不返回时（中转收下连接、不回响应头），第一次连接到截止时刻（三个
+/// 心跳间隔）报 `Connect`，不一直卡住。以前只有等 `welcome` 有期限，`connect()` 没有。
+#[tokio::test]
+async fn a_first_connect_that_hangs_ends_at_the_deadline() {
+    let (connector, _listener) = network_with(Vec::new());
+    let flaky = Flaky::new(connector);
+    flaky.hangs.store(1, std::sync::atomic::Ordering::SeqCst);
+    let started = Instant::now();
+    let error = tokio::time::timeout(
+        Duration::from_secs(10),
+        ExecClient::connect(flaky.clone(), reconnecting(50)),
+    )
+    .await
+    .expect("a connection attempt has a deadline")
+    .err()
+    .unwrap();
+    assert!(
+        matches!(&error, ClientError::Connect(text) if text.contains("could not be reached in time")),
+        "{error:?}"
+    );
+    assert!(started.elapsed() >= Duration::from_millis(150));
+}
+
+/// 修复（F142，评审 CR-01）：重连时一次挂住的尝试到截止时刻算失败，之后照常按退避连上；以前重连就停在这一次上，所有
+/// 调用都挂住。
+#[tokio::test]
+async fn a_reconnect_attempt_that_hangs_fails_at_the_deadline_and_reconnecting_goes_on() {
+    let (connector, listener) = network_with(Vec::new());
+    let switches = connector.clone();
+    let flaky = Flaky::new(connector);
+    let server = rust_cli_base::owned(async move {
+        let mut first = Peer::accept(&listener).await;
+        first.handshake("exec-1", Capabilities::ports()).await;
+        let mut second = Peer::accept(&listener).await;
+        second.handshake("exec-1", Capabilities::ports()).await;
+        let (again, _) = second.request().await;
+        second
+            .reply(again.call, Reply::Stat(None), &Body::empty())
+            .await;
+        while second.try_frame().await.is_some() {}
+        drop(first);
+    });
+    let client = ExecClient::connect(flaky.clone(), endless(1))
+        .await
+        .unwrap();
+    flaky.hangs.store(1, std::sync::atomic::Ordering::SeqCst);
+    switches.switch(0).cut();
+    let answer = tokio::time::timeout(Duration::from_secs(10), client.call(stat(), Body::empty()))
+        .await
+        .expect("reconnecting goes on after the hung attempt")
+        .unwrap();
+    assert_eq!(answer.result, ReplyResult::Ok(Reply::Stat(None)));
+    // 第一次连接 + 挂住的那一次 + 连上的那一次。
+    assert_eq!(flaky.connects(), 3);
+    client.close().await;
+    drop(server);
 }

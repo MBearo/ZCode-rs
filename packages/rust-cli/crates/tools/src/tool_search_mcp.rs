@@ -62,18 +62,17 @@ fn settled(view: &McpView, targets: &[String]) -> bool {
 }
 
 /// 搜不到时的重试：工具有新增或有 Pending 的服务器才做；新增时先在新的工具里搜；仍没有结果、有 Pending、
-/// 点名的服务器为空或在 Pending 时等，再取一次工具重新搜。`tools` 取当前的工具（按名字排序），`search` 在给出的
-/// 工具里搜，`text` 是用来找点名的文本。返回新找到的工具名。
+/// 点名的服务器为空或在 Pending 时等，再取一次工具重新搜。`tools` 取这次运行现在的工具（按名字排序），`search` 在给出的
+/// 工具里搜，`text` 是用来找点名的文本。返回新找到的工具名；等待中调用被取消时是 [`ToolError::Cancelled`]。
 pub(crate) async fn retry(
     mcp: &dyn McpConnections,
     before: &[Arc<dyn Tool>],
     text: &str,
-    tools: impl Fn() -> Result<Vec<Arc<dyn Tool>>, String>,
+    tools: impl Fn() -> Vec<Arc<dyn Tool>>,
     search: impl Fn(&[Arc<dyn Tool>]) -> Vec<String>,
     context: &ToolUseContext,
 ) -> Result<Vec<String>, ToolError> {
-    let failed = |message| ToolError::Failed { message };
-    let fresh = tools().map_err(failed)?;
+    let fresh = tools();
     let added = fresh
         .iter()
         .any(|tool| !before.iter().any(|old| old.name() == tool.name()));
@@ -97,7 +96,7 @@ pub(crate) async fn retry(
         _ = mcp.wait(WAIT_MS, &done) => {}
         () = context.cancel.cancelled() => return Err(ToolError::Cancelled),
     }
-    Ok(search(&tools().map_err(failed)?))
+    Ok(search(&tools()))
 }
 
 /// 没有结果时的补充句：此刻还有 Pending 的服务器时才有。

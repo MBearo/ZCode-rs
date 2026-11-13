@@ -7,7 +7,6 @@
 
 use std::sync::Arc;
 
-use rust_cli_kernel_api::abort::Abort;
 use rust_cli_kernel_api::ids::{AgentId, SessionId, ToolUseId};
 use rust_cli_kernel_api::message::UserOrigin;
 use rust_cli_kernel_api::orchestration::QueryError;
@@ -15,7 +14,7 @@ use rust_cli_prompts::agents as texts;
 
 use crate::Core;
 use crate::live::{AgentState, Agents, LiveAgent, Mail, Notice};
-use crate::report::{self, Ending, Report};
+use crate::report::{self, Ending, Report, StoppedBy};
 use crate::shell_notices::commands_of;
 use crate::signals::Hub;
 use crate::spawn::{self, Finished};
@@ -97,10 +96,7 @@ pub(crate) fn deliver(
             // 修正（2026-11-05）：被通知唤醒的续跑不属于派生它的那次 Agent 调用，之后的完成通知不带 `<tool-use-id>`
             // （agents.md §5）；以前这里留着它，第二次通知多一行。同 SendMessage 留下的消息续跑（`settle` 清掉它）。
             entry.tool_use = None;
-            entry.state = AgentState::Running {
-                abort: Abort::new(),
-                mailbox: Vec::new(),
-            };
+            entry.state = AgentState::running(Vec::new());
             Some(Wake {
                 agent: entry.clone(),
                 resume: Resume::Notices(vec![notice.envelope]),
@@ -152,7 +148,7 @@ pub(crate) async fn settle(core: &Core, id: &AgentId, finished: &Finished) -> Se
             };
         };
         let (aborted, leftover, mut stranded) = match &entry.state {
-            AgentState::Running { abort, mailbox } => {
+            AgentState::Running { stop, mailbox } => {
                 let mut notices = Vec::new();
                 let mut messages = Vec::new();
                 for mail in mailbox {
@@ -161,11 +157,11 @@ pub(crate) async fn settle(core: &Core, id: &AgentId, finished: &Finished) -> Se
                         Mail::Message(text) => messages.push(text.clone()),
                     }
                 }
-                (abort.is_aborted(), notices, messages)
+                (stop.is_stopped(), notices, messages)
             }
             AgentState::Parked { .. } | AgentState::Finished(_) => (false, Vec::new(), Vec::new()),
         };
-        let stopped = aborted || finished.ending == Ending::Killed;
+        let stopped = aborted || matches!(finished.ending, Ending::Killed(_));
         // 被中止时 SendMessage 留下的消息丢弃（停止时清掉发给它的排队命令）。
         if stopped {
             stranded.clear();
@@ -201,13 +197,10 @@ pub(crate) async fn settle(core: &Core, id: &AgentId, finished: &Finished) -> Se
                     }
                 } else {
                     // 停放的子代理有排着的通知就立即续跑（唤醒）。先换上新的运行状态再
-                    // 取快照：续跑用快照里的 Abort，TaskStop 中止的是条目里的同一个。
+                    // 取快照：续跑用快照里的停止句柄，TaskStop 中止的是条目里的同一个。
                     // 续跑不属于派生它的那次 Agent 调用，之后的通知不带 `<tool-use-id>`（同 `deliver`）。
                     slot.tool_use = None;
-                    slot.state = AgentState::Running {
-                        abort: Abort::new(),
-                        mailbox: Vec::new(),
-                    };
+                    slot.state = AgentState::running(Vec::new());
                     wakes.push(Wake {
                         agent: slot.clone(),
                         resume: Resume::Notices(
@@ -263,10 +256,7 @@ pub(crate) async fn settle(core: &Core, id: &AgentId, finished: &Finished) -> Se
             let first = stranded.remove(0);
             slot.background = true;
             slot.tool_use = None;
-            slot.state = AgentState::Running {
-                abort: Abort::new(),
-                mailbox: stranded.into_iter().map(Mail::Message).collect(),
-            };
+            slot.state = AgentState::running(stranded.into_iter().map(Mail::Message).collect());
             wakes.push(Wake {
                 agent: slot.clone(),
                 resume: Resume::Message(first),
@@ -318,17 +308,18 @@ pub(crate) async fn release(core: &Core, id: &AgentId) -> Vec<Wake> {
     })
 }
 
-/// TaskStop 停放的子代理（§5.1 第 7 条）：结束，通知带最后的报告与用量（`killedBy` 缺省
-/// `user`）。不是停放状态时返回 None。
-pub(crate) fn stop_parked(core: &Core, id: &AgentId) -> Option<Vec<Wake>> {
+/// 停停放的子代理（§5.1 第 7 条）：结束，通知带最后的报告与用量，摘要按停止者（`by`，由停止命令进来的地方给）。不是停放状态时
+/// 返回 None。
+pub(crate) fn stop_parked(core: &Core, id: &AgentId, by: StoppedBy) -> Option<Vec<Wake>> {
     core.live.with(|agents| {
         let entry = agents.get(id).cloned()?;
         let AgentState::Parked { report, .. } = &entry.state else {
             return None;
         };
-        let notice = notice_of(&entry, Ending::KilledParked, report, None, false);
+        let ending = Ending::KilledParked(by);
+        let notice = notice_of(&entry, ending, report, None, false);
         if let Some(slot) = agents.get_mut(id) {
-            slot.state = AgentState::Finished(Ending::KilledParked);
+            slot.state = AgentState::Finished(ending);
         }
         Some(
             deliver(agents, &core.hub, entry.owner.as_ref(), &entry.root, notice)

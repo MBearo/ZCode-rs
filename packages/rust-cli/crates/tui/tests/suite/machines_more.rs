@@ -77,7 +77,7 @@ async fn the_first_connection_shows_the_upload_and_the_handshake() {
             control.set("dev-a", MachineStatus::Ready);
             // 连上了：离开坞，写进状态栏（Puffin `machine_rows::where_`）。
             ui.wait("dev-a to leave the dock", |s| {
-                !s.contains("○ dev-a") && s.contains("·  @dev-a")
+                !s.contains("○ dev-a") && s.contains(" · @dev-a")
             })
             .await;
         },

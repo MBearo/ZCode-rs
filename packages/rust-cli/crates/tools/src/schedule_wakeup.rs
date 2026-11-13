@@ -5,6 +5,7 @@
 //! 取自 `prompts/tools/ScheduleWakeup.json`。
 
 use async_trait::async_trait;
+use rust_cli_kernel_api::classifier::ClassifierInput;
 use rust_cli_kernel_api::permission::{PermissionDecision, PermissionMode};
 use rust_cli_kernel_api::tool::{
     PromptContext, Tool, ToolError, ToolOutput, ToolProgress, ToolUseContext,
@@ -57,6 +58,10 @@ fn failed(message: &str) -> ToolError {
 
 #[async_trait]
 impl Tool for ScheduleWakeupTool {
+    fn classifier_input(&self, input: &Value) -> ClassifierInput {
+        crate::classifier_input::schedule_wakeup(input)
+    }
+
     fn name(&self) -> &str {
         NAME
     }

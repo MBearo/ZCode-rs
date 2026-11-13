@@ -80,13 +80,13 @@ async fn plan_is_a_switch_next_to_the_mode() {
         ui.wait_for("Plan · Ask before changes").await;
         // 再一次 `/plan` 关掉，权限模式留着。
         ui.submit("/plan");
-        // 关掉时状态栏不再写 `Plan · `，输入框上方说模式的一句（照 Puffin `mode_line`）。
+        // 关掉时状态栏不再写 `Plan · `；输入框上方不说模式的一句（2026-11-12 起，tui-display.md §4.3）。
         let screen = ui
             .wait("plan off", |s| {
                 s.contains("Ask before changes ⇧⇥") && !s.contains("Plan ·")
             })
             .await;
-        assert!(screen.contains("Plan mode is off."), "{screen}");
+        assert!(!screen.contains("Plan mode is off."), "{screen}");
     })
     .await;
     // 中文的 footer。

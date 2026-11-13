@@ -19,6 +19,8 @@ rust-cli-base.workspace = true
 serde_json.workspace = true
 # 本机存储的异步文件 IO（README §4 的 tokio 特性表）。
 tokio = { workspace = true, features = ["fs"] }
+# 等锁与复制目录树中途放弃（插件管理的取消，plugin-store.md §4、§12）。
+tokio-util.workspace = true
 
 # 目录锁的 owner 存活判断（Node `process.kill(pid, 0)`）。
 [target.'cfg(unix)'.dependencies]

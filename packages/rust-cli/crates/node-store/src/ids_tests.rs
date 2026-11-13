@@ -2,6 +2,7 @@
 use std::sync::Mutex;
 
 use rust_cli_kernel_api::testing::FixedClock;
+use rust_cli_node_records::ids::{message_time, part_id, slugify};
 
 use super::*;
 
@@ -74,7 +75,23 @@ fn every_id_comes_from_the_one_injected_source() {
     assert_eq!(ids.session().as_str(), "sess_u1");
     assert_eq!(ids.message().as_str(), "msg_mgj6k3cw_u2");
     assert_eq!(ids.turn().as_str(), "turn_u3");
-    assert_eq!(ids.command().as_str(), "u4");
+    // 命令 id 是 UUIDv7（§10.2，K-A3）：随机位取自这个来源的一个值（u4），之后的序号不变。
+    let command = uuid::Uuid::parse_str(ids.command().as_str()).unwrap();
+    assert_eq!(command.get_version_num(), 7);
     assert_eq!(ids.generation().as_str(), "u5");
     assert_eq!(part_id(ids.now_ms(), &ids.uuid()), "part_mgj6k3cw_u6");
+}
+
+/// K-A3（session-lifecycle.md §10.2）：命令 id 是 UUIDv7，时间位是注入的时钟（以前是 v4）。
+#[test]
+fn command_ids_are_uuid_v7_on_the_injected_clock() {
+    let ids = NodeIds::new(Arc::new(FixedClock(NOW_MS)));
+    let first = uuid::Uuid::parse_str(ids.command().as_str()).unwrap();
+    let second = uuid::Uuid::parse_str(ids.command().as_str()).unwrap();
+    assert_ne!(first, second);
+    for id in [first, second] {
+        assert_eq!(id.get_version_num(), 7, "{id}");
+        let (seconds, nanos) = id.get_timestamp().unwrap().to_unix();
+        assert_eq!(seconds * 1_000 + u64::from(nanos) / 1_000_000, NOW_MS);
+    }
 }

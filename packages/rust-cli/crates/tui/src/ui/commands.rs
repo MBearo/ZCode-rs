@@ -73,7 +73,8 @@ fn manage(manage: Manage) -> Option<Action> {
 // 说明同 Puffin 的 host）在前，然后是 TUI 自己的命令，最后是内核给出的其余 skill。旧界面才有的命令（`/cd`、`/fork`、
 // `/locale`、`/logout`、`/tasks`、`/diff`、`/btw`）照 Puffin 的写法写说明，排在 Puffin 的命令之后（Puffin 把用户的
 // 命令接在自己的命令之后，同一个位置；tui.md §6）。`init` 不在这张表里：它是内核的 skill，命令架把它排在 `compact` 之后
-// （`composer_popup.rs`）。别名里 Puffin 的七个（`compress`、`target`、`context`、`status`、`clear`、`effort`、`quit`）之外是
+// （`composer_popup.rs`）。别名里 Puffin 的五个（`compress`、`target`、`clear`、`effort`、`quit`；它的 `context`、`status` 两个
+// 2026-11-12 起是自己的命令）之外是
 // 旧界面原有的，另有 Node CLI 的 `language`（tui.md §7.1）与 L28 的 `cost`、`variant`（tui-display.md §4.4）。
 pub const COMMANDS: &[Command] = &[
     Command {
@@ -291,15 +292,9 @@ pub const COMMANDS: &[Command] = &[
         hint: None,
         aliases: &["cost"],
         words: false,
-        // 照 Puffin：`/usage` 是计划的卡（usage_plans.rs）；`/usage all` 直接打开详情页之后多出的「This computer」页
-        // （会话的 API 时长与本机的活动统计，旧界面的能力，usage_local.rs，tui-kit.md §4.3）。
-        run: Some(|app, call| {
-            if call.args.eq_ignore_ascii_case("all") {
-                manage(Manage::Usage)
-            } else {
-                app.open_plan_usage()
-            }
-        }),
+        // 照 Puffin：`/usage` 是计划的卡（usage_plans.rs）。2026-11-12 起（用户决定：usage 是 GLM 的用量，stats 是本地的记录）
+        // `/usage all` 同 `/usage`；以前它打开「This computer」页，那一页搬到设置的 Stats 段（`/stats`）。
+        run: Some(|app, _| app.open_plan_usage()),
     },
     Command {
         name: "login",
@@ -310,30 +305,41 @@ pub const COMMANDS: &[Command] = &[
         words: true,
         run: Some(|app, call| app.login_command(call.args)),
     },
+    // `/status`、`/context`、`/stats` 是三样东西、互不是别名（用户决定 2026-11-12，tui-panels.md §4）：都打开设置页的段（同
+    // `/permissions`、`/mcp`）。以前 `/context`、`/status` 是 `/stats` 的别名，打开板上的数字卡与统计的页，内容混在一起。
+    Command {
+        name: "status",
+        en: "See this session's model, mode, folder and connections.",
+        zh: "查看这个会话的模型、模式、目录与连接。",
+        hint: None,
+        aliases: &[],
+        words: false,
+        run: Some(|app, _| app.settings_open("status")),
+    },
+    Command {
+        name: "context",
+        en: "See what fills the context window. /context all opens the details.",
+        zh: "查看上下文窗口里有什么。/context all 打开明细。",
+        hint: None,
+        aliases: &[],
+        words: false,
+        // `/context all` 直接进 Details（展开明细）。
+        run: Some(|app, call| {
+            let read = app.settings_open("context");
+            if call.args.eq_ignore_ascii_case("all") {
+                app.settings_details();
+            }
+            read
+        }),
+    },
     Command {
         name: "stats",
-        en: "See this session's context, cache, speed and tokens.",
-        zh: "查看这个会话的上下文、缓存、速度与 token。",
+        en: "See your activity on this computer.",
+        zh: "查看这台电脑上的使用统计。",
         hint: None,
-        aliases: &["context", "status"],
+        aliases: &[],
         words: false,
-        // 草稿清空，数字的卡在板上（Puffin，cards.rs）；卡上 ⏎ 是页的 Context 标签，⇥ 是 Session 标签。`/stats all`
-        // （`/context all`）打开卡并直接打开 Context，`/status` 打开卡并直接打开 Session（Puffin 没有，tui-panels.md §4.1）。
-        // 都要上下文的计数；Session 另要它的事实（session_page.rs），runner 在问计数之后按页问。
-        run: Some(|app, call| {
-            let count = app.open_stats();
-            let tab = if call.typed.eq_ignore_ascii_case("status") {
-                Some(super::stats_page::Tab::Session)
-            } else if call.args.eq_ignore_ascii_case("all") {
-                Some(super::stats_page::Tab::Context)
-            } else {
-                None
-            };
-            if let Some(tab) = tab {
-                let _ = app.open_stats_page(tab);
-            }
-            Some(count)
-        }),
+        run: Some(|app, _| app.settings_open("stats")),
     },
     Command {
         name: "autocompact",
@@ -394,6 +400,16 @@ pub const COMMANDS: &[Command] = &[
         words: true,
         run: Some(|app, call| app.cd_command(call.args)),
     },
+    // 会话的附加工作目录（session-dirs.md §5）。
+    Command {
+        name: rust_cli_kernel_api::working_dirs::COMMAND,
+        en: "Add a new working directory.",
+        zh: "给这个会话加一个工作目录。",
+        hint: Some("path"),
+        aliases: &[],
+        words: true,
+        run: Some(|app, call| app.add_dir_command(call.args)),
+    },
     Command {
         name: "fork",
         en: "Start a new session from one of your messages.",
@@ -451,14 +467,13 @@ pub const COMMANDS: &[Command] = &[
     },
 ];
 
-/// 命令架上打出开头时也列出所指命令的别名：照 Puffin，只有它的七个（`shelf::matches`）。旧界面原有的别名（`help`、`undo`、
+/// 命令架上打出开头时也列出所指命令的别名：照 Puffin，只有它的五个（`shelf::matches`；`context`、`status` 2026-11-12 起是自己的
+/// 命令）。旧界面原有的别名（`help`、`undo`、
 /// `cost`、`bashes` …）不上架：以前打 `/u` 时 `/rewind` 也上架（经 `undo`），Puffin 只有 `/usage`（twin `usage-page`）；
 /// 它们打全了照样能用。
 pub const SHELF_ALIASES: &[(&str, &str)] = &[
     ("compress", "compact"),
     ("target", "goal"),
-    ("context", "stats"),
-    ("status", "stats"),
     ("clear", "new"),
     ("effort", "model"),
     ("quit", "exit"),
@@ -537,7 +552,8 @@ mod tests {
         assert_eq!(names("exit"), ["exit"]);
         // 别名的开头列出它所指的命令，次序照表。
         assert_eq!(names("cl"), ["new"]);
-        assert_eq!(names("st"), ["stats"]);
+        // `/status` 与 `/stats` 是两条命令（tui-panels.md §4），次序照表。
+        assert_eq!(names("st"), ["status", "stats"]);
         assert!(names("mdl").is_empty());
         assert_eq!(
             names(""),
@@ -559,8 +575,10 @@ mod tests {
         assert_eq!(find("reset").map(|c| c.name), Some("new"));
         assert_eq!(find("quit").map(|c| c.name), Some("exit"));
         assert_eq!(find("effort").map(|c| c.name), Some("model"));
-        assert_eq!(find("status").map(|c| c.name), Some("stats"));
-        assert_eq!(find("context").map(|c| c.name), Some("stats"));
+        // 三条命令互不是别名（tui-panels.md §4）。
+        assert_eq!(find("status").map(|c| c.name), Some("status"));
+        assert_eq!(find("context").map(|c| c.name), Some("context"));
+        assert_eq!(find("stats").map(|c| c.aliases), Some(&[][..]));
         assert_eq!(
             find("new").map(|c| c.aliases),
             Some(&["clear", "reset"][..])

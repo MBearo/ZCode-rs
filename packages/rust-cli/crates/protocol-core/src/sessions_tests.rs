@@ -32,7 +32,9 @@ impl rust_cli_kernel_api::testing::HandleOverride for FakeHandle {
     }
 
     async fn send(&self, _command: CommandEnvelope) -> Ack {
-        Ack::Duplicate
+        Ack::Accepted {
+            result: rust_cli_kernel_api::session_api::CommandResult::Done,
+        }
     }
 
     fn subscribe(&self, after: Option<u64>) -> BoxStream<'static, SequencedEvent> {
@@ -155,18 +157,26 @@ async fn events_after_the_view_reach_the_sink_once_even_when_the_stream_restarts
         opens: StdMutex::new(0),
     });
     let scope = TaskScope::root("test", |_| {});
-    let bridge =
-        SessionBridge::<Recorder>::new(kernel.clone(), scope.spawner(), Duration::from_millis(30));
+    let bridge = SessionBridge::<Recorder>::new(scope.spawner(), Duration::from_millis(30));
     let id = SessionId::new("s1");
     // 视图不可用时打开失败（FakeHandle 的 view 返回 Unsupported）：用一个给出视图的包装。
-    assert!(bridge.open(&id, |_, _| Recorder::default()).await.is_err());
-    let bridge = SessionBridge::<Recorder>::new(
-        Arc::new(ViewKernel(kernel.clone())),
-        scope.spawner(),
-        Duration::from_millis(30),
+    let plain: Arc<dyn Kernel> = kernel.clone();
+    assert!(
+        bridge
+            .open(&plain, &id, |_, _| Recorder::default())
+            .await
+            .is_err()
     );
-    let first = bridge.open(&id, |_, _| Recorder::default()).await.unwrap();
-    let again = bridge.open(&id, |_, _| Recorder::default()).await.unwrap();
+    let bridge = SessionBridge::<Recorder>::new(scope.spawner(), Duration::from_millis(30));
+    let viewing: Arc<dyn Kernel> = Arc::new(ViewKernel(kernel.clone()));
+    let first = bridge
+        .open(&viewing, &id, |_, _| Recorder::default())
+        .await
+        .unwrap();
+    let again = bridge
+        .open(&viewing, &id, |_, _| Recorder::default())
+        .await
+        .unwrap();
     assert!(Arc::ptr_eq(&first.sink, &again.sink));
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(*first.sink.seqs.lock().unwrap(), vec![2, 3, 4, 5]);

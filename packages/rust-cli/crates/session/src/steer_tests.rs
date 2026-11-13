@@ -7,8 +7,9 @@ fn steer(id: &str, text: &str) -> CommandEnvelope {
         id: CommandId::new(id),
         command: Command::Submit {
             text: text.to_owned(),
-            attachments: Vec::new(),
+            extras: Default::default(),
             delivery: Delivery::Steer,
+            target: None,
         },
     }
 }
@@ -155,7 +156,8 @@ mod user_prompt_submit {
         let notice = seen
             .iter()
             .position(|event| {
-                matches!(event, KernelEvent::SystemNotice { level, text }
+                // 插话被拦下的提示没有种类（正文是 hook 的说明，前端显示原文，query.md §4.2）
+                matches!(event, KernelEvent::SystemNotice { level, text, kind: None }
                     if *level == rust_cli_kernel_api::session_api::NoticeLevel::Warning && text == warning)
             })
             .expect("a warning for the blocked steer");

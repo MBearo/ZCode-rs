@@ -106,6 +106,14 @@ impl ToolRegistry for PolicyFiltered {
     fn mcp(&self) -> Option<Arc<dyn McpConnections>> {
         self.inner.mcp()
     }
+
+    /// 里面的注册表的视图，按同一份规则快照过滤（工作线 F145）。
+    fn view(self: Arc<Self>, root: &SessionId) -> Arc<dyn ToolRegistry> {
+        Arc::new(Self {
+            inner: self.inner.clone().view(root),
+            gate: self.gate.clone(),
+        })
+    }
 }
 
 #[cfg(test)]

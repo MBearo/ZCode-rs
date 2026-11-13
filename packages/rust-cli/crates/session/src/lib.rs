@@ -17,17 +17,27 @@ mod commit;
 mod compact;
 mod cron;
 mod detached;
+mod dirs;
+#[cfg(test)]
+mod durable_input_tests;
+mod durable_inputs;
 mod duration;
 mod fork;
+mod fork_dirs;
 mod fork_input;
+mod gate;
 mod goal;
+mod hook_rows;
 mod hooks;
 mod inbox;
 mod input;
 #[cfg(test)]
 mod input_tests;
+#[cfg(test)]
+mod input_upload_tests;
 mod lane;
 mod launch;
+mod ledger;
 mod local_record;
 mod log;
 mod loop_fold;
@@ -36,21 +46,29 @@ mod loop_tick;
 mod metering_tests;
 mod mode;
 mod monitors;
+mod note;
 mod notices;
 mod peer_receipts;
 mod peer_restore;
 mod peers;
+mod permission_updates;
+mod prompt_pin;
+mod queue_edit;
 mod rename;
 mod rename_text;
+mod replace;
+mod replace_works;
 mod resume;
 mod resume_sentinel;
 mod rewind;
 mod rewind_machines;
 mod rewind_plan;
-mod rules;
+mod rewind_preview;
+mod side_chat;
 mod sink;
 mod slash;
 mod steering;
+mod subagent_rows;
 mod tasks;
 #[cfg(test)]
 mod test_support;
@@ -58,7 +76,10 @@ mod title;
 mod title_model;
 mod title_parse;
 mod turn;
+mod turn_files;
+mod view;
 mod watched;
+mod works;
 mod workspace;
 
 use std::sync::{Arc, Mutex};
@@ -72,20 +93,26 @@ use rust_cli_kernel_api::env::Operations;
 use rust_cli_kernel_api::ids::SessionId;
 use rust_cli_kernel_api::message::Message;
 use rust_cli_kernel_api::model::{ModelPort, ModelSelection};
-use rust_cli_kernel_api::orchestration::{Compactor, HookRunner, QueryRunner};
+use rust_cli_kernel_api::orchestration::{Compactor, HookRunner, QueryRunner, ToolRegistry};
 use rust_cli_kernel_api::session_api::{
     Ack, CommandEnvelope, EndReason, KernelError, KernelEvent, RewindOption, SequencedEvent,
     SessionHandle, SessionView, StartSource,
 };
 use rust_cli_kernel_api::store::{ArtifactStore, SessionMeta, SessionStore, WorkspaceCheckpoint};
+
+pub use prompt_pin::PromptPin;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::actor::{Actor, Request};
 pub use crate::detached::DetachedAsks;
+pub use crate::fork_dirs::{ForkDirectories, Inherited};
 use crate::log::EventLog;
 pub use crate::peers::PeerDeps;
+pub use crate::rewind::reverted_prompts;
+pub use crate::rewind_preview::rewind_preview;
 pub use crate::title_model::TitleModel;
+pub use crate::turn_files::turn_file_diffs;
 
 /// 命令队列的缓冲；满了时发送方等待。
 const REQUESTS: usize = 64;
@@ -94,6 +121,10 @@ const REQUESTS: usize = 64;
 #[derive(Clone)]
 pub struct SessionDeps {
     pub store: Arc<dyn SessionStore>,
+    /// 输入账本（pg-store.md §4）：接纳、取消与重开后的待处理输入都经它；没有持久账本的入口注入 `NoJournal`。
+    pub journal: Arc<dyn rust_cli_kernel_api::input_journal::InputJournal>,
+    /// 随部署形态变的行为（恢复时怎样启动、bash 输入何时提交）：组装根算好，这里只读。
+    pub policy: rust_cli_kernel_api::session_policy::SessionPolicy,
     pub ids: Arc<dyn Ids>,
     pub runner: Arc<dyn QueryRunner>,
     /// 手动压缩（`Command::Compact`，docs/specs/rust-cli/compact.md §4.2）。
@@ -103,6 +134,9 @@ pub struct SessionDeps {
     /// 远端机器上的后台通知、Monitor、代码回退与会话关闭经它找到那台机器。工作线 F131：以前另存一份主 env 与 controller
     /// 的服务，与注册表给的是同一份。
     pub machines: Arc<dyn rust_cli_kernel_api::env_registry::EnvironmentRegistry>,
+    /// 主线程的工具注册表：斜杠命令、`@` 提及与 bash 模式的工具上下文带它在这个会话的视图（`ToolUseContext::tools`，
+    /// 没有禁用名单，tools-more.md §3.5）。
+    pub tools: Arc<dyn ToolRegistry>,
     /// 每次提问最多几轮（`--max-turns`）。
     pub max_turns: Option<u32>,
     /// 子代理的信号：后台子代理的终态通知、任务清单变化（docs/specs/rust-cli/agents.md §5）。
@@ -139,12 +173,23 @@ pub struct SessionDeps {
     pub peers: PeerDeps,
     /// 父会话关闭之后旧会话的询问入口（进程级，agents.md §4.1.2，工作线 F72）；没有时那些询问按会话已关闭失败。
     pub detached: Option<Arc<DetachedAsks>>,
+    /// 回合被停止或失败之后扣住排队的输入（session-lifecycle.md §10.6）：v5 前端打开，TUI 与 `-p` 关着。
+    pub hold_queue: bool,
+    /// fork 出的会话继承的附加工作目录（docs/specs/rust-cli/session-dirs.md §12.5）：fork 写进存储之后记下父会话的，组装方冷加载子会话时
+    /// 取走。一个内核一份。
+    pub forks: Arc<ForkDirectories>,
+    /// 前端层（docs/specs/rust-cli/context.md §15.5）：一条输入带的引用与页面状态给模型的写法。没有时（测试、嵌入）这两种材料
+    /// 不给模型。
+    pub frontend_prompt: Option<Arc<dyn rust_cli_kernel_api::frontend_prompt::FrontendPrompt>>,
 }
 
 /// 会话关闭的收尾（docs/specs/rust-cli/session-lifecycle.md §3.3、§3.3.1）：每个会话的关闭任务各调用一次。
 pub trait Released: Send + Sync {
     /// 关闭任务的第一步（早于 SessionEnd）：组装方把会话表里的条目标成“关闭中”，之后打开同一个会话的调用等关闭走完。
     fn closing(&self, _session: &SessionId) {}
+
+    /// 空闲时关闭（`SessionHandle::close_idle`，spec §3.3.2）判出不空闲：组装方把「关闭中」的条目换回打开着，等它的打开拿到原句柄。
+    fn kept(&self, _session: &SessionId) {}
 
     /// 关闭任务的最后一步（actor 退出、执行环境与定时任务释放之后）：组装方（runtime）清掉各能力按会话保存的表，
     /// 最后把会话移出会话表、释放它的任务作用域。
@@ -160,6 +205,7 @@ impl Released for NothingToRelease {
 
 /// 打开会话时的状态（新建或冷加载）。
 pub struct SessionState {
+    pub pending_inputs: Vec<rust_cli_kernel_api::input_journal::JournalInput>,
     pub meta: SessionMeta,
     pub messages: Vec<Message>,
     /// 只供显示的、最后一个压缩点之前的消息（冷加载的 `LoadedSession.earlier`，工作线 F102）；新建的会话为空。
@@ -176,6 +222,33 @@ pub struct SessionState {
     /// 当前轮以错误结束（冷加载的 `LoadedSession.last_turn_failed`）：续写时不补 assistant（session-lifecycle.md
     /// §6.3.1）。
     pub last_turn_failed: bool,
+    /// 回合记录（冷加载的 `LoadedSession.turns`，session-lifecycle.md §10.1）；新建的会话为空。
+    pub turns: Vec<rust_cli_kernel_api::store::TurnRecord>,
+    /// 输入记录（冷加载的 `LoadedSession.inputs`，§10.14）；新建的会话为空。
+    pub inputs: Vec<rust_cli_kernel_api::input_extras::InputRecord>,
+    /// 效果记录：输入的消息与它的命令（冷加载的 `LoadedSession.sources`，§10.3、§10.31）：其中的命令进命令账本（§10.33）；
+    /// 新建的会话为空。
+    pub sources: Vec<rust_cli_kernel_api::store::InputSource>,
+    /// 工具结果的输出头部（冷加载的 `LoadedSession.output_heads`，§10.33）；新建的会话为空。
+    pub output_heads: Vec<rust_cli_kernel_api::command_output::ToolOutputHead>,
+    /// 工具调用的开工与结束（冷加载的 `LoadedSession.tool_times`，§10.37）；新建的会话为空。
+    pub tool_times: Vec<rust_cli_kernel_api::metering::ToolTime>,
+    /// ExitPlanMode 拿给用户批准的计划（冷加载的 `LoadedSession.plans`，§10.43）；新建的会话为空。
+    pub plans: Vec<rust_cli_kernel_api::plan::ShownPlan>,
+    /// 被文件回退撤销过的 checkpoint（冷加载的 `LoadedSession.reverted`，§10.54）；新建的会话为空。
+    pub reverted: Vec<WorkspaceCheckpoint>,
+    /// 延迟落库的草稿（docs/specs/rust-cli/session-facts.md §4）：建会话的事实（第一项是 `Fact::SessionCreated`），随第一批
+    /// 带消息的提交落库；None 是已经在库里。
+    pub draft: Option<Vec<rust_cli_kernel_api::store::Fact>>,
+    /// 起始的附加工作目录（docs/specs/rust-cli/session-dirs.md §3.1）：组装方按内核缺省与建会话带的算好；不落库，冷加载的只有
+    /// 内核缺省。
+    pub additional_directories: Vec<rust_cli_kernel_api::env::EnvPath>,
+    /// 宿主给的会话偏好（docs/specs/rust-cli/app-prefs.md §4.2）：建会话、冷打开时调用方给的；不落库，缺省不关。
+    pub preferences: rust_cli_kernel_api::session_preferences::SessionPreferences,
+    /// 起始的会话层权限规则（permission-updates.md §3）：不落库，缺省为空；侧聊第一次冷加载时是父会话开侧聊那一刻的快照（session-lifecycle.md §10.58）。
+    pub session_rules: Vec<rust_cli_kernel_api::permission::SourcedRule>,
+    /// 会话钉住的模型可见输入（docs/specs/rust-cli/context.md §15.3）：组装方按内核缺省与库里的记录建好；缺省是空的那一份（测试）。
+    pub prompt: PromptPin,
 }
 
 impl SessionState {
@@ -187,6 +260,7 @@ impl SessionState {
         start: StartSource,
     ) -> Self {
         Self {
+            pending_inputs: Vec::new(),
             meta,
             messages: Vec::new(),
             earlier: Vec::new(),
@@ -196,6 +270,18 @@ impl SessionState {
             start,
             turn: None,
             last_turn_failed: false,
+            turns: Vec::new(),
+            inputs: Vec::new(),
+            sources: Vec::new(),
+            output_heads: Vec::new(),
+            tool_times: Vec::new(),
+            plans: Vec::new(),
+            reverted: Vec::new(),
+            draft: None,
+            additional_directories: Vec::new(),
+            preferences: Default::default(),
+            session_rules: Vec::new(),
+            prompt: PromptPin::created(Default::default()),
         }
     }
 
@@ -209,6 +295,7 @@ impl SessionState {
         start: StartSource,
     ) -> Self {
         Self {
+            pending_inputs: Vec::new(),
             meta: loaded.meta,
             messages: loaded.messages,
             earlier: loaded.earlier,
@@ -223,6 +310,18 @@ impl SessionState {
             start,
             turn: loaded.turn,
             last_turn_failed: loaded.last_turn_failed,
+            turns: loaded.turns,
+            inputs: loaded.inputs,
+            sources: loaded.sources,
+            output_heads: loaded.output_heads,
+            tool_times: loaded.tool_times,
+            plans: loaded.plans,
+            reverted: loaded.reverted,
+            draft: None,
+            additional_directories: Vec::new(),
+            preferences: Default::default(),
+            session_rules: Vec::new(),
+            prompt: PromptPin::created(Default::default()),
         }
     }
 }
@@ -333,10 +432,12 @@ impl SessionHandle for Session {
             .is_err()
         {
             return Ack::Rejected {
+                refusal: rust_cli_kernel_api::admission::Refusal::Closed,
                 reason: closed().to_string(),
             };
         }
         answer.await.unwrap_or_else(|_| Ack::Rejected {
+            refusal: rust_cli_kernel_api::admission::Refusal::Closed,
             reason: closed().to_string(),
         })
     }
@@ -360,10 +461,47 @@ impl SessionHandle for Session {
         closing::close(self, reason).await
     }
 
+    async fn close_idle(&self, reason: EndReason) -> bool {
+        closing::close_idle(self, reason).await
+    }
+
     /// actor 给出可选消息与 checkpoint 的快照；读 artifact 算统计在调用方的任务里做。
     async fn rewind_options(&self) -> Result<Vec<RewindOption>, KernelError> {
         let snapshot = self.ask(|reply| Request::RewindOptions { reply }).await?;
         Ok(rewind::options(self.deps.artifacts.as_ref(), snapshot).await)
+    }
+
+    /// actor 给出 target 起的 checkpoint（一次往返）；读 artifact、读文件在调用方的任务里（§10.53）。
+    async fn rewind_preview(
+        &self,
+        target: &rust_cli_kernel_api::ids::MessageId,
+    ) -> Result<Option<rust_cli_kernel_api::rewind_preview::RewindPreview>, KernelError> {
+        let target = target.clone();
+        let Some(undo) = self
+            .ask(|reply| Request::RewindPreview { target, reply })
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(
+            rewind_preview::preview(
+                self.deps.artifacts.as_ref(),
+                self.deps.machines.as_ref(),
+                &undo.workspace,
+                undo.checkpoints,
+            )
+            .await,
+        ))
+    }
+
+    /// actor 给出回合记录与这个回合的 checkpoint（一次往返）；读 artifact 算 hunk 在调用方的任务里（§10.45）。
+    async fn turn_file_diffs(
+        &self,
+        turn: &rust_cli_kernel_api::ids::TurnId,
+    ) -> Result<Vec<rust_cli_kernel_api::session_api::TurnFileDiff>, KernelError> {
+        let turn = turn.clone();
+        let files = self.ask(|reply| Request::TurnFiles { turn, reply }).await?;
+        Ok(files.diffs(self.deps.artifacts.as_ref()).await)
     }
 
     async fn goal(&self) -> Result<rust_cli_kernel_api::goal::GoalView, KernelError> {
@@ -417,6 +555,32 @@ impl SessionHandle for Session {
         let meta = self.ask(|reply| Request::Meta { reply }).await?;
         Ok(tasks::shell_detail(&self.deps, &meta.workspace, &meta.id, task).await)
     }
+
+    /// 后台命令的状态与输出末尾（§10.44）：状态由 actor 从后台工作表答，文件在调用方的任务里读，不占用 actor。
+    async fn work_output(
+        &self,
+        work: &str,
+        tail_bytes: usize,
+    ) -> Result<Option<rust_cli_kernel_api::background::WorkOutput>, KernelError> {
+        let work = work.to_owned();
+        let (state, workspace) = self
+            .ask(|reply| Request::Work {
+                work: work.clone(),
+                reply,
+            })
+            .await?;
+        let Some((kind, status)) = state else {
+            return Ok(None);
+        };
+        if kind == rust_cli_kernel_api::manage::BackgroundKind::Agent {
+            return Ok(None);
+        }
+        let read = tasks::work_tail(&self.deps, &workspace, &self.id, &work, tail_bytes).await;
+        Ok(Some(rust_cli_kernel_api::background::WorkOutput {
+            status,
+            read,
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -424,5 +588,92 @@ impl SessionHandle for Session {
 mod tests;
 
 #[cfg(test)]
+#[path = "ledger_tests.rs"]
+mod ledger_tests;
+
+#[cfg(test)]
+#[path = "gate_tests.rs"]
+mod gate_tests;
+
+#[cfg(test)]
+#[path = "stop_tests.rs"]
+mod stop_tests;
+
+#[cfg(test)]
+#[path = "hold_tests.rs"]
+mod hold_tests;
+
+#[cfg(test)]
+#[path = "promote_tests.rs"]
+mod promote_tests;
+
+#[cfg(test)]
+#[path = "full_access_tests.rs"]
+mod full_access_tests;
+
+#[cfg(test)]
+#[path = "output_head_tests.rs"]
+mod output_head_tests;
+
+#[cfg(test)]
+#[path = "shown_plan_tests.rs"]
+mod shown_plan_tests;
+
+#[cfg(test)]
+#[path = "tool_time_tests.rs"]
+mod tool_time_tests;
+
+#[cfg(test)]
+#[path = "tool_result_facts_tests.rs"]
+mod tool_result_facts_tests;
+
+#[cfg(test)]
+#[path = "work_output_tests.rs"]
+mod work_output_tests;
+
+#[cfg(test)]
+#[path = "race_tests.rs"]
+mod race_tests;
+
+#[cfg(test)]
+#[path = "execution_tests.rs"]
+mod execution_tests;
+#[cfg(test)]
+#[path = "turn_config_tests.rs"]
+mod turn_config_tests;
+
+#[cfg(test)]
+#[path = "compact_queue_tests.rs"]
+mod compact_queue_tests;
+
+#[cfg(test)]
+#[path = "fate_tests.rs"]
+mod fate_tests;
+
+#[cfg(test)]
+#[path = "origin_tests.rs"]
+mod origin_tests;
+
+#[cfg(test)]
+#[path = "loop_compaction_tests.rs"]
+mod loop_compaction_tests;
+
+#[cfg(test)]
+#[path = "failure_tests.rs"]
+mod failure_tests;
+
+#[cfg(test)]
 #[path = "machines_tests.rs"]
 mod machines_tests;
+
+#[cfg(test)]
+#[path = "work_events_tests.rs"]
+mod work_events_tests;
+
+#[cfg(test)]
+#[path = "replace_tests.rs"]
+mod replace_tests;
+
+#[cfg(test)]
+#[path = "auto_denials_tests.rs"]
+mod auto_denials_tests;

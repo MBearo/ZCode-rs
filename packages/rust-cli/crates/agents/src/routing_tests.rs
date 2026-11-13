@@ -266,7 +266,8 @@ async fn task_stop_ends_a_parked_agent_with_its_last_report() {
         .await;
     assert!(!stopped.is_error);
     assert!(text(&stopped).contains("\"task_type\":\"local_agent\""));
-    // 摘要是 `was stopped by user`，带最后的报告与用量。
+    // TaskStop 停的：摘要按停止者是模型（`was stopped by ZCode`，停放的与在跑的一样；修正前写 `by user`，agents.md §5.1
+    // 第 7 条），带最后的报告与用量。
     let notice = next_notice(&mut root).await;
     assert_eq!(
         (notice.agent.as_str(), notice.status.as_str()),
@@ -275,7 +276,7 @@ async fn task_stop_ends_a_parked_agent_with_its_last_report() {
     assert!(
         notice
             .text
-            .contains("<summary>Agent \"Outer\" was stopped by user</summary>")
+            .contains("<summary>Agent \"Outer\" was stopped by ZCode</summary>")
     );
     assert!(
         notice
@@ -287,6 +288,73 @@ async fn task_stop_ends_a_parked_agent_with_its_last_report() {
     gates.release(&c.session);
     let inner = next_notice(&mut root).await;
     assert_eq!(inner.agent.as_str(), c.id);
+    // TaskStop 停的照旧可以续跑（agents.md §6）
+    let resumed = text(
+        &harness
+            .call(
+                ROOT,
+                "SendMessage",
+                json!({"to": p.id, "message": "Go on."}),
+            )
+            .await,
+    );
+    assert!(
+        resumed.starts_with(&format!(
+            "Agent \"{}\" was stopped (killed); it was resumed in the background",
+            p.id
+        )),
+        "{resumed}"
+    );
+}
+
+/// 用户停停放的子代理（`/tasks`，agents.md §5.1 第 7 条）：摘要是 `was stopped by user`，同样带最后的报告与用量。
+#[tokio::test]
+async fn a_user_stop_ends_a_parked_agent_by_user() {
+    let gates = Gates::default();
+    let harness = held(&gates, true);
+    let signals = harness.agents.signals();
+    let mut root = signals.signals(&SessionId::new(ROOT));
+    let (p, c) = nested(&harness).await;
+    gates.release(&p.session);
+    parked(&harness, &p).await;
+    let operation = crate::test_support::tool_context(
+        &SessionId::new(ROOT),
+        &rust_cli_kernel_api::ids::RunId::new("run_1"),
+    )
+    .operation;
+    assert!(
+        signals
+            .stop_task(&SessionId::new(ROOT), &p.id, operation)
+            .await
+            .is_ok()
+    );
+    let notice = next_notice(&mut root).await;
+    assert_eq!(notice.agent.as_str(), p.id);
+    assert!(
+        notice
+            .text
+            .contains("<summary>Agent \"Outer\" was stopped by user</summary>")
+    );
+    assert!(notice.text.contains("<usage>"));
+    // 用户停过的不让模型续跑（agents.md §6）；以前照常续跑
+    let refused = text(
+        &harness
+            .call(
+                ROOT,
+                "SendMessage",
+                json!({"to": p.id, "message": "Go on."}),
+            )
+            .await,
+    );
+    assert!(
+        refused.starts_with(&format!(
+            "Agent {} was stopped by the user and won't be resumed.",
+            p.id
+        )),
+        "{refused}"
+    );
+    gates.release(&c.session);
+    next_notice(&mut root).await;
 }
 
 /// L18（结束时还有排着的消息）：SendMessage 排进来、

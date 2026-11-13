@@ -297,8 +297,9 @@ fn stream_json_and_signal(signal: &str) -> (Option<i32>, String) {
     )
 }
 
-/// SIGINT：写到这个回合为止的事件与一个 `error_during_execution` 的 result（`terminal_reason: aborted_streaming`），
-/// 退出码仍按信号是 0。
+/// SIGINT：写到这个回合为止的事件与一个 `error_during_execution` 的 result，退出码仍按信号是 0。信号在 Bash 运行时到（流已经
+/// 结束）：中止在工具执行之后，`terminal_reason` 是 `aborted_tools`、诊断带最后一条回复的 `stop_reason`（headless.md §3.2）。
+/// 工作线 HOOKS-2 以前 headless 对被中断的回合一律写 `aborted_streaming`，这里断言的是那个写死的值。
 #[test]
 fn sigint_in_stream_json_writes_the_interrupted_result() {
     let (code, text) = stream_json_and_signal("INT");
@@ -306,7 +307,11 @@ fn sigint_in_stream_json_writes_the_interrupted_result() {
     let last: serde_json::Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
     assert_eq!(last["type"], "result", "{text}");
     assert_eq!(last["subtype"], "error_during_execution");
-    assert_eq!(last["terminal_reason"], "aborted_streaming");
+    assert_eq!(last["terminal_reason"], "aborted_tools");
+    assert_eq!(
+        last["errors"][0],
+        "[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=tool_use"
+    );
     assert_eq!(last["is_error"], true);
 }
 

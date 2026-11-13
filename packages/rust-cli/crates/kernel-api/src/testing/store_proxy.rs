@@ -6,18 +6,20 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::Value;
 
+use crate::deletion::{BeginOutcome, DeletionBegin, DeletionScope, SessionFile, SessionPurge};
 use crate::env::WorkspaceRef;
 use crate::ids::SessionId;
 use crate::metering::{ActivityQuery, ActivityStats, RequestStats, SessionMetering};
 use crate::permission::{PermissionMode, ProjectRules};
+use crate::session_facts::SessionFacts;
 use crate::store::{
     CommitReceipt, FactBatch, ForkReceipt, FrontendRecord, LoadedSession, LocalSettings,
     ProjectRulesChange, SessionFilter, SessionFork, SessionMeta, SessionPage, SessionQuery,
-    SessionStore, SessionSummary, Store, StoreError, StoreQueries,
+    SessionStore, SessionSummary, SideChatFork, Store, StoreError, StoreQueries,
 };
 use crate::workspace_trust::TrustKey;
 
-/// 会话生命周期的一次调用（[`StoreHooks::before`] 的参数）。
+/// 会话生命周期与几条查询的一次调用（[`StoreHooks::before`] 的参数）。
 #[derive(Clone, Copy)]
 pub enum StoreCall<'a> {
     Create(&'a SessionMeta),
@@ -26,9 +28,20 @@ pub enum StoreCall<'a> {
     List,
     Entries(&'a SessionId),
     Fork(&'a SessionFork),
+    SideChat(&'a SideChatFork),
     QuerySessions,
     Rename(&'a SessionId),
     Delete(&'a SessionId),
+    /// 永久删除的删完（[`crate::deletion::SessionPurge::complete_deletion`]）：参数是根。
+    CompleteDeletion(&'a SessionId),
+    /// 库里的子代理（[`StoreQueries::subagents`]）。
+    Subagents(&'a SessionId),
+    /// 会话事实（[`StoreQueries::session_facts`]）。
+    SessionFacts(&'a [SessionId]),
+    /// 历史的一段（[`StoreQueries::history`]）：会话与给出的存储消息。
+    History(&'a SessionId, &'a [crate::ids::MessageId]),
+    /// 范围读（[`StoreQueries::range`]）：会话与选段。
+    Range(&'a SessionId, &'a crate::store::HistorySpan),
 }
 
 /// 代理给测试的插入点；缺省什么都不做（只在测试里，不掩盖产品代码的漏转发）。
@@ -68,9 +81,13 @@ impl<H: StoreHooks> StoreProxy<H> {
 
 #[async_trait]
 impl<H: StoreHooks> SessionStore for StoreProxy<H> {
-    async fn create(&self, meta: SessionMeta) -> Result<(), StoreError> {
+    async fn create(
+        &self,
+        meta: SessionMeta,
+        batch: FactBatch,
+    ) -> Result<CommitReceipt, StoreError> {
         self.hooks.before(StoreCall::Create(&meta)).await?;
-        self.inner.create(meta).await
+        self.inner.create(meta, batch).await
     }
 
     async fn commit(
@@ -110,6 +127,11 @@ impl<H: StoreHooks> SessionStore for StoreProxy<H> {
         self.inner.fork(fork).await
     }
 
+    async fn side_chat(&self, fork: SideChatFork) -> Result<ForkReceipt, StoreError> {
+        self.hooks.before(StoreCall::SideChat(&fork)).await?;
+        self.inner.side_chat(fork).await
+    }
+
     async fn query_sessions(&self, query: SessionQuery) -> Result<SessionPage, StoreError> {
         self.hooks.before(StoreCall::QuerySessions).await?;
         self.inner.query_sessions(query).await
@@ -138,6 +160,16 @@ impl<H: StoreHooks> LocalSettings for StoreProxy<H> {
         change: ProjectRulesChange,
     ) -> Result<ProjectRules, StoreError> {
         self.inner.change_project_rules(workspace, change).await
+    }
+
+    async fn remember_directories(
+        &self,
+        workspace: &WorkspaceRef,
+        directories: Vec<crate::env::EnvPath>,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .remember_directories(workspace, directories)
+            .await
     }
 
     async fn session_rules(&self, session: &SessionId) -> Result<Option<ProjectRules>, StoreError> {
@@ -177,6 +209,14 @@ impl<H: StoreHooks> StoreQueries for StoreProxy<H> {
         self.inner.activity(query).await
     }
 
+    async fn subagents(
+        &self,
+        session: &SessionId,
+    ) -> Result<Vec<crate::agents::StoredSubagent>, StoreError> {
+        self.hooks.before(StoreCall::Subagents(session)).await?;
+        self.inner.subagents(session).await
+    }
+
     async fn put_record(
         &self,
         session: &SessionId,
@@ -191,5 +231,78 @@ impl<H: StoreHooks> StoreQueries for StoreProxy<H> {
         kind: &str,
     ) -> Result<Vec<FrontendRecord>, StoreError> {
         self.inner.records(session, kind).await
+    }
+
+    async fn session_facts(&self, sessions: &[SessionId]) -> Result<Vec<SessionFacts>, StoreError> {
+        self.hooks.before(StoreCall::SessionFacts(sessions)).await?;
+        self.inner.session_facts(sessions).await
+    }
+
+    async fn branch_cut(&self, session: &SessionId) -> Result<Option<String>, StoreError> {
+        self.inner.branch_cut(session).await
+    }
+
+    async fn history(
+        &self,
+        session: &SessionId,
+        records: &[crate::ids::MessageId],
+    ) -> Result<crate::store::HistorySlice, StoreError> {
+        self.hooks
+            .before(StoreCall::History(session, records))
+            .await?;
+        self.inner.history(session, records).await
+    }
+
+    async fn range(
+        &self,
+        session: &SessionId,
+        span: crate::store::HistorySpan,
+    ) -> Result<crate::store::HistoryRange, StoreError> {
+        self.hooks.before(StoreCall::Range(session, &span)).await?;
+        self.inner.range(session, span).await
+    }
+
+    async fn recent_session_facts(
+        &self,
+        workspace: &WorkspaceRef,
+        limit: usize,
+    ) -> Result<Vec<SessionFacts>, StoreError> {
+        self.inner.recent_session_facts(workspace, limit).await
+    }
+
+    fn session_fact_changes(&self) -> crate::session_facts::FactStream {
+        self.inner.session_fact_changes()
+    }
+}
+
+#[async_trait]
+impl<H: StoreHooks> SessionPurge for StoreProxy<H> {
+    async fn deletion_scope(&self, root: &SessionId) -> Result<DeletionScope, StoreError> {
+        self.inner.deletion_scope(root).await
+    }
+
+    async fn session_files(&self, session: &SessionId) -> Result<Vec<SessionFile>, StoreError> {
+        self.inner.session_files(session).await
+    }
+
+    async fn remove_session_files(
+        &self,
+        session: &SessionId,
+        keep: &[String],
+    ) -> Result<(), StoreError> {
+        self.inner.remove_session_files(session, keep).await
+    }
+
+    async fn begin_deletion(
+        &self,
+        root: &SessionId,
+        begin: &DeletionBegin,
+    ) -> Result<BeginOutcome, StoreError> {
+        self.inner.begin_deletion(root, begin).await
+    }
+
+    async fn complete_deletion(&self, root: &SessionId) -> Result<(), StoreError> {
+        self.hooks.before(StoreCall::CompleteDeletion(root)).await?;
+        self.inner.complete_deletion(root).await
     }
 }

@@ -1,5 +1,5 @@
 //! 回合结束那一行（docs/specs/rust-cli/tui-display.md §2.7，修复线 F118）：真实内核，内核的时钟固定在 0（UTC 的
-//! `12:00 AM`）。正常结束与出错结束的回合在最后有 `✻ <动词> for 0s · done 12:00 AM`，中断的没有；后台还有在跑的命令时
+//! `12:00 AM`）。正常结束与出错结束的回合在最后有 `✻ <动词> for 1s · done 12:00 AM`，中断的没有；后台还有在跑的命令时
 //! 接 ` · 1 monitor still running`（与任务行的命令一段同一份文字）。修前没有这一行。
 
 use crossterm::event::KeyCode;
@@ -11,7 +11,7 @@ use serde_json::json;
 use super::ledger::Ledger;
 use super::support::{GatedModel, Setup, row_of, send, with_ui};
 
-const LINE: &str = " for 0s · done 12:00 AM";
+const LINE: &str = " for 1s · done 12:00 AM";
 
 /// 画面上回合结束那一行（带 `LINE`）。不先去掉行首的空格：`✻` 必须在第 1 列，与工具行的记号同一列。
 fn turn_line(screen: &str) -> Option<String> {
@@ -156,7 +156,7 @@ async fn an_interrupted_turn_has_no_line() {
             })
             .await;
         assert!(turn_line(&screen).is_none(), "{screen}");
-        assert!(!screen.contains(" for 0s"), "{screen}");
+        assert!(!screen.contains(" for 1s"), "{screen}");
         drop(first);
     })
     .await;
@@ -183,14 +183,14 @@ async fn a_running_monitor_is_named_at_the_end_of_the_line() {
     .await;
 }
 
-/// shell 与 monitor 都在跑：`· 1 shell, 1 monitor still running`；中文：`用时 0s · 完成于 0:00 · 1 shell、1 monitor 仍在运行`。
+/// shell 与 monitor 都在跑：`· 1 shell, 1 monitor still running`；中文：`用时 1s · 完成于 0:00 · 1 shell、1 monitor 仍在运行`。
 #[tokio::test(flavor = "multi_thread")]
 async fn shells_and_monitors_both_show_in_english_and_chinese() {
     for (lang, wanted) in [
         ("en_US.UTF-8", "· 1 shell, 1 monitor still running"),
         (
             "zh_CN.UTF-8",
-            "✻ 用时 0s · 完成于 0:00 · 1 shell、1 monitor 仍在运行",
+            "✻ 用时 1s · 完成于 0:00 · 1 shell、1 monitor 仍在运行",
         ),
     ] {
         let model = GatedModel::scripted(vec![text_response(&["watching"])]);

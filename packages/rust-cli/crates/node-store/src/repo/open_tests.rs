@@ -24,7 +24,7 @@ fn a_new_database_gets_every_node_migration_once() {
         facts,
         Facts {
             kind: "initialize",
-            executed: 24
+            executed: 25
         }
     );
     let rows = ledger(&conn);
@@ -122,7 +122,7 @@ fn a_gap_in_a_database_with_data_waits_for_node() {
     let count: i64 = conn
         .query_row("select count(*) from schema_migration", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(count, 23);
+    assert_eq!(count, 24);
 }
 
 #[test]
@@ -220,4 +220,67 @@ fn an_older_writer_that_migrates_while_we_wait_still_needs_a_backup() {
         .query_row("select count(*) from schema_migration", [], |r| r.get(0))
         .unwrap();
     assert_eq!(count, 22);
+}
+
+/// 停在 0024、有数据的库（rust 自己建的库，TUI 与 `-p` 的用户）：缺的 0025 只建 `session_purge` 与 `session_runtime_presence`，Node 对这样的库
+/// 不备份（`createMigrationBackup`：要补的迁移动到的表一张都不存在），照样补上；本工程同一个判据，打开、补上 0025，数据不动
+/// （node-store.md §2）。以前按「库里有业务表」拒绝（`backup_required`）。
+#[test]
+fn a_database_with_data_at_0024_gets_0025_like_node() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db.sqlite");
+    let old = Connection::open(&path).unwrap();
+    old.execute_batch(LEDGER_DDL).unwrap();
+    for migration in &MIGRATIONS[..24] {
+        old.execute_batch(migration.sql).unwrap();
+        old.execute(
+            "insert into schema_migration values (?, ?, ?, 1)",
+            params![migration.id, checksum(migration.sql), migration.app_version],
+        )
+        .unwrap();
+    }
+    old.execute(
+        "insert into session(id, project_id, slug, directory, title, version, time_created, time_updated) \
+         values ('ses_old', 'p', 's', '/w', 'kept', '1', 1, 2)",
+        [],
+    )
+    .unwrap();
+    drop(old);
+    let (conn, facts) = open_at(&path, MIGRATION_LOCK_WAIT).unwrap();
+    assert_eq!(facts.executed, 1);
+    let rows = ledger(&conn);
+    assert_eq!(rows.len(), 25);
+    let last = rows.last().unwrap();
+    assert_eq!(last.0, "0025_session_permanent_deletion");
+    assert_eq!(last.1, checksum(MIGRATIONS[24].sql));
+    let title: String = conn
+        .query_row("select title from session where id = 'ses_old'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(title, "kept");
+    let purge: i64 = conn
+        .query_row("select count(*) from session_purge", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(purge, 0);
+}
+
+/// 0025 动到的表已经在、账本却没记它（Node 的 `apply` 守卫只补缺的对象）：Node 这时先备份 `session_purge` 再补；本工程没有备份，拒绝打开、不改库。
+#[test]
+fn a_missing_migration_over_existing_tables_still_waits_for_node() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db.sqlite");
+    open_at(&path, MIGRATION_LOCK_WAIT).unwrap();
+    let conn = Connection::open(&path).unwrap();
+    conn.execute(
+        "delete from schema_migration where id = '0025_session_permanent_deletion'",
+        [],
+    )
+    .unwrap();
+    let error = open_at(&path, MIGRATION_LOCK_WAIT).unwrap_err();
+    assert_eq!(error.code, "backup_required");
+    let count: i64 = conn
+        .query_row("select count(*) from schema_migration", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 24);
 }

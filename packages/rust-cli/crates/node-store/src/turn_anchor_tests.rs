@@ -1,7 +1,7 @@
 //! 批次的回合锚点（node-store.md §4，修复线 F6，审查 R5-3）：锚点给出的当前轮优先，写进库的列与按库推导时相同。
 use std::collections::HashMap;
 
-use rust_cli_kernel_api::ids::{CommandId, MessageId, OwnerEpoch, SessionId, ToolUseId, TurnId};
+use rust_cli_kernel_api::ids::{CommandId, MessageId, SessionId, ToolUseId, TurnId};
 use rust_cli_kernel_api::message::{ContentBlock, Message, StopReason, ToolResultContent, Usage};
 use rust_cli_kernel_api::message::{UserMessage, UserOrigin};
 use rust_cli_kernel_api::metering::{CallStatus, ModelCall, ToolCall};
@@ -25,7 +25,6 @@ fn anchor(prompt: &str, turn: &str) -> TurnAnchor {
 
 fn anchored(facts: Vec<Fact>, turn: Option<TurnAnchor>) -> FactBatch {
     FactBatch {
-        owner_epoch: OwnerEpoch::LOCAL,
         command: None::<CommandId>,
         facts,
         turn,

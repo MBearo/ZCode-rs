@@ -15,6 +15,7 @@ use rust_cli_tui_kit::theme::scheme::ThemeChoice;
 use super::data::{self, Data, Section, SectionData};
 use super::machines::MachineAct;
 use crate::machines::{MachineRow, SshHost};
+use crate::ui::i18n::Lang;
 
 /// 页在哪里。段自己的页是 [`Page::Top`]；其余压在它上面。
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -41,6 +42,8 @@ pub enum Page {
         provider: String,
         model: String,
     },
+    /// Context 段上 ⏎ 进去的大纲（tui-panels.md §4.3，`live.rs`）。
+    ContextDetails,
 }
 
 /// runner 写的一个改动。
@@ -61,6 +64,10 @@ pub enum Change {
         enabled: bool,
     },
     McpReconnect {
+        name: String,
+    },
+    /// 删掉远程服务器存下的令牌（tui-manage.md §6.5）。
+    McpSignOut {
         name: String,
     },
     AddRule {
@@ -182,9 +189,13 @@ pub enum Act {
     Refuse(String),
     /// 样子存在 `theme.json`。
     Look(ThemeChoice),
+    /// ← 打开任务列表的开关：当场生效，存在 `puffin-tui/cockpit.json`（tui-cockpit.md §3.6）。
+    LeftArrow(bool),
     Machine(MachineAct),
     /// 登录这个家族：关上设置，走旧界面的登录（`/login`）。
     SignIn(crate::services::Family),
+    /// 远程 MCP 服务器的 Sign in：关上设置，在 transcript 里说明与给出地址（tui-manage.md §6.5）。
+    McpSignIn(String),
     /// 测试这个模型的连接（Puffin `Act::Test`）；结果画在这一行下面。
     Test {
         provider: String,
@@ -234,7 +245,8 @@ impl TextRow {
             save: Arc::new(save),
             unit: String::new(),
             placeholder: String::new(),
-            empty: "not set".to_owned(),
+            // 空时 kit 说 `not set`（按界面语言，tui-kit.md §4.5「语言」）。
+            empty: String::new(),
             secret: false,
             hint: String::new(),
             note: String::new(),
@@ -264,6 +276,8 @@ pub struct ItemRow {
 pub enum Row {
     Heading(String),
     Note(String),
+    /// 只读的段排好的行（`live.rs`，kit `Row::Lines`）。
+    Lines(Vec<rust_cli_tui_kit::render::StyledLine>),
     /// 开关（Puffin `Row::Switch`）：⏎ 与空格都做 `set(!on)`。
     Switch {
         key: String,
@@ -375,7 +389,10 @@ impl Row {
     }
 
     pub fn selectable(&self) -> bool {
-        !matches!(self, Row::Heading(_) | Row::Note(_) | Row::Info { .. })
+        !matches!(
+            self,
+            Row::Heading(_) | Row::Note(_) | Row::Info { .. } | Row::Lines(_)
+        )
     }
 
     /// 页重建之后行的身份。
@@ -391,6 +408,7 @@ impl Row {
             Row::Info { label, .. } => format!("info:{label}"),
             Row::Heading(text) => format!("heading:{text}"),
             Row::Note(text) => format!("note:{text}"),
+            Row::Lines(_) => "lines".to_owned(),
         }
     }
 
@@ -422,6 +440,7 @@ impl Row {
         match self {
             Row::Heading(t) => kit::Row::Heading(t),
             Row::Note(t) => kit::Row::Note(t),
+            Row::Lines(lines) => kit::Row::Lines(lines),
             Row::Switch {
                 label,
                 on,
@@ -520,22 +539,26 @@ impl View {
         }
     }
 
-    pub fn loading(crumb: impl Into<String>) -> View {
-        View::new(vec![crumb.into()], "", vec![loading()])
+    pub fn loading(lang: Lang, crumb: impl Into<String>) -> View {
+        View::new(vec![crumb.into()], "", vec![loading(lang)])
     }
 }
 
-pub fn loading() -> Row {
-    Row::Note("Reading…".to_owned())
+pub fn loading(lang: Lang) -> Row {
+    Row::Note(lang.pick("Reading…", "读取中…").to_owned())
 }
 
 /// 页从什么建：读到的一切，与页自己的状态（表单）。
 #[derive(Clone, Copy)]
 pub struct Ctx<'a> {
+    /// 界面语言：行的字按它写（tui-kit.md §4.5「语言」）。
+    pub lang: Lang,
     pub data: &'a Data,
     pub form: &'a BTreeMap<String, String>,
     pub home: Option<&'a str>,
     pub look: ThemeChoice,
+    /// 空的输入框上 ← 打开任务列表（`App.cockpit_left_arrow`，tui-cockpit.md §3.6）。
+    pub left_arrow: bool,
     /// 远端机器：没有机器服务时没有。
     pub machines: Option<&'a [MachineRow]>,
     pub ssh_hosts: &'a [SshHost],
@@ -629,7 +652,11 @@ impl Ctx<'_> {
 pub fn view(page: &Page, ctx: &Ctx<'_>) -> View {
     use super::{lists, machines, permissions};
     match page {
-        Page::Top(id) => View::new(Vec::new(), kit::section(id).desc, top(id, ctx)),
+        Page::Top(id) => View::new(
+            Vec::new(),
+            crate::ui::i18n_settings::words(ctx.lang).section(id).desc,
+            top(id, ctx),
+        ),
         Page::Subagent(name) => lists::subagent(name, ctx),
         Page::Mcp(name) => lists::mcp_server(name, ctx),
         Page::Skill(name) => lists::skill(name, ctx),
@@ -641,9 +668,15 @@ pub fn view(page: &Page, ctx: &Ctx<'_>) -> View {
         Page::NewRule => permissions::new_rule(ctx),
         Page::Family(id) => super::sections::family(id, ctx),
         Page::Provider(id) => super::providers::provider(id, ctx),
-        Page::NewProvider => super::providers::new_provider(),
+        Page::NewProvider => super::providers::new_provider(ctx.lang),
         Page::ProviderForm => super::providers::provider_form(ctx),
         Page::Model { provider, model } => super::providers::model(provider, model, ctx),
+        // 只读的段由 App 画（`live.rs`，`App::settings_view` 先问它）。
+        Page::ContextDetails => View::new(
+            vec![super::live::details(ctx.lang).to_owned()],
+            "",
+            Vec::new(),
+        ),
     }
 }
 
@@ -657,6 +690,7 @@ pub fn section_of(page: &Page) -> &'static str {
         Page::Command(_) => "commands",
         Page::Hook(_) => "hooks",
         Page::Machine(_) | Page::NewMachine => "machines",
+        Page::ContextDetails => "context",
         Page::Rule(_) | Page::NewRule => "permissions",
         Page::Family(_)
         | Page::Provider(_)
@@ -671,34 +705,46 @@ pub fn top(id: &str, ctx: &Ctx<'_>) -> Vec<Row> {
     use super::{lists, machines, permissions, sections};
     let section = Section::of(id).and_then(|s| ctx.get(s));
     match (id, section) {
-        ("appearance", _) => sections::appearance(ctx.look),
+        // 只读的段没有设置的行（`live.rs`），也不进搜索。
+        ("status" | "context" | "stats", _) => Vec::new(),
+        ("appearance", _) => sections::appearance(ctx.lang, ctx.look),
         ("machines", _) => machines::machines(ctx),
-        (_, None) => vec![loading()],
-        (_, Some(SectionData::General(g))) => sections::general(g),
+        (_, None) => vec![loading(ctx.lang)],
+        (_, Some(SectionData::General(g))) => sections::general(ctx.lang, g, ctx.left_arrow),
         (_, Some(SectionData::Permissions(p))) => permissions::section(p, ctx),
-        (_, Some(SectionData::Models(m))) => sections::models(m),
+        (_, Some(SectionData::Models(m))) => sections::models(ctx.lang, m),
         (_, Some(SectionData::Memory(m))) => sections::memory(m, ctx),
-        (_, Some(SectionData::Subagents(a))) => lists::subagents(a),
-        (_, Some(SectionData::Mcp(s))) => lists::mcp(s),
-        (_, Some(SectionData::Skills(s))) => lists::skills(s),
-        (_, Some(SectionData::Commands(c))) => lists::commands(c),
-        (_, Some(SectionData::Hooks(h))) => lists::hooks(h),
+        (_, Some(SectionData::Subagents(a))) => lists::subagents(ctx.lang, a),
+        (_, Some(SectionData::Mcp(s))) => lists::mcp(ctx.lang, s),
+        (_, Some(SectionData::Skills(s))) => lists::skills(ctx.lang, s),
+        (_, Some(SectionData::Commands(c))) => lists::commands(ctx.lang, c),
+        (_, Some(SectionData::Hooks(h))) => lists::hooks(ctx.lang, h),
     }
 }
 
-/// 搜索找到的每个段级的行，带它的段，按段的次序。
+/// 搜索找到的每个段级的行，带它的段，按段的次序。一行的英文与中文两种写法都比，给出的是界面语言的行
+/// （tui-kit.md §4.5「语言」）：同一段两种语言的行一一对应（同样的数据、同样的次序）。
 pub fn search(query: &str, ctx: &Ctx<'_>) -> Vec<(&'static str, Row)> {
     let needle = query.trim().to_lowercase();
     if needle.is_empty() {
         return Vec::new();
     }
+    let other = Ctx {
+        lang: match ctx.lang {
+            Lang::En => Lang::Zh,
+            Lang::Zh => Lang::En,
+        },
+        ..*ctx
+    };
+    let hit = |r: &Row| r.words().to_lowercase().contains(&needle);
     kit::SECTIONS
         .iter()
         .flat_map(|s| {
             top(s.id, ctx)
                 .into_iter()
-                .filter(|r| r.selectable() && r.words().to_lowercase().contains(&needle))
-                .map(move |r| (s.id, r))
+                .zip(top(s.id, &other))
+                .filter(|(r, o)| r.selectable() && (hit(r) || hit(o)))
+                .map(move |(r, _)| (s.id, r))
         })
         .collect()
 }

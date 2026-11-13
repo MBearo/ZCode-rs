@@ -17,8 +17,10 @@ use std::collections::VecDeque;
 
 use rust_cli_kernel_api::hooks::HookOutcome;
 use rust_cli_kernel_api::ids::{CommandId, MessageId};
+use rust_cli_kernel_api::input_extras::TurnConfig;
 use rust_cli_kernel_api::message::ContentBlock;
-use rust_cli_kernel_api::session_api::{Delivery, QueuedInput};
+use rust_cli_kernel_api::permission::PermissionMode;
+use rust_cli_kernel_api::session_api::{Delivery, QueueEditLock, QueuedEdit, QueuedInput};
 
 use crate::lane::Waiting;
 
@@ -31,6 +33,8 @@ pub(crate) enum InputKind {
     Bash(String),
     /// 带内容块的输入（粘贴的图片）。
     Content(Vec<ContentBlock>),
+    /// 排队的压缩（v5 的 `session.compact`，docs/specs/rust-cli/session-lifecycle.md §10.23）：轮到它时开压缩的回合。
+    Compact,
 }
 
 /// 并入点的筛查（steering.rs）。
@@ -50,14 +54,47 @@ pub(crate) struct Queued {
     pub(crate) screening: Screening,
     /// 在 next 通道里：插话，与 SessionStart 给的首条输入；其余是 later。
     lane: bool,
+    /// 自己一个回合，不与别的输入成批（SessionStart 给的首条输入，同对照实现的启动命令）。以前按命令 id 的前缀
+    /// `session-start-` 认出它；命令 id 是 UUIDv7 之后不再在 id 里编码含义（session-lifecycle.md §10.2）。
+    pub(crate) solo: bool,
 }
 
 impl Queued {
-    /// 能与头一条成批进同一个回合（修复线 L-A，query.md §4.3）：普通文字、不是斜杠命令、不含 `@`。
-    fn plain(&self) -> bool {
-        matches!(self.kind, InputKind::Text)
+    /// 能与头一条成批进同一个回合（修复线 L-A，query.md §4.3）：普通文字、不是斜杠命令、不含 `@`、没有挂在开回合的输入上的
+    /// 事实（session-lifecycle.md §10.14），执行配置与头一条相同（§10.25：成批了后一条的配置就丢了）。
+    fn batches_with(&self, head: &TurnConfig) -> bool {
+        // 锁着的项不出队（§10.59）：它也不并进别的回合，后面的项也就不越过它
+        self.input.edit_lock.is_none()
+            && !self.solo
+            && !self.input.extras.own_turn()
+            && self.input.extras.config == *head
+            && matches!(self.kind, InputKind::Text)
             && !is_slash(&self.input.text)
             && !self.input.text.contains('@')
+    }
+
+    /// 套用前端改的配置（§10.59）：给了的项换掉，没给的保留。换了模型时这一项的执行覆盖与注记作废：它们是为原来的模型抽的卡
+    /// （照 v4 的 `dropHighspeed`），带着它们开跑就用错了卡。
+    fn configure(&mut self, config: &TurnConfig) {
+        let extras = &mut self.input.extras;
+        if let Some(selection) = &config.selection
+            && extras.config.selection.as_ref() != Some(selection)
+        {
+            extras.config.selection = Some(selection.clone());
+            extras.execution = None;
+            extras.note = None;
+        }
+        if let Some(mode) = config.mode {
+            extras.config.mode = Some(mode);
+        }
+        if let Some(plan) = config.plan {
+            extras.config.plan = Some(plan);
+        }
+    }
+
+    /// 在 next 通道里（插话、SessionStart 给的首条输入）：不能锁（§10.59，锁的是排在回合之后的输入）。
+    pub(crate) fn in_lane(&self) -> bool {
+        self.lane
     }
 
     /// 并入点筛查留下的结果（回合结束后开它时用，不再跑 hook）。
@@ -128,7 +165,33 @@ impl Inbox {
             kind,
             screening: Screening::Unscreened,
             lane,
+            solo: false,
         }));
+    }
+
+    /// 排队的压缩（§10.23）：later，排在全部项之后；不成批（不是普通文字）、不在工具边界并入（不在通道）。`config` 只有模型
+    /// （§10.30）：轮到它时先写成会话的模型。
+    pub(crate) fn push_compaction(&mut self, command: CommandId, config: TurnConfig) {
+        self.items.push_back(Item::Input(Queued {
+            input: QueuedInput {
+                extras: rust_cli_kernel_api::input_extras::InputExtras {
+                    config,
+                    ..Default::default()
+                },
+                compact: true,
+                ..QueuedInput::new(command, String::new(), Delivery::Queue)
+            },
+            kind: InputKind::Compact,
+            screening: Screening::Unscreened,
+            lane: false,
+            solo: false,
+        }));
+    }
+
+    /// 队列里有排队的压缩（§10.23 的 `compaction`）。
+    pub(crate) fn has_compaction(&self) -> bool {
+        self.inputs()
+            .any(|queued| matches!(queued.kind, InputKind::Compact))
     }
 
     /// SessionStart 给的首条输入：排在最前（通道与队列的头部），回合结束后先开它（hooks.rs）。
@@ -138,6 +201,7 @@ impl Inbox {
             kind: InputKind::Text,
             screening: Screening::Unscreened,
             lane: true,
+            solo: true,
         }));
     }
 
@@ -167,6 +231,11 @@ impl Inbox {
         self.inputs().next().is_some()
     }
 
+    /// 没有任何项（输入与通知）：会话空闲的判据之一（session-lifecycle.md §3.3.2）。
+    pub(crate) fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
     /// 通道里有插话（低延迟投递转不转后台，workspace.rs）。
     pub(crate) fn has_lane_input(&self) -> bool {
         self.inputs().any(|queued| queued.lane)
@@ -186,8 +255,93 @@ impl Inbox {
         })
     }
 
-    pub(crate) fn contains_input(&self, command: &CommandId) -> bool {
-        self.inputs().any(|queued| queued.input.command == *command)
+    /// 这条排队的项的种类（`Promote` 只提升文字与压缩，§10.13、§10.23；`EditQueued` 只改文字，§10.21）；不在队列里时为 None。
+    pub(crate) fn kind_of(&self, command: &CommandId) -> Option<&InputKind> {
+        self.inputs()
+            .find(|queued| queued.input.command == *command)
+            .map(|queued| &queued.kind)
+    }
+
+    /// 前端看得到的这一项（§10.21、§10.30）：整项，不含位置——位置不是项的字段，别的项出队、挪动不改它。
+    pub(crate) fn queued_input(&self, command: &CommandId) -> Option<&QueuedInput> {
+        self.inputs()
+            .find(|queued| queued.input.command == *command)
+            .map(|queued| &queued.input)
+    }
+
+    /// 在队列里的这一项（只读；改它经下面的几个方法）。
+    pub(crate) fn entry(&self, command: &CommandId) -> Option<&Queued> {
+        self.inputs()
+            .find(|queued| queued.input.command == *command)
+    }
+
+    fn entry_mut(&mut self, command: &CommandId) -> Option<&mut Queued> {
+        self.items.iter_mut().find_map(|item| match item {
+            Item::Input(queued) if queued.input.command == *command => Some(queued),
+            Item::Input(_) | Item::Notice(_) => None,
+        })
+    }
+
+    /// 改一条排队的输入（§10.21、§10.59）：位置不变；并入点筛查的结果是对旧内容的结论，作废（下次重新筛）。给了的字段换掉，没给的保留；
+    /// 配置的换法同 [`Queued::configure`]。
+    pub(crate) fn edit(&mut self, command: &CommandId, edit: &QueuedEdit) {
+        let Some(queued) = self.entry_mut(command) else {
+            return;
+        };
+        queued.input.text.clone_from(&edit.text);
+        if let Some(attachments) = &edit.attachments {
+            queued.input.extras.files.clone_from(&attachments.files);
+            queued.input.extras.uploads.clone_from(&attachments.uploads);
+        }
+        if let Some(quotes) = &edit.quotes {
+            queued.input.extras.quotes.clone_from(quotes);
+        }
+        queued.configure(&edit.config);
+        queued.screening = Screening::Unscreened;
+    }
+
+    /// 只换模型与权限模式（§10.59 的 `ApplyQueuedConfig`，plan 不动）。返回有没有换。
+    pub(crate) fn reconfigure(&mut self, command: &CommandId, config: &TurnConfig) -> bool {
+        let Some(queued) = self.entry_mut(command) else {
+            return false;
+        };
+        let before = queued.input.extras.clone();
+        queued.configure(&TurnConfig {
+            selection: config.selection.clone(),
+            mode: config.mode,
+            plan: None,
+        });
+        queued.input.extras != before
+    }
+
+    /// 锁住或放开一条排队的项（§10.59）：锁是项的字段，项离开队列时锁一起没了。
+    pub(crate) fn set_lock(&mut self, command: &CommandId, lock: Option<QueueEditLock>) {
+        if let Some(queued) = self.entry_mut(command) {
+            queued.input.edit_lock = lock;
+        }
+    }
+
+    /// 第一条 later 输入被锁着（§10.59）：它不出队（[`Self::pop_later`]），准入的 `frozen`。
+    pub(crate) fn later_head_locked(&self) -> bool {
+        self.inputs()
+            .find(|queued| !queued.lane)
+            .is_some_and(|queued| queued.input.edit_lock.is_some())
+    }
+
+    /// 把一条排队的项挪到 `before` 之前（None：挪到最后，§10.21）。两者都在队列里由调用方保证。
+    pub(crate) fn move_before(&mut self, command: &CommandId, before: Option<&CommandId>) {
+        let Some(item) = self.remove_input(command).map(Item::Input) else {
+            return;
+        };
+        let at = before.and_then(|before| {
+            self.items.iter().position(
+                |item| matches!(item, Item::Input(queued) if queued.input.command == *before),
+            )
+        });
+        match at {
+            Some(at) => self.items.insert(at, item),
+            None => self.items.push_back(item),
+        }
     }
 
     /// 去掉一条输入（并入、丢弃、成批取走）。
@@ -199,6 +353,25 @@ impl Inbox {
             Some(Item::Input(queued)) => Some(queued),
             Some(Item::Notice(_)) | None => None,
         }
+    }
+
+    /// 「放行并切模式」（session-lifecycle.md §10.25、§10.59，照 v4）：带执行配置的输入的权限模式换成 `mode`，plan 不动；没带配置的开的时候
+    /// 本来就跟会话。返回有没有改。
+    ///
+    /// 排队的压缩不改（§10.30）：压缩只取模型、不消费模式（照 v4）。它带了模型之后配置不再是空的，不跳过的话压缩开跑时会把会话的
+    /// 模式写回授权时的模式（用户在这之间切走过的话）。
+    pub(crate) fn grant_mode(&mut self, mode: PermissionMode) -> bool {
+        let mut changed = false;
+        for item in &mut self.items {
+            if let Item::Input(queued) = item
+                && !matches!(queued.kind, InputKind::Compact)
+                && !queued.input.extras.config.is_unset()
+            {
+                queued.input.extras.config.mode = Some(mode);
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// 并入点筛查后留下（`Fate::Waits`）。
@@ -278,6 +451,36 @@ impl Inbox {
         }
     }
 
+    /// 通道里全部不只在工具边界并入的通知，按顺序取走（队列扣住时只开通知的回合，session-lifecycle.md §10.6）。
+    pub(crate) fn take_notices(&mut self) -> Vec<Waiting> {
+        let mut taken = Vec::new();
+        let mut kept = VecDeque::with_capacity(self.items.len());
+        for item in self.items.drain(..) {
+            match item {
+                Item::Notice(notice) if !notice.waiting.passive() => taken.push(notice.waiting),
+                other => kept.push_back(other),
+            }
+        }
+        self.items = kept;
+        taken
+    }
+
+    /// 通道里 `fenced` 的工作的终态通知，取走（§10.55：改写历史截掉了起它们的调用，不进新分支）。
+    pub(crate) fn take_notices_of(&mut self, fenced: impl Fn(&str) -> bool) -> Vec<Waiting> {
+        let mut taken = Vec::new();
+        let mut kept = VecDeque::with_capacity(self.items.len());
+        for item in self.items.drain(..) {
+            match item {
+                Item::Notice(notice) if notice.waiting.work_id().is_some_and(|id| fenced(&id)) => {
+                    taken.push(notice.waiting);
+                }
+                other => kept.push_back(other),
+            }
+        }
+        self.items = kept;
+        taken
+    }
+
     /// 通道头上的项是什么（不取走）。
     pub(crate) fn lane_front(&self) -> Option<LaneItem<'_>> {
         self.lane().next()
@@ -289,12 +492,16 @@ impl Inbox {
         self.items.remove(at)
     }
 
-    /// 取走第一条 later 输入（通道为空时，优先级 `later`）。
+    /// 取走第一条 later 输入（通道为空时，优先级 `later`）。它被编辑器锁着时不取（§10.59）：它与它后面的 later 输入都等着，取下一项的唯一
+    /// 入口在这里，锁着的队首不会被开出去。
     pub(crate) fn pop_later(&mut self) -> Option<Queued> {
         let at = self
             .items
             .iter()
             .position(|item| matches!(item, Item::Input(queued) if !queued.lane))?;
+        if matches!(&self.items[at], Item::Input(queued) if queued.input.edit_lock.is_some()) {
+            return None;
+        }
         match self.items.remove(at) {
             Some(Item::Input(queued)) => Some(queued),
             Some(Item::Notice(_)) | None => None,
@@ -302,8 +509,8 @@ impl Inbox {
     }
 
     /// 与头一条成批的下一条（修复线 L-A，query.md §4.3）：通道头是插话时是它，是通知时没有；通道空时是第一条 later
-    /// 输入。它能成批（[`Queued::plain`]）时取走。
-    pub(crate) fn take_batched(&mut self) -> Option<Queued> {
+    /// 输入。它能与执行配置是 `head` 的头一条成批（[`Queued::batches_with`]）时取走。
+    pub(crate) fn take_batched(&mut self, head: &TurnConfig) -> Option<Queued> {
         let at = match self.items.iter().position(Item::in_lane) {
             Some(at) => match &self.items[at] {
                 Item::Input(_) => at,
@@ -315,7 +522,7 @@ impl Inbox {
                 .position(|item| matches!(item, Item::Input(_)))?,
         };
         match &self.items[at] {
-            Item::Input(queued) if queued.plain() => {}
+            Item::Input(queued) if queued.batches_with(head) => {}
             Item::Input(_) | Item::Notice(_) => return None,
         }
         match self.items.remove(at) {

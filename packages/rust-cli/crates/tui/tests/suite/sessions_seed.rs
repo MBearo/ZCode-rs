@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use rust_cli_kernel_api::env::{EnvPath, WorkspaceRef};
-use rust_cli_kernel_api::ids::{EnvironmentId, MessageId, OwnerEpoch, SessionId, TraceId};
+use rust_cli_kernel_api::ids::{EnvironmentId, MessageId, SessionId, TraceId};
 use rust_cli_kernel_api::message::{
     AssistantMessage, ContentBlock, Message, StopReason, UserMessage, UserOrigin,
 };
@@ -27,18 +27,21 @@ pub async fn seed(store: &MemoryStore, seeds: &[Seed]) {
     for seed in seeds {
         let id = SessionId::new(seed.id);
         store
-            .create(SessionMeta {
-                id: id.clone(),
-                kind: SessionKind::Interactive,
-                parent: None,
-                workspace: WorkspaceRef {
-                    environment: EnvironmentId::new("local"),
-                    root: EnvPath::new(seed.root),
+            .create(
+                SessionMeta {
+                    id: id.clone(),
+                    kind: SessionKind::Interactive,
+                    parent: None,
+                    workspace: WorkspaceRef {
+                        environment: EnvironmentId::new("local"),
+                        root: EnvPath::new(seed.root),
+                    },
+                    title: seed.title.to_owned(),
+                    trace: TraceId::new(seed.id),
+                    created_at_ms: seed.created,
                 },
-                title: seed.title.to_owned(),
-                trace: TraceId::new(seed.id),
-                created_at_ms: seed.created,
-            })
+                rust_cli_kernel_api::testing::no_facts(),
+            )
             .await
             .unwrap();
         let user = Message::User(UserMessage {
@@ -66,7 +69,6 @@ pub async fn seed(store: &MemoryStore, seeds: &[Seed]) {
             .commit(
                 &id,
                 FactBatch {
-                    owner_epoch: OwnerEpoch::LOCAL,
                     command: None,
                     facts,
                     turn: None,

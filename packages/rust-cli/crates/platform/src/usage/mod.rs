@@ -48,10 +48,10 @@ const QUOTA_PATH: &str = "/api/monitor/usage/quota/limit";
 pub const OFFICIAL_PROVIDERS: [&str; 6] = [
     "account:zai-individual-coding-plan",
     "account:zai-team-coding-plan",
-    "account:zai-start-plan",
+    rust_cli_base::providers::ZAI_START_PLAN,
     "account:bigmodel-individual-coding-plan",
     "account:bigmodel-team-coding-plan",
-    "account:bigmodel-start-plan",
+    rust_cli_base::providers::BIGMODEL_START_PLAN,
 ];
 
 /// family 的顺序（App `MODEL_PROVIDER_FAMILY_SPECS`）。

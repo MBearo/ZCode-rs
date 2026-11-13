@@ -42,6 +42,14 @@ impl Protocol for OpenAiChat {
     fn decoder(&self, vendor: Vendor) -> Box<dyn StreamDecoder> {
         Box::new(ChatStream::new(vendor))
     }
+
+    fn unstreamed(&self, request: &HttpRequest) -> Option<HttpRequest> {
+        crate::whole::rewrite(request, super::whole::chat_edit)
+    }
+
+    fn replay(&self, response: Value) -> String {
+        super::whole::chat_replay(response)
+    }
 }
 
 /// 编码请求体。消费请求：文本移入请求体，不复制历史。
@@ -56,6 +64,7 @@ pub(crate) fn body(
         tools,
         tool_choice,
         max_tokens,
+        stop_sequences,
         temperature,
         ..
     } = request;
@@ -75,6 +84,13 @@ pub(crate) fn body(
     body.insert("stream".into(), Value::Bool(true));
     body.insert("stream_options".into(), json!({"include_usage": true}));
     body.insert("max_tokens".into(), Value::from(max_tokens));
+    // Anthropic 的 `stop_sequences` 在 Chat Completions 里叫 `stop`（model.md §10）。
+    if !stop_sequences.is_empty() {
+        body.insert(
+            "stop".into(),
+            crate::anthropic::request::strings(stop_sequences),
+        );
+    }
     if let Some(temperature) = temperature {
         body.insert("temperature".into(), crate::wire::number(temperature)?);
     }

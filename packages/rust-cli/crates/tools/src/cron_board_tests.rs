@@ -102,3 +102,32 @@ async fn jobs_are_kept_per_owner_session() {
     assert_eq!(board.session_count(&owner()), 0);
     assert_eq!(board.session_jobs(&other).len(), 1);
 }
+
+/// 还有以后会到期的任务时 `scheduled`（会话 actor 判空闲时问，有任务的会话不被热会话回收关掉，session-lifecycle.md §3.3.2）；任务删掉、
+/// 或一次性任务触发之后就没有了。别的会话的任务不算。
+#[tokio::test(start_paused = true)]
+async fn a_session_is_scheduled_while_it_has_a_job_to_fire() {
+    let board = CronBoard::new(clock(), None);
+    assert!(!board.scheduled(&owner()));
+    board.add(
+        &owner(),
+        "1a2b3c4d".to_owned(),
+        "12 10 * * *",
+        "ping",
+        false,
+    );
+    assert!(board.scheduled(&owner()));
+    assert!(!board.scheduled(&SessionId::new("sess_2")));
+    assert!(board.delete_session_job(&owner(), "1a2b3c4d"));
+    assert!(!board.scheduled(&owner()));
+    board.add(
+        &owner(),
+        "2b3c4d5e".to_owned(),
+        "12 10 * * *",
+        "ping",
+        false,
+    );
+    advance(4 * 60_000 + 30_000).await;
+    assert_eq!(board.take_due(&owner()).await.len(), 1);
+    assert!(!board.scheduled(&owner()));
+}

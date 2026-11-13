@@ -91,6 +91,7 @@ fn kernel(model: ScriptedModel) -> Arc<dyn Kernel> {
             search_tools: false,
             task_tools: None,
             limits: Default::default(),
+            additional_directories: Vec::new(),
         },
     ))
 }
@@ -124,6 +125,9 @@ async fn a_slow_reader_resubscribes_and_writes_the_whole_turn() {
             selection: selection(),
             mode: PermissionMode::Default,
             plan: false,
+            persistence: rust_cli_kernel_api::session_api::Persistence::Immediate,
+            additional_directories: Vec::new(),
+            preferences: Default::default(),
         })
         .await
         .unwrap();
@@ -150,6 +154,7 @@ async fn a_slow_reader_resubscribes_and_writes_the_whole_turn() {
             stop: CancellationToken::new(),
             cancel: CancellationToken::new(),
             input_closed: true,
+            ids: crate::test_ids(),
         };
         // system/init 写不进去的时候回合跑完：提问的订阅流在这期间落后。
         let release = async {
@@ -168,4 +173,107 @@ async fn a_slow_reader_resubscribes_and_writes_the_whole_turn() {
     let result = events.last().unwrap();
     assert_eq!(result["type"], "result");
     assert_eq!(result["result"], pieces.concat());
+}
+
+/// 真的会话，只换掉一处：权限询问由“hook”先答（转给会话），`-p` 的自动回答随后到，得到 owner 的 `NotFound`（已回答）。
+struct HookAnswersFirst(Arc<dyn SessionHandle>);
+
+#[async_trait::async_trait]
+impl rust_cli_kernel_api::testing::HandleOverride for HookAnswersFirst {
+    fn id(&self) -> &rust_cli_kernel_api::ids::SessionId {
+        self.0.id()
+    }
+
+    async fn send(&self, command: CommandEnvelope) -> Ack {
+        if !matches!(command.command, Command::ResolveInteraction { .. }) {
+            return self.0.send(command).await;
+        }
+        // hook 替用户回答：先于这条自动回答到 owner。
+        let ack = self.0.send(command).await;
+        assert!(matches!(ack, Ack::Accepted { .. }), "{ack:?}");
+        Ack::Rejected {
+            refusal: rust_cli_kernel_api::admission::Refusal::NotFound,
+            reason: "no pending interaction".to_owned(),
+        }
+    }
+
+    fn subscribe(
+        &self,
+        after: Option<u64>,
+    ) -> futures_util::stream::BoxStream<'static, rust_cli_kernel_api::session_api::SequencedEvent>
+    {
+        self.0.subscribe(after)
+    }
+
+    async fn view(
+        &self,
+    ) -> Result<
+        rust_cli_kernel_api::session_api::SessionView,
+        rust_cli_kernel_api::session_api::KernelError,
+    > {
+        self.0.view().await
+    }
+}
+
+/// 修 bug（工作线 HOOKS-2，hooks.md §6.2）：PermissionRequest hook 与询问竞速（Q18），hook 先替答时 `-p` 的自动回答迟到、被拒为
+/// `NotFound`。以前当成错误，`-p` 以 “the interaction could not be answered” 退出；现在照常写完这个回合。
+#[tokio::test]
+async fn a_late_automatic_answer_is_not_an_error() {
+    let kernel = kernel(ScriptedModel::new(vec![
+        rust_cli_kernel_api::testing::tool_use_response(
+            "toolu_1",
+            "Bash",
+            &serde_json::json!({"command": "touch x"}),
+        ),
+        text_response(&["answered by the hook"]),
+    ]));
+    let id = kernel
+        .create_session(CreateSession {
+            id: None,
+            workspace: WorkspaceRef {
+                environment: EnvironmentId::new("local"),
+                root: EnvPath::new("/work"),
+            },
+            selection: selection(),
+            mode: PermissionMode::Default,
+            plan: false,
+            persistence: rust_cli_kernel_api::session_api::Persistence::Immediate,
+            additional_directories: Vec::new(),
+            preferences: Default::default(),
+        })
+        .await
+        .unwrap();
+    let session: Arc<dyn SessionHandle> =
+        Arc::new(HookAnswersFirst(kernel.open_session(&id).await.unwrap()));
+    let mut out = Vec::new();
+    let output = Output {
+        format: PrintFormat {
+            output: OutputFormat::StreamJson,
+            verbose: true,
+            partial: false,
+        },
+        ..Output::default()
+    };
+    let asked = {
+        let mut printer = Printer::new(output, &mut out);
+        let mut driver = Driver {
+            kernel: kernel.clone(),
+            session,
+            printer: &mut printer,
+            stop: CancellationToken::new(),
+            cancel: CancellationToken::new(),
+            input_closed: true,
+            ids: crate::test_ids(),
+        };
+        driver.ask("hi".to_owned()).await
+    };
+    assert_eq!(asked.unwrap(), Asked::Done);
+    let events: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let result = events.last().unwrap();
+    assert_eq!(result["type"], "result");
+    assert_eq!(result["result"], "answered by the hook");
 }

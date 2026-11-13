@@ -168,11 +168,71 @@ async fn closing_the_input_fails_the_waiting_outbound_requests() {
     assert!(harness.service.peer.is_closed());
 }
 
+/// 两步请求：写出之后就返回等待，写的一方（连接的 owner）不等回复。
+#[tokio::test]
+async fn a_sent_request_is_on_the_wire_before_anyone_waits_for_the_reply() {
+    let mut harness = Harness::new(Options::default());
+    let peer = harness.service.peer.clone();
+    let pending = peer.send_request("host/two-step", &json!({"n": 1})).await;
+    let asked = harness.next().await;
+    assert_eq!(asked["method"], json!("host/two-step"));
+    harness
+        .send(&format!(
+            r#"{{"id":{},"result":{{"ok":true}}}}"#,
+            asked["id"]
+        ))
+        .await;
+    let result = tokio::time::timeout(Duration::from_secs(5), pending)
+        .await
+        .unwrap();
+    assert_eq!(result.unwrap(), json!({"ok": true}));
+}
+
+/// 调用方放弃（丢掉等待）之后才到的回复：等待表里已经没有它，读循环丢掉它，连接照常。
+#[tokio::test]
+async fn a_reply_after_the_caller_gave_up_is_dropped_and_the_link_goes_on() {
+    let mut harness = Harness::new(Options::default());
+    let peer = harness.service.peer.clone();
+    let pending = peer.send_request("host/slow", &json!({})).await;
+    let asked = harness.next().await;
+    drop(pending);
+    assert!(peer.waiting().is_empty());
+    harness
+        .send(&format!(
+            r#"{{"id":{},"result":{{"late":true}}}}"#,
+            asked["id"]
+        ))
+        .await;
+    harness
+        .send(r#"{"id":11,"method":"echo","params":2}"#)
+        .await;
+    assert_eq!(harness.next().await, json!({"id": 11, "result": 2}));
+    assert!(!peer.is_closed());
+}
+
+/// 连接已经断开时发的请求：等待立即以 `CONNECTION_CLOSED` 结束，不写出。
+#[tokio::test]
+async fn a_request_sent_on_a_closed_link_fails_at_once() {
+    let mut harness = Harness::new(Options::default());
+    harness.to_server.shutdown().await.unwrap();
+    let peer = harness.service.peer.clone();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !peer.is_closed() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let result = peer.send_request("host/after", &json!({})).await.await;
+    assert_eq!(result.unwrap_err().code, CONNECTION_CLOSED);
+}
+
 #[tokio::test]
 async fn lines_over_the_limit_are_dropped_and_reading_continues() {
     let mut harness = Harness::new(Options {
-        max_line_bytes: 64,
+        max_message_bytes: 64,
         queue: 8,
+        ..Options::default()
     });
     let long = format!(
         r#"{{"id":1,"method":"echo","params":"{}"}}"#,

@@ -4,7 +4,8 @@
 //! 函数调用一项一个 tool_use 块；正文（`output_text` / `refusal`）与推理摘要（`reasoning_summary_text`、
 //! `reasoning_text`）的增量进当前流；`response.completed` / `response.incomplete` 写出停止原因与用量后结束。
 //! `error` 与 `response.failed` 按错误结束。不认识的事件与输出项（服务端工具等）忽略。
-//! 函数调用的参数以 `output_item.done` 的完整参数为准，见 [`ResponsesStream::done`]。
+//! 函数调用的参数收到就写（工作线 F147），`output_item.done` 的完整参数补上没写出的部分，见 [`ResponsesStream::done`]。
+//! 输出项按 `output_index` 登记与结束；增量按 `item_id` 找登记的项，见 [`ResponsesStream::delta`]。
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -28,10 +29,12 @@ enum Kind {
 
 #[derive(Debug)]
 struct Output {
+    /// `output_item.added` 的 `item.id`：增量按它找这一项。
+    id: String,
     kind: Kind,
     /// 收到过增量；没有增量的项在 `.done` 时从完整内容补出。
     streamed: bool,
-    /// 函数调用攒下的参数（`added` 里的与增量），还没写出。
+    /// 函数调用已经写出的参数（`added` 里的与增量），done 时与完整参数比较。
     arguments: String,
 }
 
@@ -42,7 +45,7 @@ pub(crate) struct ResponsesStream {
     started: bool,
     finished: bool,
     blocks: Blocks,
-    /// 按 `output_index` 排序：结束时写出攒下的参数按输出项的先后。
+    /// 按 `output_index` 找输出项。
     outputs: BTreeMap<u64, Output>,
 }
 
@@ -107,6 +110,7 @@ impl ResponsesStream {
             return Err(protocol(format!("output item {key} added twice")));
         }
         let mut item = event.get_mut("item").map(Value::take).unwrap_or_default();
+        let id = take_str(&mut item, "id").unwrap_or_default();
         let mut arguments = String::new();
         let kind = match item.get("type").and_then(Value::as_str) {
             Some("message") => Kind::Message,
@@ -116,6 +120,7 @@ impl ResponsesStream {
                 let name = take_str(&mut item, "name").unwrap_or_default();
                 self.blocks.tool_start(key, id, name, out)?;
                 arguments = take_str(&mut item, "arguments").unwrap_or_default();
+                self.blocks.tool_arguments(key, arguments.clone(), out)?;
                 Kind::Call
             }
             other => {
@@ -126,6 +131,7 @@ impl ResponsesStream {
         self.outputs.insert(
             key,
             Output {
+                id,
                 kind,
                 streamed: false,
                 arguments,
@@ -134,29 +140,39 @@ impl ResponsesStream {
         Ok(())
     }
 
+    /// 修 bug（model.md §10.3）：以前增量按 `output_index` 找输出项，只给 `item_id` 的增量报 `Protocol`；交出边界之前的
+    /// `Protocol` 走非流式回退，回退的请求拿到的还是流、解析失败，回合以错误结束，一个字都没显示。Node 用的 SDK 认正文与
+    /// 推理的增量只看 `item_id`，官方端点两样都给；按 `item_id` 找，Node 收得下的增量这里都收得下。
     fn delta(
         &mut self,
         mut event: Value,
         expected: Kind,
         out: &mut VecDeque<ModelEvent>,
     ) -> Result<(), Verdict> {
-        let key = output_index(&event)?;
-        let output = self
+        let id = take_str(&mut event, "item_id")
+            .ok_or_else(|| protocol("delta event without an item_id"))?;
+        // 工具参数的增量收到就写（工作线 F147）：写进这个输出项的块，块按 `output_index` 登记（`added`）。
+        let (key, output) = self
             .outputs
-            .get_mut(&key)
-            .ok_or_else(|| protocol(format!("delta for unknown output item {key}")))?;
+            .iter_mut()
+            .find(|(_, output)| output.id == id)
+            .map(|(key, output)| (*key, output))
+            .ok_or_else(|| protocol(format!("delta for unknown output item {id}")))?;
         if output.kind == Kind::Skipped {
             return Ok(());
         }
         if output.kind != expected {
-            return Err(protocol(format!("delta does not match output item {key}")));
+            return Err(protocol(format!("delta does not match output item {id}")));
         }
         output.streamed = true;
         let delta = take_str(&mut event, "delta").unwrap_or_default();
         match expected {
             Kind::Message => self.blocks.flow(Flow::Text, delta, out),
             Kind::Reasoning => self.blocks.flow(Flow::Thinking, delta, out),
-            Kind::Call => output.arguments.push_str(&delta),
+            Kind::Call => {
+                output.arguments.push_str(&delta);
+                self.blocks.tool_arguments(key, delta, out)?;
+            }
             Kind::Skipped => {}
         }
         Ok(())
@@ -170,14 +186,24 @@ impl ResponsesStream {
             .ok_or_else(|| protocol(format!("unknown output item {key} done")))?;
         let item = &event["item"];
         match output.kind {
-            // 修 bug（修复线 F101，model.md §10.3）：以前参数只来自 `added` 与 `function_call_arguments.delta`，这里只结束块；
-            // 有的供应商不发增量，完整参数只在 done 里，调用的 input 全是 `{}`，工具报必填参数缺失。现在参数以 done 的
-            // `item.arguments` 为准（Node 用的 SDK 同样如此，增量只给预览），没有时才用攒下的；`function_call_arguments.done`
-            // 与它重复，不处理。参数的增量没有消费方显示，攒到这里一次写出没有可见的差别。
+            // 修 bug（修复线 F101，model.md §10.3）：以前这里只结束块；有的供应商不发增量，完整参数只在 done 里，调用的 input
+            // 全是 `{}`，工具报必填参数缺失。done 的 `item.arguments` 为准（Node 用的 SDK 同样如此）；`function_call_arguments.done`
+            // 与它重复，不处理。工作线 F147 起增量收到就写（`-p` 的 partial 消息要逐段显示），这里只补没写出的后缀，没写过就是
+            // 全部；没有完整参数时按已写的算。不是后缀（不合规的网关）时写出的收不回，保留已写的（待确认，headless.md §10）。
+            // 后缀为空也调用：块已结束（同一项 done 两次）时它报 Protocol 错误。
             Kind::Call => {
-                let pending = std::mem::take(&mut output.arguments);
-                let arguments = item["arguments"].as_str().map_or(pending, str::to_owned);
-                self.blocks.tool_arguments(key, arguments, out)?;
+                let written = std::mem::take(&mut output.arguments);
+                let full = item["arguments"].as_str().unwrap_or(written.as_str());
+                let rest = full.strip_prefix(written.as_str()).unwrap_or_else(|| {
+                    tracing::warn!(
+                        output_index = key,
+                        written = written.len(),
+                        complete = full.len(),
+                        "Responses function call arguments differ from the streamed deltas; keeping the deltas"
+                    );
+                    ""
+                });
+                self.blocks.tool_arguments(key, rest.to_owned(), out)?;
                 self.blocks.tool_stop(key, out);
             }
             Kind::Message | Kind::Reasoning => {
@@ -197,13 +223,6 @@ impl ResponsesStream {
     }
 
     fn completed(&mut self, event: &Value, out: &mut VecDeque<ModelEvent>) -> Result<(), Verdict> {
-        // 到这里还没有 done 的调用（不合规的流）：写出攒下的参数再随消息结束（修复线 F101 之前增量是逐段写出的，结果相同）。
-        for (key, output) in &mut self.outputs {
-            if !output.arguments.is_empty() {
-                self.blocks
-                    .tool_arguments(*key, std::mem::take(&mut output.arguments), out)?;
-            }
-        }
         let response = &event["response"];
         let reported = &response["usage"];
         let cached = number(&reported["input_tokens_details"], "cached_tokens");

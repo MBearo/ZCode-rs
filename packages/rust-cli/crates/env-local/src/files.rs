@@ -3,13 +3,13 @@
 //! 都是阻塞调用，由调用方放进 `rust_cli_base::blocking`。写入是原地写：保留 inode、权限、硬链接，
 //! 写穿符号链接；写完 fsync 并核对大小。
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use rust_cli_kernel_api::env::{EnvError, FileContent, WritePrecondition};
 use rust_cli_kernel_api::env_files::{
-    DirEntry, FileKind, FileStat, FileWritten, PutFile, ReadText, TextRead, TextSlice,
+    DirEntry, FileKind, FileStat, FileTail, FileWritten, PutFile, ReadText, TextRead, TextSlice,
 };
 
 use crate::meta::{display, io_error, kind, mtime_ms, version};
@@ -115,6 +115,30 @@ pub(crate) fn read_text(path: &Path, request: &ReadText) -> Result<TextRead, Env
     }))
 }
 
+/// 文件最后至多 `max_bytes` 字节（`Files::read_tail`，docs/specs/rust-cli/session-lifecycle.md §10.44）：先取大小，再从
+/// `大小 − 长度` 读 `长度` 字节，不整份读。之后文件又变长时读的仍是取大小那一刻的末尾（下一次读拿到新的）。
+#[expect(
+    clippy::disallowed_methods,
+    reason = "env-local 是工作区文件 IO 的入口（docs/specs/rust-cli/README.md §4）"
+)]
+pub(crate) fn read_tail(path: &Path, max_bytes: u64) -> Result<FileTail, EnvError> {
+    let failed = |error: io::Error| io_error(path, &error);
+    let mut file = File::open(path).map_err(failed)?;
+    let metadata = file.metadata().map_err(failed)?;
+    if !metadata.is_file() {
+        return Err(EnvError::Io {
+            message: format!("not a regular file: {}", display(path)),
+        });
+    }
+    let total_bytes = metadata.len();
+    let length = total_bytes.min(max_bytes);
+    file.seek(SeekFrom::Start(total_bytes - length))
+        .map_err(failed)?;
+    let mut bytes = Vec::with_capacity(usize::try_from(length).unwrap_or_default());
+    file.take(length).read_to_end(&mut bytes).map_err(failed)?;
+    Ok(FileTail { bytes, total_bytes })
+}
+
 fn admits(current: Option<&fs::Metadata>, precondition: &WritePrecondition) -> bool {
     match (precondition, current) {
         (WritePrecondition::Any, _) | (WritePrecondition::Absent, None) => true,
@@ -179,3 +203,7 @@ pub(crate) fn put_file(path: &Path, request: &PutFile) -> Result<FileWritten, En
         created: current.is_none(),
     })
 }
+
+#[cfg(test)]
+#[path = "files_tests.rs"]
+mod tests;

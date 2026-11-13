@@ -1,6 +1,11 @@
 //! 回合里待回答的交互：登记、回答与取消（从 turn.rs 拆出）。
 
 use super::*;
+use rust_cli_kernel_api::admission::Refusal;
+use rust_cli_kernel_api::ids::ToolUseId;
+
+/// 「放行并切模式」只回答权限询问（`ResolveSwitchingMode` 的 `Rejected.reason`）。
+const NOT_A_PERMISSION: &str = "switching the mode only answers a permission request";
 
 impl Actor {
     /// 待回答的交互：登记在内存里并通知前端；回答经 `ResolveInteraction` 命令送达。
@@ -21,7 +26,7 @@ impl Actor {
             interaction: id.clone(),
             request: request.clone(),
         });
-        let _notify = self.notify_permission(&request);
+        let _notify = self.notify_waiting(&request);
         self.pending.push(Pending {
             id,
             request,
@@ -43,18 +48,51 @@ impl Actor {
             .iter()
             .position(|pending| pending.id == interaction)
         else {
-            return rejected(format!("no pending interaction {interaction}"));
+            return rejected(
+                Refusal::NotFound,
+                format!("no pending interaction {interaction}"),
+            );
         };
-        // “总是允许”的规则先落库，成功了才算回答（shell-permissions.md §5）；没有要记住的规则时不写库。
-        if let Some(rules) = crate::rules::remembered(&self.pending[position].request, &answer)
-            && let Err(reason) = self.commit(Some(command), vec![rules]).await
+        match self
+            .settle(position, Some(command), answer, Answerer::User)
+            .await
         {
-            return rejected(reason);
+            Ok(()) => accepted(),
+            Err(error) => rejected(Refusal::Failed, error),
         }
+    }
+
+    /// `Interactions::answer_ask`（hooks.md §6.1）：PermissionRequest hook 替用户回答 `tool_use` 的询问。与用户的
+    /// `ResolveInteraction` 在这里按到达先后裁决：询问还在就解决它（true），已回答、撤回或没有时什么都不改（false）。
+    pub(crate) async fn answer_ask(&mut self, tool_use: &ToolUseId, answer: Answer) -> bool {
+        let Some(position) = self
+            .pending
+            .iter()
+            .position(|pending| pending.request.tool_use() == tool_use)
+        else {
+            return false;
+        };
+        self.settle(position, None, answer, Answerer::Hook)
+            .await
+            .is_ok()
+    }
+
+    /// 解决第 `position` 个待回答的交互：“总是允许”的规则先落库，成功了才算回答（shell-permissions.md §5；没有要记住的规则时
+    /// 不写库）；落库失败时询问留着，可以再答。之后唤醒等待方、通知前端。
+    async fn settle(
+        &mut self,
+        position: usize,
+        command: Option<CommandId>,
+        answer: Answer,
+        answerer: Answerer,
+    ) -> Result<(), StoreError> {
+        // “总是允许”与 hook 的权限更新先落（一批提交，成功后改会话层、模式与目录，permission-updates.md §4），成功了才算回答。
+        self.apply_updates(command, answer.remembered()).await?;
         let pending = self.pending.remove(position);
         self.asking_changed();
-        // 只记决定与记住的规则数，不记回答里的文字（logging.md §4）。
+        // 只记决定、谁答的与记住的规则数，不记回答里的文字（logging.md §4）。
         let (kind, tool) = describe(&pending.request);
+        let interaction = pending.id;
         tracing::info!(
             event = "interaction.resolved",
             session = %self.meta.id,
@@ -62,6 +100,7 @@ impl Actor {
             kind,
             tool,
             decision = answer.decision(),
+            by = answerer.name(),
             remembered = answer.remembered().len(),
             waiting = !pending.reply.is_closed(),
             "interaction resolved"
@@ -72,7 +111,48 @@ impl Actor {
         }));
         self.log
             .append(KernelEvent::InteractionResolved { interaction });
-        accepted()
+        Ok(())
+    }
+
+    /// `Command::ResolveSwitchingMode`（session-lifecycle.md §10.22、§10.59）：切到 `mode`（完全访问或自主模式）、再允许这一次，在这一次处理里。
+    ///
+    /// 为什么是一条命令：两个应答者先到者胜。前端若发两条内核命令（`SetMode` 再 `ResolveInteraction`），别的应答者先回答了时，
+    /// 输了的这一方已经切了模式。所以先确认询问还在，再切模式；切模式落库失败时询问留着，可以再答。
+    pub(crate) async fn resolve_switching_mode(
+        &mut self,
+        command: CommandId,
+        interaction: InteractionId,
+        mode: rust_cli_kernel_api::permission::PermissionMode,
+    ) -> Ack {
+        let Some(pending) = self
+            .pending
+            .iter()
+            .find(|pending| pending.id == interaction)
+        else {
+            return rejected(
+                Refusal::NotFound,
+                format!("no pending interaction {interaction}"),
+            );
+        };
+        if !matches!(pending.request, InteractionRequest::Permission { .. }) {
+            return rejected(Refusal::Unavailable, NOT_A_PERMISSION);
+        }
+        let tool_use = pending.request.tool_use().clone();
+        if self.execution.mode != mode
+            && let Err(reason) = self.session_mode(command.clone(), mode).await
+        {
+            return rejected(Refusal::Failed, reason);
+        }
+        // 照 v4（session-lifecycle.md §10.25）：同一步里把排着的项的模式一并换成目标模式；这次回答本身是授权，会话原来就是这个模式也报
+        if self.inbox.grant_mode(mode) {
+            self.emit_queue();
+        }
+        self.mode_grant = Some(tool_use.clone());
+        self.log.append(KernelEvent::ModeGranted { tool_use });
+        let allow = Answer::Permission(rust_cli_kernel_api::interaction::PermissionAnswer::Allow {
+            remember: Vec::new(),
+        });
+        self.resolve(command, interaction, allow).await
     }
 
     /// 关闭会话或进程退出：全部待回答的交互取消，等待方得到错误。
@@ -125,11 +205,33 @@ impl Actor {
     }
 }
 
-/// 日志里的交互种类与工具名（不含输入与文字）。
+/// 谁回答了询问（只进日志）。
+#[derive(Clone, Copy)]
+enum Answerer {
+    User,
+    Hook,
+}
+
+impl Answerer {
+    fn name(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Hook => "hook",
+        }
+    }
+}
+
+/// 日志里的交互种类与工具名（MCP 的询问是服务器名；不含输入与文字）。
 fn describe(request: &InteractionRequest) -> (&'static str, &str) {
     match request {
         InteractionRequest::Permission { tool, .. } => ("permission", tool.as_str()),
         InteractionRequest::Question { .. } => ("question", ""),
         InteractionRequest::PlanApproval { .. } => ("plan_approval", ""),
+        InteractionRequest::McpElicitation { elicitation, .. } => {
+            ("mcp_elicitation", elicitation.server.as_str())
+        }
+        InteractionRequest::McpSampling { sampling, .. } => {
+            ("mcp_sampling", sampling.server.as_str())
+        }
     }
 }

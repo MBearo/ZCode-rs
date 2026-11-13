@@ -26,42 +26,75 @@ use crate::row::WithParts;
 use crate::tool_parts;
 
 pub fn hydrate(active: &[Cow<'_, WithParts>]) -> Vec<Message> {
-    let mut out = Vec::with_capacity(active.len());
-    // 等着排在某一行之后的结果（位置键，node-store.md §4.6）；还没走到的行才能等。
-    let ahead: HashSet<&str> = active.iter().map(|record| record.id()).collect();
+    assemble(
+        active
+            .iter()
+            .map(|record| (record.id(), piece(record)))
+            .collect(),
+    )
+}
+
+/// 一条消息记录换出的内核消息（还没拼，node-store.md §5.4）：先是它自己的（压缩边界、user / assistant），再是它拆出来的结果与各自的位置键。
+/// 只看这一条记录：冷读取逐条解码时换完就丢掉这一条的 JSON。
+#[derive(Debug, Clone, Default)]
+pub struct Piece {
+    own: Vec<Message>,
+    results: Vec<(Option<String>, Message)>,
+}
+
+impl Piece {
+    /// 这条记录换出的消息里有没有开回合的用户输入（没有回合记录的历史按它切回合，node-store.md §5.6）。
+    pub fn opens_turn(&self) -> bool {
+        self.own
+            .iter()
+            .any(rust_cli_kernel_api::turn_walk::opens_turn)
+    }
+}
+
+pub fn piece(record: &WithParts) -> Piece {
+    let mut piece = Piece::default();
+    match record.info["role"].as_str() {
+        Some("user") => {
+            // 压缩摘要之前还原边界（docs/specs/rust-cli/compact.md §6）。
+            if truthy(record.info.get("summary")) {
+                piece.own.extend(crate::compaction::hydrate_boundary(
+                    &record.parts,
+                    record.id(),
+                ));
+            }
+            piece
+                .own
+                .extend(crate::notices::hydrate(record).or_else(|| user(record)));
+        }
+        Some("assistant") => {
+            let tools = tool_parts::selected(&record.parts);
+            piece.own.extend(assistant(record, &tools));
+            piece.results = tool_parts::results(&MessageId::new(record.id()), &tools);
+        }
+        _ => {}
+    }
+    piece
+}
+
+/// 按活动历史的顺序把片段接起来：结果按位置键排在它指向的那一行之后（那一行还没走到时才等，node-store.md §4.6），没有位置键的紧跟它的 assistant。
+pub fn assemble(order: Vec<(&str, Piece)>) -> Vec<Message> {
+    let mut out = Vec::with_capacity(order.len());
+    // 等着排在某一行之后的结果；还没走到的行才能等。
+    let ahead: HashSet<&str> = order.iter().map(|(id, _)| *id).collect();
     let mut waiting: HashMap<String, Vec<Message>> = HashMap::new();
     let mut passed: HashSet<&str> = HashSet::new();
-    for record in active {
-        passed.insert(record.id());
-        match record.info["role"].as_str() {
-            Some("user") => {
-                // 压缩摘要之前还原边界（docs/specs/rust-cli/compact.md §6）。
-                if truthy(record.info.get("summary")) {
-                    out.extend(crate::compaction::hydrate_boundary(
-                        &record.parts,
-                        record.id(),
-                    ));
+    for (id, piece) in order {
+        passed.insert(id);
+        out.extend(piece.own);
+        for (after, result) in piece.results {
+            match after {
+                Some(row) if ahead.contains(row.as_str()) && !passed.contains(row.as_str()) => {
+                    waiting.entry(row).or_default().push(result);
                 }
-                out.extend(crate::notices::hydrate(record).or_else(|| user(record)));
+                _ => out.push(result),
             }
-            Some("assistant") => {
-                let tools = tool_parts::selected(&record.parts);
-                out.extend(assistant(record, &tools));
-                let id = MessageId::new(record.id());
-                for (after, result) in tool_parts::results(&id, &tools) {
-                    match after {
-                        Some(row)
-                            if ahead.contains(row.as_str()) && !passed.contains(row.as_str()) =>
-                        {
-                            waiting.entry(row).or_default().push(result);
-                        }
-                        _ => out.push(result),
-                    }
-                }
-            }
-            _ => {}
         }
-        out.extend(waiting.remove(record.id()).unwrap_or_default());
+        out.extend(waiting.remove(id).unwrap_or_default());
     }
     out
 }
@@ -92,12 +125,17 @@ fn user(record: &WithParts) -> Option<Message> {
         .parts
         .iter()
         .filter_map(|part| {
-            // 人类输入的图片（Node `file` part，tui-input.md §3.2）按 part 的顺序读回；其他附件与读不出的
-            // 图片仍然不读（node-store.md §5）。
+            // 人类输入的图片（Node `file` part，tui-input.md §3.2）与 PDF（node-store.md §4.4.2）按 part 的顺序读回；其他附件与
+            // 读不出的媒体仍然不读（node-store.md §5）。
             if part["type"] == "file" {
+                // 用户附上的是哪个文件（node-store.md §4.4.2）：本工程与 Node 写的同一个键
+                let origin = crate::tool_content::origin_of(part);
                 return match crate::tool_content::from_file_part(part) {
                     ToolResultContent::Image { source } if !summary => {
-                        Some(ContentBlock::Image { source })
+                        Some(ContentBlock::Image { source, origin })
+                    }
+                    ToolResultContent::Document { source } if !summary => {
+                        Some(ContentBlock::Document { source, origin })
                     }
                     _ => None,
                 };

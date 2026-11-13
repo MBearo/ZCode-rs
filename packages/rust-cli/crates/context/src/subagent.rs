@@ -48,7 +48,7 @@ impl PromptAssembler {
             .shown_facts(request, facts.as_ref())
             .await
             .and_then(|facts| {
-                environment::announce(history, &facts, &self.config.additional_directories)
+                environment::announce(history, &facts, &request.additional_directories)
             })
         {
             out.push(self.attachment(environment::SOURCE, found));

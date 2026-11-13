@@ -218,3 +218,24 @@ fn in_a_remote_shell_the_link_is_folded_out_in_full() {
     assert!(has(&lines, "https://example.com/sign-in"), "{lines:#?}");
     assert!(!has(&lines, "Opened the sign-in page"), "{lines:#?}");
 }
+
+/// 按词删除（tui-input.md §5）：修前 ctrl / alt 加 ⌫ 只删一个字素。key 只在末尾编辑，删后一个词什么都不做。
+#[test]
+fn ctrl_backspace_kills_a_word_of_the_key() {
+    let mut app = app_with(Lang::En, "");
+    app.open_door(None);
+    app.door_key(key(KeyCode::Char('3')));
+    app.door_key(key(KeyCode::Char('2')));
+    assert!(app.on_paste("sk-1234 typo").is_none());
+    app.door_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL));
+    app.door_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL));
+    app.door_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT));
+    assert!(app.composer.is_empty());
+    assert_eq!(
+        app.door_key(key(KeyCode::Enter)),
+        Some(Some(Action::ConfigureKey {
+            family: Family::Bigmodel,
+            key: RedactedString::new("sk-1234".to_owned()),
+        }))
+    );
+}

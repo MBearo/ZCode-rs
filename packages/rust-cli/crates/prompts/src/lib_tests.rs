@@ -108,7 +108,7 @@ fn the_context_window_comes_from_the_configuration_then_the_card() {
         models::context_window(&format!("{OPUS_5_5}[1m]"), None),
         1_000_000
     );
-    // GLM 借形状不借窗口（工作线 F121）：配置没给时是缺省窗口。
+    // GLM 只借内核行为、不借窗口（工作线 F121，MO-1）：配置没给时是缺省窗口。
     assert_eq!(
         models::context_window(GLM_5, None),
         models::DEFAULT_CONTEXT_WINDOW

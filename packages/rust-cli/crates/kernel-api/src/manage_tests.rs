@@ -67,10 +67,12 @@ fn entries_round_trip() {
         reason: Some("spawn failed".to_owned()),
         tools: 0,
         machine: Default::default(),
+        auth: None,
     };
     let json = serde_json::to_value(&server).unwrap();
     assert_eq!(json["state"], "failed");
     assert!(json.get("machine").is_none());
+    assert!(json.get("auth").is_none());
     assert_eq!(
         serde_json::from_value::<McpServerInfo>(json).unwrap(),
         server
@@ -85,6 +87,19 @@ fn entries_round_trip() {
     assert_eq!(
         serde_json::from_value::<McpServerInfo>(json).unwrap(),
         remote
+    );
+    // 要授权的远程服务器（MCP-OAUTH，ext.md §3.12.7）。
+    let needs_auth = McpServerInfo {
+        state: McpServerState::NeedsAuth,
+        auth: Some(McpAuthState::SignedOut),
+        ..remote
+    };
+    let json = serde_json::to_value(&needs_auth).unwrap();
+    assert_eq!(json["state"], "needs_auth");
+    assert_eq!(json["auth"], "signed_out");
+    assert_eq!(
+        serde_json::from_value::<McpServerInfo>(json).unwrap(),
+        needs_auth
     );
 }
 

@@ -1,6 +1,7 @@
 //! 后台任务的查看与停止（tui-display.md §3.1）：命令来自执行环境的账本（带输出末尾），子代理来自 agents；
 //! `StopTask` 交给 agents 的停止路径，回执带它的文字。修复线 F34：子代理列表与后台任务的同一份快照。
 
+use rust_cli_kernel_api::admission::Refusal;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
@@ -413,6 +414,7 @@ async fn stop_task_goes_through_the_agents_stop_path() {
     assert_eq!(
         ack,
         Ack::Rejected {
+            refusal: Refusal::NotFound,
             reason: "No task found with ID: nope".to_owned()
         }
     );

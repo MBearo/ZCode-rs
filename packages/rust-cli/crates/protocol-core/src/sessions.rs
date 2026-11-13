@@ -58,9 +58,9 @@ impl<S> Drop for Bridged<S> {
 
 type Opening<S> = Arc<tokio::sync::OnceCell<Result<Arc<Bridged<S>>, KernelError>>>;
 
-/// 打开着的会话的表。
+/// 打开着的会话的表。一个进程可以有多套内核（App 的共享进程每个工作区一套，docs/specs/rust-cli/app-protocol.md §15）：
+/// 打开时由调用方给出这个会话所在的那一套。
 pub struct SessionBridge<S> {
-    kernel: Arc<dyn Kernel>,
     spawner: Spawner,
     /// 一批事件的窗口。
     window: Duration,
@@ -68,17 +68,12 @@ pub struct SessionBridge<S> {
 }
 
 impl<S: SessionSink> SessionBridge<S> {
-    pub fn new(kernel: Arc<dyn Kernel>, spawner: Spawner, window: Duration) -> Self {
+    pub fn new(spawner: Spawner, window: Duration) -> Self {
         Self {
-            kernel,
             spawner,
             window,
             open: Mutex::new(HashMap::new()),
         }
-    }
-
-    pub fn kernel(&self) -> &Arc<dyn Kernel> {
-        &self.kernel
     }
 
     fn table(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, Opening<S>>> {
@@ -91,10 +86,11 @@ impl<S: SessionSink> SessionBridge<S> {
         cell.get().and_then(|opened| opened.as_ref().ok().cloned())
     }
 
-    /// 打开会话（已经打开时直接给出）。`make` 用打开时的视图造接收方；之后的事件都交给它。同一个会话的并发打开
-    /// 只开一次（后到的等先到的结果）；打开失败时不留记录，下次再试。
+    /// 打开会话（已经打开时直接给出）。`kernel` 是这个会话所在的那一套内核；`make` 用打开时的视图造接收方，之后的
+    /// 事件都交给它。同一个会话的并发打开只开一次（后到的等先到的结果）；打开失败时不留记录，下次再试。
     pub async fn open<F>(
         &self,
+        kernel: &Arc<dyn Kernel>,
         session: &SessionId,
         make: F,
     ) -> Result<Arc<Bridged<S>>, KernelError>
@@ -104,7 +100,7 @@ impl<S: SessionSink> SessionBridge<S> {
         let cell = self.table().entry(session.clone()).or_default().clone();
         let opened = cell
             .get_or_init(|| async move {
-                let handle = self.kernel.open_session(session).await?;
+                let handle = kernel.open_session(session).await?;
                 let view = handle.view().await?;
                 let sink = Arc::new(make(&handle, &view));
                 let (jobs, queue) = mpsc::unbounded_channel();

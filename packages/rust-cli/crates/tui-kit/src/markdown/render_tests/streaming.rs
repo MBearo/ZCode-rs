@@ -1,11 +1,11 @@
 //! 流式回答：`Written` 标记、笔尖、隐藏的词尾、开着的代码块、到达中的表格与落定。
 //! 移植自 packages/tui/tui/test/src/zcode/tui/markdown/MarkdownRenderSuite.scala（feat/tui a2bf878b34）。
-use crate::markdown::render::{HIDDEN, SETTLED, Tail, answer, render, rides_tail, waits};
+use crate::markdown::render::{HIDDEN, SETTLED, Tail, render, rides_tail, waits};
 use crate::render::{Color, Span, Style, StyledLine, attr};
 use crate::theme::ease;
 use crate::theme::theme::Theme;
 
-use super::{doc, laid, lines, lines_at, rich_theme, v};
+use super::{answer, doc, laid, lines, lines_at, rich_theme, v};
 
 /// 流式回答的尾巴，笔尖 `█` 用 brand（§4.2「笔」）。
 fn nib() -> Span {
@@ -29,7 +29,7 @@ fn a_streaming_answers_letters_are_in_their_own_ink_marked_as_written_and_the_ni
     let rich = rich_theme();
     let ls = laid(&answer(&doc("hello `x`"), Some(&streaming()), &rich), 60);
     let last = ls.last().unwrap();
-    assert_eq!(last.plain(), "   hello `x`█");
+    assert_eq!(last.plain(), "   hello x█");
     assert_eq!(last.spans.last().unwrap(), &nib());
     let hello = last
         .spans

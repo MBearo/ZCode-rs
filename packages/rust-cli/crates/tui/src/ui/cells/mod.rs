@@ -235,7 +235,7 @@ pub fn lines(cell: &Cell<'_>, ctx: &Ctx<'_>) -> Vec<StyledLine> {
             ctx.width,
         ),
         (Kind::Interrupted, _) => messages::interrupted(ctx),
-        (Kind::Duration, _) => duration_cell(cell, None, ctx),
+        (Kind::Duration, _) => duration_cell(cell, None, None, ctx),
         _ => Vec::new(),
     }
 }
@@ -259,20 +259,22 @@ pub fn lay_out(cell: &Cell<'_>, ctx: &Ctx<'_>, opened: bool) -> (Vec<StyledLine>
     }
 }
 
+pub(crate) use self::duration::footer as turn_footer;
 pub use messages::{Door, error_lines, header, notice_entry, user};
 /// 数字与时长的写法：唯一定义在 kernel-api `metering`（F58）。
 pub(crate) use rust_cli_kernel_api::metering::format_duration as duration;
 pub use shell::{input as shell_input, output as shell_output};
 
 /// 回合结束那一行的块（修复线 F118）：`still_running` 是调用方每次画时现取的在跑的命令（`manage::pill`，transcript 给，
-/// 别处为 None）。
+/// 别处为 None）；`age` 是它到达之后的 tick（还在落定时，transcript 给）。
 pub(crate) fn duration_cell(
     cell: &Cell<'_>,
     still_running: Option<&str>,
+    age: Option<i64>,
     ctx: &Ctx<'_>,
 ) -> Vec<StyledLine> {
     match &cell.rows[0].body {
-        Body::Duration(line) => duration::lines(line, still_running, ctx),
+        Body::Duration(line) => duration::lines(line, still_running, age, ctx),
         _ => Vec::new(),
     }
 }

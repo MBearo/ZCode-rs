@@ -16,6 +16,7 @@ use std::process::{Output, Stdio};
 use std::sync::{Arc, Mutex};
 use system_env::KeepSystem as _;
 
+use rust_cli_base::js::uri::decode_uri_component;
 use serde_json::{Value, json};
 
 const REPLY: &str = concat!(
@@ -173,23 +174,6 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// `decodeURIComponent`（键里只有 ASCII 的百分号编码）。
-fn decode(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::new();
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' {
-            out.push(u8::from_str_radix(&text[index + 1..index + 3], 16).unwrap());
-            index += 3;
-        } else {
-            out.push(bytes[index]);
-            index += 1;
-        }
-    }
-    String::from_utf8(out).unwrap()
-}
-
 #[test]
 fn print_mode_uses_the_individual_plan_from_the_app_login() {
     for family in ["zai", "bigmodel"] {
@@ -222,7 +206,7 @@ fn print_mode_uses_the_individual_plan_from_the_app_login() {
             .unwrap()
             .keys()
             .filter_map(|key| key.strip_prefix("project-key-location:v1:"))
-            .map(decode)
+            .map(|key| decode_uri_component(key).unwrap())
             .collect();
         let profile = golden()["logins"][family]["profileId"].clone();
         let expected = json!([url, family, profile, null, 1, "non-team"]).to_string();

@@ -1,6 +1,7 @@
 //! 回合结束那一行的排版（docs/specs/rust-cli/tui-display.md §2.7，修复线 F118）。
 use rust_cli_kernel_api::ids::TurnId;
 use rust_cli_kernel_api::turn_duration::TurnDuration;
+use rust_cli_tui_kit::app::widgets::lattice;
 use rust_cli_tui_kit::render::attr;
 
 use super::*;
@@ -29,7 +30,7 @@ fn shown(line: &TurnDuration, still: Option<&str>, lang: Lang, width: usize) -> 
         width,
         ..ctx(&colors, false)
     };
-    lines(line, still, &ctx).iter().map(plain).collect()
+    lines(line, still, None, &ctx).iter().map(plain).collect()
 }
 
 #[test]
@@ -106,7 +107,12 @@ fn a_finished_turn_reads_verb_duration_and_done_time() {
     );
     assert_eq!(
         shown(&line("turn_1", 400, 0), None, Lang::En, 80),
-        [" ✻ Worked for 0s · done 4:52 AM"]
+        [" ✻ Worked for 1s · done 4:52 AM"]
+    );
+    // 向上取整到整秒（同工作段的思考用时）：1.2 秒写 2s，不写 1s。
+    assert_eq!(
+        shown(&line("turn_1", 1_200, 0), None, Lang::En, 80),
+        [" ✻ Worked for 2s · done 4:52 AM"]
     );
     assert_eq!(
         shown(&line("turn_1", 3_723_000, 0), None, Lang::Zh, 80),
@@ -118,7 +124,7 @@ fn a_finished_turn_reads_verb_duration_and_done_time() {
 fn running_background_commands_are_named_at_the_end() {
     assert_eq!(
         shown(&line("turn_3", 0, 0), Some("1 monitor"), Lang::En, 80),
-        [" ✻ Brewed for 0s · done 4:52 AM · 1 monitor still running"]
+        [" ✻ Brewed for 1s · done 4:52 AM · 1 monitor still running"]
     );
     assert_eq!(
         shown(
@@ -127,7 +133,7 @@ fn running_background_commands_are_named_at_the_end() {
             Lang::En,
             80
         ),
-        [" ✻ Brewed for 0s · done 4:52 AM · 1 shell, 2 monitors still running"]
+        [" ✻ Brewed for 1s · done 4:52 AM · 1 shell, 2 monitors still running"]
     );
     assert_eq!(
         shown(
@@ -136,7 +142,7 @@ fn running_background_commands_are_named_at_the_end() {
             Lang::Zh,
             80
         ),
-        [" ✻ 用时 0s · 完成于 4:52 · 1 shell、2 monitor 仍在运行"]
+        [" ✻ 用时 1s · 完成于 4:52 · 1 shell、2 monitor 仍在运行"]
     );
 }
 
@@ -156,7 +162,7 @@ fn waiting_for_background_agents_replaces_the_line_with_a_bold_count() {
     );
     let colors = Colors::new(ColorLevel::TrueColor, Some((0, 0, 0)));
     let ctx = ctx(&colors, false);
-    let rendered = lines(&line("turn_1", 0, 3), None, &ctx);
+    let rendered = lines(&line("turn_1", 0, 3), None, None, &ctx);
     let count = rendered[0]
         .spans
         .iter()
@@ -184,7 +190,7 @@ fn a_narrow_terminal_wraps_under_the_text() {
             .map(|row| row.trim_start_matches(" ✻ ").trim())
             .collect::<Vec<_>>()
             .join(" "),
-        "Brewed for 0s · done 4:52 AM · 1 monitor still running"
+        "Brewed for 1s · done 4:52 AM · 1 monitor still running"
     );
 }
 
@@ -197,7 +203,7 @@ fn the_line_wraps_at_the_body_width_on_a_wide_terminal() {
         ..ctx(&colors, false)
     };
     let still = "1 shell, ".repeat(20);
-    let rendered = lines(&line("turn_3", 0, 0), Some(&still), &ctx);
+    let rendered = lines(&line("turn_3", 0, 0), Some(&still), None, &ctx);
     assert!(rendered.len() > 1);
     assert!(rendered.iter().all(|row| row.width() <= 99), "{rendered:?}");
 }
@@ -210,7 +216,7 @@ fn the_whole_line_is_quiet_in_both_themes() {
         Colors::new(ColorLevel::TrueColor, Some((255, 255, 255))),
     ] {
         let ctx = ctx(&colors, false);
-        let rendered = lines(&line("turn_3", 0, 0), Some("1 shell"), &ctx);
+        let rendered = lines(&line("turn_3", 0, 0), Some("1 shell"), None, &ctx);
         for span in rendered.iter().flat_map(|line| line.spans.iter()) {
             if span.text.trim().is_empty() {
                 continue;
@@ -218,4 +224,98 @@ fn the_whole_line_is_quiet_in_both_themes() {
             assert_eq!(span.style, ctx.ink.theme.fg3, "{span:?}");
         }
     }
+}
+
+/// 回合的页脚是结束那一行的现在时（tui-kit.md §4.0「尾巴」）：同一个种子挑同一对动词；不满 1 秒只写动词，按整秒向下取。
+#[test]
+fn the_footer_is_the_present_tense_of_the_end_line() {
+    for (seed, past, now) in [
+        ("t", "Cooked", "Cooking"),
+        ("turn_1", "Worked", "Working"),
+        ("turn_3", "Brewed", "Brewing"),
+    ] {
+        assert_eq!((verb(seed), verb_ing(seed)), (past, now), "{seed:?}");
+    }
+    let colors = Colors::new(ColorLevel::TrueColor, Some((0, 0, 0)));
+    let at = |ms: u64, lang: Lang| {
+        let ctx = Ctx {
+            lang,
+            ..ctx(&colors, false)
+        };
+        footer("t", ms, ctx.ink.theme.fg3, None, &ctx)
+            .iter()
+            .map(plain)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(at(999, Lang::En), [" ✻ Cooking"]);
+    assert_eq!(at(125_999, Lang::En), [" ✻ Cooking for 2m 5s"]);
+    assert_eq!(at(7_000, Lang::Zh), [" ✻ 用时 7s"]);
+    assert_eq!(at(500, Lang::Zh), [" ✻ 用时"]);
+}
+
+/// 结束那一行到达时落定：`✻` 从 brand 落到 fg3，` · done …` 从底色升起；4 个 tick 之后与落定的样子相同。
+#[test]
+fn the_end_line_settles_when_it_arrives() {
+    // 终端报了前景与背景：rich 主题（落定只在 rich 主题里有）。
+    let colors =
+        Colors::new(ColorLevel::TrueColor, Some((0, 0, 0))).with_foreground(Some((255, 255, 255)));
+    let ctx = ctx(&colors, false);
+    assert!(ctx.ink.theme.rich);
+    let fg3 = ctx.ink.theme.fg3.fg_color();
+    let at = |age: Option<i64>| lines(&line("t", 125_000, 0), None, age, &ctx);
+    let fresh = at(Some(0));
+    let star = fresh[0].spans.iter().find(|span| span.text == "✻").unwrap();
+    assert_ne!(star.style.fg_color(), fg3, "the star starts bright");
+    let done = fresh[0]
+        .spans
+        .iter()
+        .find(|span| span.text.contains("done"))
+        .unwrap();
+    assert_ne!(
+        done.style.fg_color(),
+        fg3,
+        "the done part rises from the ground"
+    );
+    let head = fresh[0]
+        .spans
+        .iter()
+        .find(|span| span.text.contains("Cooked"))
+        .unwrap();
+    assert_eq!(
+        head.style.fg_color(),
+        fg3,
+        "the sentence itself is already there"
+    );
+    assert_eq!(at(Some(4)), at(None));
+}
+
+/// 点阵在时它的光带接着走过页脚的动词（同一个相位），不走 `for <用时>`；点阵不在时动词不动。
+#[test]
+fn the_dots_light_sweeps_the_footer_verb() {
+    let colors = Colors::new(ColorLevel::TrueColor, Some((0, 0, 0)));
+    let ctx = ctx(&colors, false);
+    let fg3 = ctx.ink.theme.fg3;
+    // 光带正落在动词第 2 个字上的那个 tick。
+    let age = (0..lattice::PERIOD_TICKS)
+        .find(|&a| lattice::band_k(2, a) > 0.9)
+        .unwrap();
+    let swept = footer("t", 125_000, fg3, Some(age), &ctx);
+    let text: String = swept[0].spans.iter().map(|sp| &*sp.text).collect();
+    assert_eq!(text.trim_end(), " ✻ Cooking for 2m 5s");
+    let lit = swept[0].spans.iter().find(|sp| sp.text == "o").unwrap();
+    assert_ne!(lit.style, fg3, "the band is on the verb");
+    let rest = swept[0]
+        .spans
+        .iter()
+        .find(|sp| sp.text.contains("for"))
+        .unwrap();
+    assert_eq!(rest.style, fg3, "the duration stays quiet");
+    let still = footer("t", 125_000, fg3, None, &ctx);
+    assert!(
+        still[0]
+            .spans
+            .iter()
+            .filter(|sp| !sp.text.trim().is_empty() && sp.text != "✻")
+            .all(|sp| sp.style == fg3)
+    );
 }

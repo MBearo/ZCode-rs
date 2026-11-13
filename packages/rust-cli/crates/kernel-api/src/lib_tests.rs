@@ -7,8 +7,8 @@ use serde_json::json;
 use crate::clock::civil_date;
 use crate::env::{EnvError, EnvFacts, EnvPath, OperationContext, Origin, WorkspaceRef};
 use crate::ids::{
-    EnvironmentId, Generation, InteractionId, MessageId, OperationId, OwnerEpoch, RunId, SessionId,
-    ToolUseId, TraceId,
+    EnvironmentId, Generation, InteractionId, MessageId, OperationId, RunId, SessionId, ToolUseId,
+    TraceId,
 };
 use crate::listing::{ListingEntry, Listings};
 use crate::message::{
@@ -21,7 +21,7 @@ use crate::model::{
 use crate::orchestration::{InteractionRequest, QueryError};
 use crate::provider::{CatalogModel, ModelCatalog, WireProtocol};
 use crate::session_api::{KernelEvent, SequencedEvent};
-use crate::store::{Fact, FactBatch, LoadedSession, SessionKind, SessionMeta};
+use crate::store::{Fact, FactBatch, LoadedSession, SessionKind, SessionMeta, TurnRecord};
 use crate::tool::ToolError;
 
 fn round_trip<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(value: &T) {
@@ -64,7 +64,6 @@ fn nested_errors_keep_both_tags() {
 #[test]
 fn facts_and_events_round_trip() {
     round_trip(&FactBatch {
-        owner_epoch: OwnerEpoch::LOCAL,
         command: None,
         facts: vec![Fact::MessageAppended {
             message: assistant(),
@@ -111,11 +110,58 @@ fn loaded_sessions_round_trip_with_open_work() {
         turn: None,
         last_turn_failed: true,
         earlier: vec![assistant()],
+        turns: vec![TurnRecord {
+            turn: crate::ids::TurnId::new("turn_1"),
+            first: MessageId::new("msg_1"),
+            origin: crate::session_api::TurnOrigin::Input,
+            started_at: 7,
+            command: Some(crate::ids::CommandId::new("c1")),
+            ended: None,
+            fell_back: None,
+            works: Vec::new(),
+            compactions: Vec::new(),
+        }],
+        inputs: vec![crate::input_extras::InputRecord::new(MessageId::new(
+            "msg_1",
+        ))],
+        sources: vec![crate::store::InputSource {
+            message: MessageId::new("msg_1"),
+            command: crate::ids::CommandId::new("c1"),
+        }],
+        output_heads: vec![crate::command_output::ToolOutputHead {
+            tool_use: crate::ids::ToolUseId::new("toolu_1"),
+            head: crate::command_output::CommandOutputHead {
+                head: "line-1".to_owned(),
+                output_file: "/tmp/zcode-1000/sess_1/tasks/b1.output".to_owned(),
+            },
+        }],
+        tool_times: vec![crate::metering::ToolTime {
+            tool_use: crate::ids::ToolUseId::new("toolu_1"),
+            started_at: 10,
+            ended_at: 12,
+        }],
+        plans: vec![crate::plan::ShownPlan {
+            tool_use: crate::ids::ToolUseId::new("toolu_2"),
+            plan: "# Plan".to_owned(),
+            path: "/work/.zcode/plans/plan-sess_1.md".to_owned(),
+        }],
+        reverted: Vec::new(),
     };
     round_trip(&loaded);
     // 没有这些字段的旧结果也能读，读出来是空清单。
     let mut old = serde_json::to_value(&loaded).unwrap();
-    for key in ["checkpoints", "last_turn_failed", "earlier"] {
+    for key in [
+        "checkpoints",
+        "last_turn_failed",
+        "earlier",
+        "turns",
+        "inputs",
+        "sources",
+        "output_heads",
+        "tool_times",
+        "plans",
+        "reverted",
+    ] {
         old.as_object_mut().unwrap().remove(key);
     }
     // 工作线 F130 之前的结果带待回答的交互：多出的键忽略。
@@ -126,6 +172,13 @@ fn loaded_sessions_round_trip_with_open_work() {
     assert!(old.checkpoints.is_empty());
     assert!(!old.last_turn_failed);
     assert!(old.earlier.is_empty());
+    assert!(old.inputs.is_empty());
+    assert!(old.turns.is_empty());
+    assert!(old.sources.is_empty());
+    assert!(old.output_heads.is_empty());
+    assert!(old.tool_times.is_empty());
+    assert!(old.plans.is_empty());
+    assert!(old.reverted.is_empty());
 }
 
 #[test]
@@ -169,6 +222,11 @@ fn context_inputs_round_trip() {
         }],
         agents: Vec::new(),
         skills: Vec::new(),
+        dynamic_skills: vec![crate::listing::DynamicSkillDir {
+            dir: "/work/pkg/.zcode/skills".to_owned(),
+            display: "pkg/.zcode/skills".to_owned(),
+            names: vec!["nested".to_owned()],
+        }],
     });
     // 旧的事实快照没有新增的字段，也能读；以前带的附加目录（现在归会话配置，deployment.md §21）忽略。
     let old: EnvFacts = serde_json::from_value(json!({
@@ -222,6 +280,7 @@ fn attachment_blocks_live_in_data() {
             media_type: "image/png".to_owned(),
             data: "iVBORw0KGgo=".to_owned(),
         },
+        origin: None,
     };
     let attachment = |data: serde_json::Value| AttachmentMessage {
         id: MessageId::new("m"),
@@ -478,6 +537,7 @@ fn question_and_plan_answers_have_a_stable_shape() {
             request: InteractionRequest::Question {
                 tool_use: ToolUseId::new("tu1"),
                 questions: json!([]),
+                asked_by: None,
             },
         }),
     };
@@ -538,3 +598,46 @@ fn checkpoint() -> crate::store::WorkspaceCheckpoint {
 
 #[path = "lib_tests_more.rs"]
 mod more;
+
+/// `TurnFinished` 带回合结束的时刻与用时（session-lifecycle.md §10.36）。
+#[test]
+fn turn_finished_round_trips_with_its_time() {
+    round_trip(&KernelEvent::TurnFinished {
+        turn: crate::ids::TurnId::new("turn_1"),
+        outcome: crate::session_api::TurnOutcome::Interrupted,
+        usage: None,
+        time: crate::session_api::TurnTime {
+            ended_at: 4_000,
+            active_ms: 3_000,
+        },
+        files: vec![crate::session_api::TurnFileChange {
+            change: crate::session_api::FileChange {
+                path: "/work/a.txt".to_owned(),
+                additions: 1,
+                deletions: 0,
+                machine: crate::ids::MachineName::primary(),
+            },
+            writes: 1,
+            tools: vec!["Write".to_owned()],
+        }],
+    });
+}
+
+/// 工具的开工时刻与随结果落库的起止（session-lifecycle.md §10.37）。
+#[test]
+fn tool_times_round_trip_in_events() {
+    let tool_use = crate::ids::ToolUseId::new("toolu_1");
+    round_trip(&KernelEvent::ToolStarted {
+        tool_use: tool_use.clone(),
+        name: "Read".to_owned(),
+        input: serde_json::json!({"file_path": "/w/a"}),
+        started_at: 1_000,
+    });
+    round_trip(&KernelEvent::ToolTimeRecorded {
+        time: crate::metering::ToolTime {
+            tool_use,
+            started_at: 1_000,
+            ended_at: 1_250,
+        },
+    });
+}

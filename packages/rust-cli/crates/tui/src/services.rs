@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
+use futures_util::stream::BoxStream;
 use rust_cli_tui_kit::app::widgets::usage::{
     PlanDetail, PlanQuota, UsageModel, UsagePlan, UsageRange,
 };
@@ -19,6 +20,12 @@ pub use rust_cli_tui_ports::services::{
 /// 发送时刻（毫秒）。
 pub trait HistoryRecorder: Send + Sync {
     fn record(&self, text: &str, at_ms: u64);
+}
+
+/// 用系统的打开方式打开回答里的链接（tui-select.md §10）：界面不起进程，入口起（同登录打开浏览器）。启动成功即算打开，
+/// 不等它结束；失败时给出原因。
+pub trait Opener: Send + Sync {
+    fn open(&self, url: &str) -> Result<(), String>;
 }
 
 /// 配置的 `compact.autoThresholdTokens`（compact.md §2.3）的那一份：进程里一份，内核每次判定现读，设置写回后换掉它。
@@ -102,6 +109,12 @@ pub type PeekFile = Arc<
         + Sync,
 >;
 
+/// 钥匙串的提示（platform.md §13.12）：入口在本进程第一次访问系统钥匙串之前发一个信号，界面在 footer 提示一句。
+pub trait KeychainNotices: Send + Sync {
+    /// 信号流；界面开始时取一次。
+    fn notices(&self) -> BoxStream<'static, ()>;
+}
+
 /// 入口注入的服务。
 ///
 /// 架构整理 U13：以前 7 个服务都是 `Option`，入口除了远端机器都给了，`None` 的分支（“不可用”的提示、不写配置、不做
@@ -136,7 +149,11 @@ pub struct Services {
     pub file_len: Option<FileLen>,
     /// `/usage` 的套餐用量；没有时卡说读不到（同 cli host 的「本版不可用」）。
     pub plan_usage: Option<Arc<dyn PlanUsage>>,
+    /// 访问钥匙串之前的提示（macOS 的交互界面，tui.md §7.10）；没有时不提示。
+    pub keychain: Option<Arc<dyn KeychainNotices>>,
     /// `@` 面板的预览读一个文件（工作区，相对它的路径；Puffin host 的 `peek`）：行数、大小与前 4 行；入口只读本机工作区里的，
     /// 远端的回答 `Missing`。没有时预览只有名字与路径。
     pub peek_file: Option<PeekFile>,
+    /// 单击回答里的链接时打开它（tui-select.md §10）；没有时链接只有样子、不能点。
+    pub opener: Option<Arc<dyn Opener>>,
 }

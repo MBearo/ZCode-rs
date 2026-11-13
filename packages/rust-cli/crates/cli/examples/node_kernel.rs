@@ -78,6 +78,7 @@ async fn kernel(dir: &str, base_url: Option<&str>) -> Result<LocalKernel> {
         search_tools: false,
         task_tools: None,
         limits: Default::default(),
+        additional_directories: Vec::new(),
     };
     Ok(LocalKernel::new(ports, defaults))
 }
@@ -157,8 +158,9 @@ async fn rewind(dir: &str, session: &str, target: &str, scope: &str) -> Result<V
     // 拒绝（例如代码回退遇到冲突）也是结果：原文交给脚本比较。
     let result = match ack {
         Ack::Accepted { result } => json!({"accepted": serde_json::to_value(result)?}),
-        Ack::Rejected { reason } => json!({"rejected": reason}),
-        Ack::Duplicate => bail!("the rewind was a duplicate"),
+        Ack::OutcomeUnknown { reason } => json!({"unknown": reason}),
+        Ack::Rejected { reason, .. } => json!({"rejected": reason}),
+        Ack::Duplicate { .. } => bail!("the rewind was a duplicate"),
     };
     let _ = handle.close(EndReason::Other).await;
     Ok(result)

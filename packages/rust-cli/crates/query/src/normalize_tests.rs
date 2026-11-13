@@ -237,6 +237,33 @@ fn display_only_attachments_are_left_out() {
     assert_eq!(texts(&api[0]), ["hi"]);
 }
 
+/// 只有附件、没有正文的输入（session-lifecycle.md §10.14）：用户消息没有内容块，不发一条空的 user 消息；没有附件跟在后面时
+/// 什么也不发，跟在后面的附件照常接在上一条之后。
+#[test]
+fn an_input_without_content_blocks_sends_no_empty_user_message() {
+    let empty = Message::User(UserMessage {
+        id: MessageId::new("u2"),
+        content: Vec::new(),
+        origin: UserOrigin::Human,
+    });
+    let answer = assistant("a1", vec![text("done")]);
+    let alone = normalize(&[human("u1", "hi"), answer.clone(), empty.clone()], &ON);
+    assert_eq!(alone.len(), 2);
+    assert!(alone.iter().all(|message| !message.content.is_empty()));
+    let followed = normalize(
+        &[
+            human("u1", "hi"),
+            answer,
+            empty,
+            attachment("f1", "file", "notes"),
+        ],
+        &ON,
+    );
+    assert_eq!(followed.len(), 3);
+    assert_eq!(followed[2].role, ApiRole::User);
+    assert_eq!(texts(&followed[2]), [reminder::wrap("notes")]);
+}
+
 fn marked(api: &[ApiMessage]) -> Vec<(usize, usize)> {
     api.iter()
         .enumerate()
@@ -324,6 +351,7 @@ fn image() -> ContentBlock {
             media_type: "image/png".to_owned(),
             data: "iVBORw0KGgo=".to_owned(),
         },
+        origin: None,
     }
 }
 
@@ -613,4 +641,31 @@ fn notices_and_models_without_system_turns_keep_the_old_place_for_queued_command
         texts(&api[3]),
         ["<task-notification>done</task-notification>"]
     );
+}
+
+/// 修 bug（CTX-P05，context.md §15.8 的 F12）：页面状态是网页给的不可信数据，支持对话中间 system 的模型下也留在 user
+/// 消息里、带着包装，不升成 `role: system` 轮。以前角色表里没有它，按 system 角色折进了 system 消息。
+#[test]
+fn page_state_stays_in_the_user_message_with_system_turns() {
+    let messages = [
+        human("u1", "explain"),
+        attachment(
+            "a1",
+            rust_cli_kernel_api::input_extras::PAGE_STATE_SOURCE,
+            "<page_state>\n[]\n</page_state>",
+        ),
+        attachment("a2", "environment", "# Environment"),
+    ];
+    let api = normalize(&messages, &ON);
+    assert_eq!(api.len(), 2);
+    assert_eq!(api[0].role, ApiRole::User);
+    assert_eq!(
+        texts(&api[0]),
+        [
+            "<system-reminder>\n<page_state>\n[]\n</page_state>\n</system-reminder>\n",
+            "explain"
+        ]
+    );
+    assert_eq!(api[1].role, ApiRole::System);
+    assert_eq!(texts(&api[1]), ["# Environment"]);
 }

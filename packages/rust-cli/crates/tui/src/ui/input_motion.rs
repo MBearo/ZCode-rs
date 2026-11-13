@@ -50,10 +50,11 @@ impl Motion {
         self.age(self.peek.as_ref().map(|(_, at)| *at))
     }
 
-    /// 还有东西在淡入（按动画节拍重画）。
-    pub fn moving(&self) -> bool {
+    /// 还有东西在淡入（按动画节拍重画）。`now` 是画出的那一帧的时刻（tui.md §4.1）。
+    pub fn moving(&self, now: Instant) -> bool {
         let fading = |at: &Instant| {
-            at.elapsed().as_millis() < u128::from(TICK_MS) * u128::try_from(TICKS).unwrap_or(0)
+            now.saturating_duration_since(*at).as_millis()
+                < u128::from(TICK_MS) * u128::try_from(TICKS).unwrap_or(0)
         };
         self.shell.as_ref().is_some_and(fading)
             || self.caps.values().any(fading)

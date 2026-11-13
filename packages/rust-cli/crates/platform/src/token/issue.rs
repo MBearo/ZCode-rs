@@ -150,7 +150,10 @@ impl ProjectTokens {
                 let location = location::resolve(&self.http, lookup).await?;
                 scope.session(&mut self.state.lock_unpoisoned())?;
                 store
-                    .mutate(|credentials| credentials.set(&key, &location.to_json()))
+                    .mutate(|credentials| {
+                        credentials.set(&key, &location.to_json());
+                        Ok(())
+                    })
                     .await
                     .map_err(|_| TokenError::RequestFailed)?;
                 location

@@ -15,7 +15,8 @@ use rust_cli_kernel_api::model::{
     ModelError, ModelNotice, ModelPort, ModelStreamItem, QuerySource,
 };
 use rust_cli_kernel_api::provider::{
-    Credential, EndpointQuery, ModelCapabilities, ModelEndpoint, ModelEndpoints, WireProtocol,
+    AccessDenial, Credential, EndpointAccess, EndpointQuery, ModelCapabilities, ModelEndpoint,
+    ModelEndpoints, WireProtocol,
 };
 use rust_cli_model::{ProviderModel, RouteOptions};
 use rust_cli_net::{Egress, NetworkPolicy};
@@ -30,6 +31,10 @@ struct Rotating {
     base_url: String,
     issued: Mutex<u32>,
     rejected: Mutex<Vec<String>>,
+    /// 被拒的端点带回的绑定，与 `rejected` 一一对应。
+    bindings: Mutex<Vec<Option<String>>>,
+    /// 每次取端点时查询里的顶层会话。
+    roots: Mutex<Vec<Option<String>>>,
 }
 
 #[async_trait]
@@ -38,10 +43,18 @@ impl ModelEndpoints for Rotating {
         let EndpointQuery {
             selection,
             rejected,
+            root,
             ..
         } = query;
-        if let Some(Credential::ApiKey(key)) = rejected.map(|endpoint| &endpoint.credential) {
+        self.roots
+            .lock()
+            .unwrap()
+            .push(root.map(|root| root.as_str().to_owned()));
+        if let Some(endpoint) = rejected
+            && let Credential::ApiKey(key) = &endpoint.credential
+        {
             self.rejected.lock().unwrap().push(key.expose().to_owned());
+            self.bindings.lock().unwrap().push(endpoint.binding.clone());
         }
         let mut issued = self.issued.lock().unwrap();
         *issued += 1;
@@ -58,6 +71,9 @@ impl ModelEndpoints for Rotating {
                 ..ModelCapabilities::default()
             },
             renewable: true,
+            binding: Some(format!("scope-{issued}")),
+            single_use: false,
+            access: EndpointAccess::default(),
         })
     }
 }
@@ -74,11 +90,7 @@ async fn a_rejected_account_credential_is_renewed_once_per_failure() {
         Reply::new(200).send(text_response(&["ok"])),
     ])
     .await;
-    let endpoints = Arc::new(Rotating {
-        base_url: server.url(),
-        issued: Mutex::new(0),
-        rejected: Mutex::new(Vec::new()),
-    });
+    let endpoints = Arc::new(rotating(server.url()));
     let egress = Arc::new(Egress::new(NetworkPolicy::default()).await.unwrap());
     let model = ProviderModel::new(
         egress,
@@ -101,6 +113,249 @@ async fn a_rejected_account_credential_is_renewed_once_per_failure() {
             .starts_with(&format!(r#"{{"model":"{}-api","#, models::GLM_5_3))
     );
     assert_eq!(*endpoints.rejected.lock().unwrap(), ["token-1"]);
+}
+
+/// 凭据来自来源的账号模型的替身（docs/specs/rust-cli/model.md §5.2「拒绝访问之后问来源」）：每次取端点给下一个令牌，记下查询里
+/// 拒绝访问的事实；`refuse` 时对带着它的查询回失败（来源认不出这次拒绝）。
+struct Asking {
+    base_url: String,
+    issued: Mutex<u32>,
+    denials: Mutex<Vec<AccessDenial>>,
+    refuse: bool,
+    /// 端点的协议与「凭据带着一次性校验」（空回复的厂商规则看这两样）。
+    protocol: WireProtocol,
+    single_use: bool,
+}
+
+/// 来源认不出时给的文字：调用方不该把它交给用户。
+const NOT_RECOVERABLE: &str = "the source cannot help with this denial";
+
+#[async_trait]
+impl ModelEndpoints for Asking {
+    async fn endpoint(&self, query: EndpointQuery<'_>) -> Result<ModelEndpoint, ModelError> {
+        if let Some(denied) = query.denied {
+            self.denials.lock().unwrap().push(denied.clone());
+            if self.refuse {
+                return Err(ModelError::Authentication {
+                    message: NOT_RECOVERABLE.to_owned(),
+                });
+            }
+        }
+        let mut issued = self.issued.lock().unwrap();
+        *issued += 1;
+        Ok(ModelEndpoint {
+            protocol: self.protocol,
+            base_url: self.base_url.clone(),
+            model: query.selection.model.clone(),
+            credential: Credential::ApiKey(RedactedString::new(format!("token-{issued}"))),
+            headers: Vec::new(),
+            body_patches: Vec::new(),
+            capabilities: ModelCapabilities::default(),
+            renewable: true,
+            binding: None,
+            single_use: self.single_use,
+            access: EndpointAccess::default(),
+        })
+    }
+}
+
+async fn asking_model(base_url: String, refuse: bool) -> (ProviderModel, Arc<Asking>) {
+    let endpoints = Asking {
+        base_url,
+        issued: Mutex::new(0),
+        denials: Mutex::new(Vec::new()),
+        refuse,
+        protocol: WireProtocol::AnthropicMessages,
+        single_use: false,
+    };
+    asking_with(endpoints, RouteOptions::default()).await
+}
+
+async fn asking_with(endpoints: Asking, options: RouteOptions) -> (ProviderModel, Arc<Asking>) {
+    let endpoints = Arc::new(endpoints);
+    let egress = Arc::new(Egress::new(NetworkPolicy::default()).await.unwrap());
+    let model = ProviderModel::new(
+        egress,
+        endpoints.clone(),
+        clock(),
+        RouteOptions {
+            retry: fast_retry(2),
+            ..options
+        },
+    );
+    (model, endpoints)
+}
+
+/// OpenAI Chat 的流：一个块之后 `[DONE]`。
+fn chat_stream(chunk: serde_json::Value) -> Reply {
+    Reply::new(200)
+        .header("content-type", "text/event-stream")
+        .send(format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+}
+
+/// 智谱的 OpenAI Chat 端点上带着一次性校验的请求（夹具在 127.0.0.1，按只给测试的声明当成智谱的地址查厂商）。
+async fn checked_chat(base_url: String, single_use: bool) -> (ProviderModel, Arc<Asking>) {
+    let endpoints = Asking {
+        base_url,
+        issued: Mutex::new(0),
+        denials: Mutex::new(Vec::new()),
+        refuse: false,
+        protocol: WireProtocol::OpenAiChatCompletions,
+        single_use,
+    };
+    let options = RouteOptions {
+        assume_base_url: Some(rust_cli_base::hosts::BIGMODEL_OPENAI.to_owned()),
+        ..RouteOptions::default()
+    };
+    asking_with(endpoints, options).await
+}
+
+/// 修 bug（照 Node，provider-errors.md §3.7）：带着一次性校验的请求得到空回复，是校验失效（3007），走「拒绝访问之后问来源」
+/// 重新校验一次；以前按空回复重试，同一个用过的校验再发一次。没带校验的空回复照旧重试一次（Q20），不问来源。
+#[tokio::test]
+async fn an_empty_reply_to_a_single_use_check_asks_for_a_new_check() {
+    let empty = json!({"id": "c1", "model": models::GLM_5_3,
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "other"}]});
+    let ok = json!({"id": "c2", "model": models::GLM_5_3,
+        "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}]});
+    let server = Fixture::start(vec![chat_stream(empty.clone()), chat_stream(ok.clone())]).await;
+    let (model, endpoints) = checked_chat(server.url(), true).await;
+    let events = collect(&model, request("hi", QuerySource::MainThread)).await;
+    assert!(events.iter().all(Result::is_ok), "{events:?}");
+    assert_eq!(
+        *endpoints.denials.lock().unwrap(),
+        [AccessDenial {
+            status: Some(200),
+            code: Some("3007".to_owned()),
+        }]
+    );
+    assert_eq!(
+        server.requests()[1].header("authorization"),
+        Some("Bearer token-2")
+    );
+
+    // 只重新校验一次：新的校验换来的还是空回复时，交出拒绝访问
+    let server = Fixture::start(vec![chat_stream(empty.clone()), chat_stream(empty.clone())]).await;
+    let (model, endpoints) = checked_chat(server.url(), true).await;
+    let events = collect(&model, request("hi", QuerySource::MainThread)).await;
+    assert!(
+        matches!(events.last(), Some(Err(ModelError::Authentication { .. }))),
+        "{events:?}"
+    );
+    assert_eq!(endpoints.denials.lock().unwrap().len(), 1);
+    assert_eq!(server.requests().len(), 2);
+
+    let server = Fixture::start(vec![chat_stream(empty), chat_stream(ok)]).await;
+    let (model, endpoints) = checked_chat(server.url(), false).await;
+    let events = collect(&model, request("hi", QuerySource::MainThread)).await;
+    assert!(events.iter().all(Result::is_ok), "{events:?}");
+    assert!(endpoints.denials.lock().unwrap().is_empty());
+    assert_eq!(server.requests().len(), 2);
+}
+
+/// 拒绝访问（不是凭据被拒）：带上事实问来源一次，拿到新的凭据立即重发。
+#[tokio::test]
+async fn an_access_denial_asks_the_source_once_and_resends_with_its_credential() {
+    let server = Fixture::start(vec![
+        error(403, "permission_error"),
+        Reply::new(200).send(text_response(&["ok"])),
+    ])
+    .await;
+    let (model, endpoints) = asking_model(server.url(), false).await;
+    let events = collect(&model, request("hi", QuerySource::MainThread)).await;
+    assert!(events.iter().all(Result::is_ok), "{events:?}");
+    let requests = server.requests();
+    assert_eq!(requests[1].header("x-api-key"), Some("token-2"));
+    assert_eq!(
+        *endpoints.denials.lock().unwrap(),
+        [AccessDenial {
+            status: Some(403),
+            code: None,
+        }]
+    );
+}
+
+/// 来源认不出这次拒绝：交出原来的拒绝，不重发。
+#[tokio::test]
+async fn a_source_that_cannot_help_leaves_the_original_denial() {
+    let server = Fixture::start(vec![error(403, "permission_error")]).await;
+    let (model, endpoints) = asking_model(server.url(), true).await;
+    let events = collect(&model, request("hi", QuerySource::MainThread)).await;
+    assert!(
+        matches!(events.as_slice(), [Err(ModelError::Authentication { message })]
+            if message.contains("permission_error") && !message.contains(NOT_RECOVERABLE)),
+        "{events:?}"
+    );
+    assert_eq!(server.requests().len(), 1);
+    assert_eq!(endpoints.denials.lock().unwrap().len(), 1);
+}
+
+/// 一个请求只问一次：换来的凭据又被拒绝访问，交出这一次的拒绝。
+#[tokio::test]
+async fn a_second_denial_in_the_same_request_is_not_asked_again() {
+    let server = Fixture::start(vec![
+        error(403, "permission_error"),
+        error(403, "permission_error"),
+    ])
+    .await;
+    let (model, endpoints) = asking_model(server.url(), false).await;
+    let events = collect(&model, request("hi", QuerySource::MainThread)).await;
+    assert!(
+        matches!(events.as_slice(), [Err(ModelError::Authentication { .. })]),
+        "{events:?}"
+    );
+    assert_eq!(server.requests().len(), 2);
+    assert_eq!(endpoints.denials.lock().unwrap().len(), 1);
+}
+
+fn rotating(base_url: String) -> Rotating {
+    Rotating {
+        base_url,
+        issued: Mutex::new(0),
+        rejected: Mutex::new(Vec::new()),
+        bindings: Mutex::new(Vec::new()),
+        roots: Mutex::new(Vec::new()),
+    }
+}
+
+/// 来源给的绑定跟着凭据换（docs/specs/rust-cli/platform.md §5.3）：第二次 401 带回的是第二次的绑定；
+/// 请求的顶层会话（子代理的请求属于启动它的会话）每次取端点都交给端点。
+#[tokio::test]
+async fn the_binding_is_renewed_with_the_credential_and_the_root_is_passed_on() {
+    let server = Fixture::start(vec![
+        error(401, "authentication_error"),
+        error(401, "authentication_error"),
+        Reply::new(200).send(text_response(&["ok"])),
+    ])
+    .await;
+    let endpoints = Arc::new(rotating(server.url()));
+    let egress = Arc::new(Egress::new(NetworkPolicy::default()).await.unwrap());
+    let model = ProviderModel::new(
+        egress,
+        endpoints.clone(),
+        clock(),
+        RouteOptions {
+            retry: fast_retry(3),
+            ..RouteOptions::default()
+        },
+    );
+    let mut asked = request("hi", QuerySource::MainThread);
+    asked.options.root = Some(rust_cli_kernel_api::ids::SessionId::new("sess_root"));
+    let events = collect(&model, asked).await;
+    assert!(events.iter().all(Result::is_ok), "{events:?}");
+    assert_eq!(*endpoints.rejected.lock().unwrap(), ["token-1", "token-2"]);
+    assert_eq!(
+        *endpoints.bindings.lock().unwrap(),
+        [Some("scope-1".to_owned()), Some("scope-2".to_owned())]
+    );
+    assert!(
+        endpoints
+            .roots
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|root| root.as_deref() == Some("sess_root"))
+    );
 }
 
 #[tokio::test]

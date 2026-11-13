@@ -11,6 +11,7 @@ import { promisify } from "node:util";
 import {
   WINDOWS_TARGET,
   clippyArgs,
+  defaultBuildClippyArgs,
   parseCli,
   stubEnv,
   stubLauncher,
@@ -47,6 +48,23 @@ test("the stubs replace only the Windows target's C and C++ compilers and archiv
     "warnings",
   ]);
   assert.ok(!clippyArgs({ windows: false, features: [] }).includes("--target"));
+  // 缺省构建（不带 `cloud`，本机发的就是它）另查一遍：只查入口 crate，不带任何 feature。
+  assert.deepEqual(defaultBuildClippyArgs({ windows: false }), [
+    "clippy",
+    "--locked",
+    "-p",
+    "rust-cli",
+    "--all-targets",
+    "--",
+    "-D",
+    "warnings",
+  ]);
+  assert.deepEqual(defaultBuildClippyArgs({ windows: true }).slice(4, 7), [
+    "--all-targets",
+    "--target",
+    "x86_64-pc-windows-msvc",
+  ]);
+  assert.ok(!defaultBuildClippyArgs({ windows: true }).includes("--features"));
   const text = stubLauncher({ node: "/n/node", script: "/s/it's.mjs", tool: "cc" });
   assert.match(text, /^#!\/bin\/sh\n/u);
   assert.ok(text.endsWith(`exec '/n/node' '/s/it'\\''s.mjs' cc "$@"\n`), text);

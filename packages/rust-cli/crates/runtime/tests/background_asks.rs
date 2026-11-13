@@ -20,11 +20,15 @@ mod background_asks {
         Ack, Command, CommandEnvelope, CreateSession, Delivery, EndReason, Kernel, KernelEvent,
         SequencedEvent, SessionHandle,
     };
+    use rust_cli_kernel_api::side_request::SideSource;
     use rust_cli_kernel_api::testing::{
         FixedClock, MemoryStore, SequentialIds, UnusedEnvironment, environments, selection,
         text_response, tool_use_response,
     };
-    use rust_cli_runtime::{ContextConfig, Defaults, LocalKernel, Ports, Surface};
+    use rust_cli_runtime::{
+        ContextConfig, Defaults, HookSource, HooksConfig, HooksSettings, LocalKernel, Ports,
+        Surface,
+    };
     use serde_json::json;
     use tokio::sync::watch;
     use tokio_util::sync::CancellationToken;
@@ -37,6 +41,8 @@ mod background_asks {
     struct Routed {
         main: Mutex<Vec<Vec<Item>>>,
         child: Mutex<Vec<ModelRequest>>,
+        /// 旁路请求（标题、prompt hook）。
+        side: Mutex<Vec<ModelRequest>>,
         gate: (watch::Sender<bool>, watch::Receiver<bool>),
     }
 
@@ -45,6 +51,7 @@ mod background_asks {
             Arc::new(Self {
                 main: Mutex::new(main.into_iter().rev().collect()),
                 child: Mutex::default(),
+                side: Mutex::default(),
                 gate: watch::channel(false),
             })
         }
@@ -84,7 +91,10 @@ mod background_asks {
                         stream::iter(text_response(&["Child done."])).boxed()
                     }
                 }
-                _ => stream::iter(text_response(&["Side reply"])).boxed(),
+                _ => {
+                    self.side.lock().unwrap().push(request);
+                    stream::iter(text_response(&["Side reply"])).boxed()
+                }
             };
             reply.take_until(cancel.cancelled_owned()).boxed()
         }
@@ -114,6 +124,11 @@ mod background_asks {
     }
 
     async fn start(surface: Surface) -> Run {
+        start_with(surface, None).await
+    }
+
+    /// 同 [`start`]，开会话之前换上 `hooks`。
+    async fn start_with(surface: Surface, hooks: Option<HooksConfig>) -> Run {
         let model = Routed::new(vec![spawn(), text_response(&["Launched."])]);
         let store = Arc::new(MemoryStore::default());
         let kernel = LocalKernel::with_context(
@@ -132,9 +147,13 @@ mod background_asks {
                 search_tools: false,
                 task_tools: None,
                 limits: Default::default(),
+                additional_directories: Vec::new(),
             },
             ContextConfig::new(surface),
         );
+        if let Some(hooks) = hooks {
+            kernel.replace_hooks(hooks);
+        }
         let id = kernel
             .create_session(CreateSession {
                 id: None,
@@ -142,6 +161,9 @@ mod background_asks {
                 selection: selection(),
                 mode: PermissionMode::Default,
                 plan: false,
+                persistence: rust_cli_kernel_api::session_api::Persistence::Immediate,
+                additional_directories: Vec::new(),
+                preferences: Default::default(),
             })
             .await
             .unwrap();
@@ -162,8 +184,9 @@ mod background_asks {
                 id: CommandId::new(id),
                 command: Command::Submit {
                     text: text.to_owned(),
-                    attachments: Vec::new(),
+                    extras: Default::default(),
                     delivery: Delivery::Queue,
+                    target: None,
                 },
             })
             .await;
@@ -259,6 +282,41 @@ mod background_asks {
         assert!(matches!(ack, Ack::Accepted { .. }), "{ack:?}");
     }
 
+    /// 子代理里 Bash 的 PreToolUse prompt hook（hooks.md §2.1 形状的设置；Node 的配置文件只收 command hook，App 里 prompt hook 只来自插件）。
+    fn prompt_hook() -> HooksConfig {
+        let (settings, warnings) = HooksSettings::from_json(&json!({"hooks": {
+            "PreToolUse": [{
+                "matcher": "Bash",
+                "hooks": [{"type": "prompt", "prompt": "Is this command fine? $ARGUMENTS"}],
+            }],
+        }}));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        HooksConfig {
+            sources: vec![(HookSource::User, settings)],
+            ..HooksConfig::default()
+        }
+    }
+
+    /// 修 bug（工作线 HOOKS-2，docs/specs/rust-cli/hooks.md §5.3）：后台子代理的视图以前没有主模型，prompt hook 取不到缺省模型、
+    /// 不发请求（交互界面里子代理缺省在后台）。现在用子代理这次运行的模型（这里是继承的父运行的模型）发出 hook 的请求。
+    #[tokio::test]
+    async fn a_prompt_hook_in_a_background_subagent_sends_its_request() {
+        let mut run = start_with(Surface::Interactive, Some(prompt_hook())).await;
+        // PreToolUse 在询问之前：询问到了，hook 已经结束。
+        ask_after_the_turn(&mut run).await;
+        let hooks: Vec<ModelRequest> = run
+            .model
+            .side
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request.source == QuerySource::Side(SideSource::HookPrompt))
+            .cloned()
+            .collect();
+        assert_eq!(hooks.len(), 1, "{hooks:?}");
+        assert_eq!(hooks[0].selection, selection());
+    }
+
     #[tokio::test]
     async fn a_background_ask_outlives_the_turn_and_names_the_agent() {
         let mut run = start(Surface::Interactive).await;
@@ -267,7 +325,10 @@ mod background_asks {
             panic!("{request:?}");
         };
         assert_eq!(tool, "Bash");
-        assert_eq!(asked_by.as_deref(), Some("general-purpose"));
+        assert_eq!(
+            asked_by.as_ref().map(|by| by.agent_type.as_str()),
+            Some("general-purpose")
+        );
         // 主线程再跑一个回合：回合结束只取消回合里的询问，后台子代理的询问留着。
         submit(&run.session, "c2", "Another question.").await;
         next(&mut run.events, "the second turn", turn_finished).await;
@@ -316,7 +377,7 @@ mod background_asks {
         ));
         submit(&run.session, "c2", "Make another file.").await;
         let (main_ask, _) = next(&mut run.events, "the main turn's ask", asked).await;
-        let ack = send(&run.session, "esc", Command::Interrupt).await;
+        let ack = send(&run.session, "esc", Command::Interrupt { target: None }).await;
         assert!(matches!(ack, Ack::Accepted { .. }), "{ack:?}");
         next(&mut run.events, "the interrupted turn", turn_finished).await;
         let view = run.session.view().await.unwrap();
@@ -388,6 +449,41 @@ mod background_asks {
         .expect("the child continues");
         let (text, _) = last_result(&run.model.child_requests()[1]);
         assert!(text.starts_with(SUBAGENT_DENIED), "{text}");
+    }
+
+    /// 修 bug（2026-11-12，agents.md §4.1.3）：子代理的模式以前在派生时定下，父会话中途切到完全访问之后，正在跑的子代理
+    /// 照旧询问。现在子代理每次取视图都现读父会话此刻的模式：父回合结束之后再切，后台子代理的 Bash 也不再询问。
+    #[tokio::test]
+    async fn switching_to_full_access_reaches_a_running_background_agent() {
+        let mut run = start(Surface::Interactive).await;
+        next(&mut run.events, "the main turn", turn_finished).await;
+        let ack = send(
+            &run.session,
+            "yolo",
+            Command::SetMode {
+                mode: PermissionMode::BypassPermissions,
+            },
+        )
+        .await;
+        assert!(matches!(ack, Ack::Accepted { .. }), "{ack:?}");
+        run.model.gate.0.send_replace(true);
+        // 子代理结束后的通知回合；其间没有询问。
+        let asked_any = loop {
+            let event = tokio::time::timeout(Duration::from_secs(5), run.events.next())
+                .await
+                .expect("the notice turn")
+                .unwrap();
+            match event.event {
+                KernelEvent::InteractionAsked { .. } => break true,
+                KernelEvent::TurnFinished { .. } => break false,
+                _ => {}
+            }
+        };
+        assert!(!asked_any);
+        // 工具执行了（执行环境是不能用的替身：结果是执行环境的错误，不是拒绝）。
+        let (text, _) = last_result(&run.model.child_requests()[1]);
+        assert!(!text.contains("Permission"), "{text}");
+        assert!(!text.contains("requested permissions"), "{text}");
     }
 
     #[tokio::test]

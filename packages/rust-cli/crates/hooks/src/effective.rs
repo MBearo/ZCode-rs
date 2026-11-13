@@ -3,15 +3,34 @@
 
 use std::collections::HashMap;
 
+use rust_cli_kernel_api::hook_runs::HookOrigin;
 use rust_cli_kernel_api::hooks::HookEventName;
 
 use crate::config::{HookMatcher, HookSource, HooksConfig, HooksSettings};
 use crate::plugin::PluginHooks;
 
+/// 一个 matcher 与它来自哪里（hooks.md §14.2）：合并时记下，hook 的运行事实据它给出来源。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Sourced {
+    pub origin: HookOrigin,
+    pub matcher: HookMatcher,
+}
+
+impl HookSource {
+    fn origin(self) -> HookOrigin {
+        match self {
+            Self::User => HookOrigin::User,
+            Self::Project => HookOrigin::Project,
+            Self::Local => HookOrigin::Local,
+            Self::Policy => HookOrigin::Policy,
+        }
+    }
+}
+
 /// 合并后实际生效的配置。
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Effective {
-    pub matchers: HashMap<HookEventName, Vec<HookMatcher>>,
+    pub matchers: HashMap<HookEventName, Vec<Sourced>>,
     pub allowed_urls: Option<Vec<String>>,
     pub allowed_env_vars: Option<Vec<String>>,
 }
@@ -64,13 +83,27 @@ impl HooksConfig {
             || merged_disable;
         let allowed = |source: HookSource| !managed_only || source == HookSource::Policy;
         let plugins: &[PluginHooks] = if managed_only { &[] } else { plugins };
+        // 每一层与它的来源：设置快照按来源，插件按插件名
+        let layers: Vec<(HookOrigin, &HooksSettings)> = sources
+            .iter()
+            .filter(|(source, _)| allowed(*source))
+            .map(|(source, settings)| (source.origin(), settings))
+            .chain(plugins.iter().map(|plugin| {
+                let origin = HookOrigin::Plugin {
+                    name: plugin.context.name.clone(),
+                };
+                (origin, &plugin.settings)
+            }))
+            .collect();
         for event in HookEventName::ALL {
-            let matchers: Vec<HookMatcher> = sources
+            let matchers: Vec<Sourced> = layers
                 .iter()
-                .filter(|(source, _)| allowed(*source))
-                .map(|(_, settings)| settings)
-                .chain(plugins.iter().map(|plugin| &plugin.settings))
-                .flat_map(|settings| settings.matchers(*event).cloned())
+                .flat_map(|(origin, settings)| {
+                    settings.matchers(*event).map(|matcher| Sourced {
+                        origin: origin.clone(),
+                        matcher: matcher.clone(),
+                    })
+                })
                 .collect();
             if !matchers.is_empty() {
                 effective.matchers.insert(*event, matchers);

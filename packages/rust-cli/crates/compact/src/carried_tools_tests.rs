@@ -48,6 +48,7 @@ async fn compact(history: Vec<Message>) -> CompactBoundary {
             true,
             &CancellationToken::new(),
             None,
+            &crate::Unmetered,
         )
         .await
         .unwrap()

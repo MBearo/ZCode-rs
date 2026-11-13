@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyModifiers};
 use rust_cli_kernel_api::env::{EnvPath, WorkspaceRef};
-use rust_cli_kernel_api::ids::{EnvironmentId, MessageId, OwnerEpoch, SessionId, TraceId};
+use rust_cli_kernel_api::ids::{EnvironmentId, MessageId, SessionId, TraceId};
 use rust_cli_kernel_api::message::{
     AssistantMessage, CompactBoundary, CompactTrigger, ContentBlock, Message, PreservedSegment,
     StopReason, SystemMessage, UserMessage, UserOrigin,
@@ -68,18 +68,21 @@ async fn seeded() -> Arc<MemoryStore> {
     store.split_at_compaction();
     let id = SessionId::new(SESSION);
     store
-        .create(SessionMeta {
-            id: id.clone(),
-            kind: SessionKind::Interactive,
-            parent: None,
-            workspace: WorkspaceRef {
-                environment: EnvironmentId::new("local"),
-                root: EnvPath::new("/Users/dev/project"),
+        .create(
+            SessionMeta {
+                id: id.clone(),
+                kind: SessionKind::Interactive,
+                parent: None,
+                workspace: WorkspaceRef {
+                    environment: EnvironmentId::new("local"),
+                    root: EnvPath::new("/Users/dev/project"),
+                },
+                title: "Compacted work".into(),
+                trace: TraceId::new(SESSION),
+                created_at_ms: 1_000_000,
             },
-            title: "Compacted work".into(),
-            trace: TraceId::new(SESSION),
-            created_at_ms: 1_000_000,
-        })
+            rust_cli_kernel_api::testing::no_facts(),
+        )
         .await
         .unwrap();
     let mut messages = vec![
@@ -108,7 +111,6 @@ async fn seeded() -> Arc<MemoryStore> {
         .commit(
             &id,
             FactBatch {
-                owner_epoch: OwnerEpoch::LOCAL,
                 command: None,
                 facts,
                 turn: None,

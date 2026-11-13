@@ -230,6 +230,52 @@ async fn act(action: Action, options: &Options, context: &TrustContext<'_>) -> R
     }
 }
 
+/// `hooks.trustGrant` 的公开原因码里本工程会给出的（契约 `HOOK_TRUST_GRANT_REASON_CODES`；没有嵌入方的策略，不给两个策略码）。
+const PUBLIC_REASONS: [&str; 3] = [
+    "workspace_hooks_bundle_changed",
+    "workspace_hooks_snapshot_mismatch",
+    "workspace_hooks_trust_store_corrupt",
+];
+/// 不是公开码的原因（没有声明、锁或写失败、写完仍没有信任）一律收成它（Node `toPublicReasonCode`：原文可能带本机路径，不出协议）。
+const CONFIG_UNREADABLE: &str = "workspace_hooks_config_unreadable";
+
+fn public(reason: &str) -> &'static str {
+    PUBLIC_REASONS
+        .into_iter()
+        .find(|code| *code == reason)
+        .unwrap_or(CONFIG_UNREADABLE)
+}
+
+/// App 的 `hooks.trustGrant`（config.md §4.5，Node `grantWorkspaceHookTrustForProtocol`）：同
+/// `zcode hooks trust grant --workspace <根> --bundle-digest <bundle> --hook-digest <digest>`；写完重读状态，这一条成了已信任才接受，
+/// 否则给公开的原因码。`context.cwd` 是工作区根。
+pub(crate) async fn pretrust(
+    context: &TrustContext<'_>,
+    bundle: &str,
+    digest: &str,
+) -> Result<(), &'static str> {
+    let options = Options {
+        workspace: Some(context.cwd.to_owned()),
+        digests: vec![digest.to_owned()],
+        bundle: Some(bundle.to_owned()),
+        ..Options::default()
+    };
+    act(Action::Grant, &options, context)
+        .await
+        .map_err(|reason| public(&reason))?;
+    let hooks = inspect_workspace(context, &options).await;
+    let status = status(&hooks, context.cwd);
+    if status
+        .items
+        .iter()
+        .any(|item| item.digest == digest && item.trusted)
+    {
+        Ok(())
+    } else {
+        Err(public(status.reason))
+    }
+}
+
 /// 执行命令（grant / revoke 之后重新读取状态再输出，Node 相同）。
 pub(crate) async fn run(command: TrustCommand, context: &TrustContext<'_>) -> Output {
     let (action, options) = match command {

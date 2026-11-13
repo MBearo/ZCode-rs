@@ -233,9 +233,10 @@ fn an_api_key_without_a_model_uses_the_default_model_selection() {
     assert_eq!(server.requests().last().unwrap()["model"], "from-flag");
 }
 
-/// 主请求的 `max_tokens`（cli-args.md §9.1）：设的值不超过上限（有卡片的模型按卡片 128000；按 opus 处理的 GLM 按目录，
-/// 内置规则给 glm-5.3 的是 128000；没有卡片 128000、缺省 32000）；无效值用缺省。卡片的上限只给有卡片的模型，所以这里
-/// 用 Anthropic 的有卡片的模型；“没有卡片”用 DeepSeek。
+/// 主请求的 `max_tokens`（cli-args.md §9.1）：设的值不超过上限（有卡片的模型按卡片 128000；没有卡片的模型按目录，显式覆盖时是
+/// 内置规则：glm-5.3 128000、deepseek-v4-pro 384000）；无效值用缺省。卡片的上限只给有卡片的模型，所以这里用 Anthropic 的有卡片
+/// 的模型；“没有卡片”用 DeepSeek。MO-3（model-options.md 待确认 9）起没有卡片的模型照规则的上限（以前只有 GLM，别的是
+/// 128000 / 32000），请求体的 `max_tokens` 由补丁写成压过的预算。
 #[test]
 fn zcode_max_output_tokens_sets_the_output_limit() {
     let sandbox = Sandbox::new();
@@ -268,11 +269,11 @@ fn zcode_max_output_tokens_sets_the_output_limit() {
     );
     assert_eq!(
         max_tokens(uncarded, ("ZCODE_MAX_OUTPUT_TOKENS", "999999")),
-        128_000
+        384_000
     );
     assert_eq!(
         max_tokens(uncarded, ("ZCODE_MAX_OUTPUT_TOKENS", "lots")),
-        32_000
+        384_000
     );
     // GLM 的缺省是目录的输出上限（工作线 F121），不是没有卡片时的 32000。
     assert_eq!(
@@ -281,8 +282,9 @@ fn zcode_max_output_tokens_sets_the_output_limit() {
     );
 }
 
-/// `MAX_THINKING_TOKENS`（cli-args.md §9.2）：0 时有卡片形状的模型（GLM 按 opus）不发 thinking 与 clear_thinking；大于 0
-/// 时照旧。
+/// `MAX_THINKING_TOKENS`（cli-args.md §9.2）：0 时有自己卡片的模型（卡片路）不发 thinking 与 clear_thinking；大于 0
+/// 时照旧。它只管卡片路（model-options.md 待确认 7）；MO-1 起 GLM 没有卡片的请求参数，这里用卡片模型（F121 到 MO-1 之间
+/// 用借卡片的 GLM）。
 /// 本地端点按官方 API 处理（只给测试的声明，model.md §6）：其他 Anthropic 兼容的方案本来就不发这些字段。
 #[test]
 #[cfg_attr(
@@ -297,7 +299,7 @@ fn max_thinking_tokens_zero_turns_thinking_off() {
             &[
                 ("ZCODE_API_KEY", "test-key"),
                 ("ZCODE_MODEL_BASE_URL", &server.url),
-                ("ZCODE_MODEL", GLM_5_3),
+                ("ZCODE_MODEL", OPUS_5_5),
                 ("_ZCODE_ASSUME_FIRST_PARTY_BASE_URL", "1"),
                 ("MAX_THINKING_TOKENS", value),
             ],

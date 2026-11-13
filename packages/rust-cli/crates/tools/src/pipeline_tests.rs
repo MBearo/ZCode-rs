@@ -152,6 +152,13 @@ async fn invalid_input_is_rejected_before_any_hook() {
     struct Strict;
     #[async_trait]
     impl Tool for Strict {
+        fn classifier_input(
+            &self,
+            _input: &serde_json::Value,
+        ) -> rust_cli_kernel_api::classifier::ClassifierInput {
+            rust_cli_kernel_api::classifier::ClassifierInput::Skip
+        }
+
         fn name(&self) -> &str {
             "Read"
         }
@@ -223,6 +230,79 @@ async fn unparsed_input_is_a_json_input_validation_error_before_any_hook() {
     assert!(hooks.0.lock().unwrap().is_empty());
 }
 
+/// 失败另带只给界面的数据（PROJ-GAPS，shell-permissions.md §1.3.1）：执行管线把它放进结果的 `display`；给模型的文字、`is_error` 与失败的 hook
+/// 和 `Failed` 相同。以前失败的结果没有 display，失败的大输出给不了界面头部。
+#[tokio::test]
+async fn a_failure_with_display_keeps_the_display_and_the_model_text() {
+    struct Failing(ToolError);
+    #[async_trait]
+    impl Tool for Failing {
+        fn classifier_input(
+            &self,
+            _input: &serde_json::Value,
+        ) -> rust_cli_kernel_api::classifier::ClassifierInput {
+            rust_cli_kernel_api::classifier::ClassifierInput::Skip
+        }
+
+        fn name(&self) -> &str {
+            "Bash"
+        }
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+        fn description(&self, _context: &rust_cli_kernel_api::tool::PromptContext) -> String {
+            String::new()
+        }
+        async fn call(
+            &self,
+            _input: Value,
+            _context: ToolUseContext,
+            _progress: mpsc::Sender<ToolProgress>,
+        ) -> Result<ToolOutput, ToolError> {
+            Err(self.0.clone())
+        }
+    }
+    let display = json!({"commandOutput": {"head": "line-1", "output_file": "/t/b.output"}});
+    let mut outputs = Vec::new();
+    for failure in [
+        ToolError::Failed {
+            message: "Exit code 2\nline-1".to_owned(),
+        },
+        ToolError::FailedWithDisplay {
+            message: "Exit code 2\nline-1".to_owned(),
+            display: display.clone(),
+        },
+    ] {
+        let hooks = Arc::new(RecordingHooks::default());
+        let pipeline = Pipeline::new(
+            Arc::new(FixedGate(PermissionDecision::Allow {
+                updated_input: None,
+            })),
+            hooks.clone(),
+        );
+        let (progress, _updates) = mpsc::channel(4);
+        let output = pipeline
+            .execute(
+                Arc::new(Failing(failure)),
+                json!({}),
+                context(allow()),
+                progress,
+            )
+            .await
+            .output;
+        assert_eq!(
+            hooks.0.lock().unwrap().clone(),
+            vec![HookEventName::PreToolUse, HookEventName::PostToolUseFailure]
+        );
+        outputs.push(output);
+    }
+    let [plain, shown] = <[ToolOutput; 2]>::try_from(outputs).unwrap();
+    assert!(plain.is_error && shown.is_error);
+    assert_eq!(text(&shown), text(&plain));
+    assert_eq!(plain.display, Value::Null);
+    assert_eq!(shown.display, display);
+}
+
 #[test]
 fn long_errors_keep_both_ends() {
     let message = "a".repeat(6_000) + &"b".repeat(6_000);
@@ -255,6 +335,14 @@ impl PermissionGate for Remembering {
             .push(workspace.root.as_str().to_owned());
     }
 
+    async fn session_rules_committed(
+        &self,
+        _: &rust_cli_kernel_api::ids::SessionId,
+        workspace: &WorkspaceRef,
+    ) {
+        self.local_rules_committed(workspace).await;
+    }
+
     async fn check_rules(
         &self,
         _tool: &dyn Tool,
@@ -275,7 +363,9 @@ async fn always_allow_answers_tell_the_gate_to_reload_the_workspace_rules() {
         content: Some("npm test:*".to_owned()),
     };
     let answer = PermissionAnswer::Allow {
-        remember: vec![rule.clone()],
+        remember: rust_cli_kernel_api::permission_updates::PermissionUpdate::always_allow(vec![
+            rule.clone(),
+        ]),
     };
     let (progress, _updates) = mpsc::channel(4);
     let tool = Arc::new(FakeTool::new("Bash", false, "ran"));
@@ -373,6 +463,13 @@ struct KeyedTool {
 
 #[async_trait]
 impl Tool for KeyedTool {
+    fn classifier_input(
+        &self,
+        _input: &serde_json::Value,
+    ) -> rust_cli_kernel_api::classifier::ClassifierInput {
+        rust_cli_kernel_api::classifier::ClassifierInput::Skip
+    }
+
     fn name(&self) -> &str {
         "Keyed"
     }

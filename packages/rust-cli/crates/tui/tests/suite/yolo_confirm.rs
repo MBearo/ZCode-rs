@@ -17,7 +17,7 @@ use rust_cli_tui_kit::render::Color;
 use super::support::{GatedModel, Setup, Ui, row_of, with_ui};
 
 const TITLE: &str = "⚠ Enable full access?";
-/// 已经是完全访问时 `/mode` 的入口说的一句（`i18n::mode_says`）。
+/// 以前切到完全访问时输入框上方说的一句；2026-11-12 起不再说（tui-display.md §4.3），画面上不该出现。
 const SAYS: &str = "Full access: it runs commands and edits files without asking.";
 
 /// 回答成了一行（Puffin 的回答没有记号）且回合结束。
@@ -181,15 +181,14 @@ async fn the_mode_command_and_the_picker_ask_first() {
         ui.key(KeyCode::Down);
         ui.key(KeyCode::Down);
         ui.key(KeyCode::Enter);
-        // 确认之后切换，输入框上方说模式的那一句（Puffin 的 `asked`：模式每次变了都说，`status_motion.rs`）。
+        // 确认之后切换：状态栏是新的模式，输入框上方不说模式的意思（2026-11-12 起，tui-display.md §4.3）。
         let screen = ui
             .wait("full access", |s| {
-                !s.contains(TITLE) && s.contains("Full access ⇧⇥") && s.contains(SAYS)
+                !s.contains(TITLE) && s.contains("Full access ⇧⇥")
             })
             .await;
-        assert!(screen.contains(SAYS), "{screen}");
-        // 已经是完全访问：两个入口都不再问，模式没变也不说那一句（Puffin 的 `asked` 只在模式变了时说）；输入框上方的
-        // 那一句发送时清掉（tui-kit.md §4.0）。
+        assert!(!screen.contains(SAYS), "{screen}");
+        // 已经是完全访问：两个入口都不再问。
         ui.submit("/mode yolo");
         ui.settle().await;
         let screen = ui.screen();

@@ -19,12 +19,6 @@ pub fn script(text: &str) -> tokio::process::Command {
     }
 }
 
-/// bash 的单引号字面量：`'` 写成 `'\''`。Bash 工具的脚本（任何平台都是 bash）与 Unix 上拼进 [`script`]
-/// 的路径都用它。
-pub fn single_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', r"'\''"))
-}
-
 /// cmd.exe 跑 `text` 时的完整参数：`/d /s /c "<text>"`，交给 `raw_arg` 使用。
 ///
 /// 修复 B2：Bash 工具原来用 `args(["/D", "/S", "/C", text])`，Rust 按 CRT 规则给参数加引号，

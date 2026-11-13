@@ -8,6 +8,7 @@ use rust_cli_kernel_api::mcp::McpToolInfo;
 use rust_cli_kernel_api::model::{ModelSelection, QuerySource};
 use rust_cli_kernel_api::orchestration::{ContextRequest, ToolRegistry};
 use rust_cli_kernel_api::permission::PermissionMode;
+use rust_cli_kernel_api::run_tools::RunTools;
 use rust_cli_kernel_api::testing::{ListTools, ScriptedInteractions};
 use rust_cli_kernel_api::tool::Tool;
 use serde_json::json;
@@ -17,22 +18,31 @@ use super::*;
 use crate::plan_mode::EnterPlanModeTool;
 use crate::test_more::{Ctx, output_text};
 
-fn catalog() -> (Arc<ToolCatalog>, Arc<dyn ToolRegistry>) {
-    let catalog = Arc::new(ToolCatalog::default());
-    let registry: Arc<dyn ToolRegistry> = Arc::new(ListTools(vec![
+fn registry() -> Arc<dyn ToolRegistry> {
+    Arc::new(ListTools(vec![
         Arc::new(crate::GlobTool::new()),
-        Arc::new(ToolSearchTool::new(catalog.clone())),
+        Arc::new(ToolSearchTool::new(Default::default())),
         Arc::new(EnterPlanModeTool::new(true)),
         Arc::new(EnterPlanModeTool::new(false)),
-    ]));
+    ]))
+}
+
+/// 主线程注册表与绑定到它的目录（延迟工具清单）。
+fn catalog() -> (Arc<ToolCatalog>, Arc<dyn ToolRegistry>) {
+    let catalog = Arc::new(ToolCatalog::default());
+    let registry = registry();
     catalog.bind(&registry);
     (catalog, registry)
 }
 
-async fn run(catalog: &Arc<ToolCatalog>, query: &str) -> String {
-    let tool = ToolSearchTool::new(catalog.clone());
+/// 在 `tools`（调用上下文里这次运行的工具）里搜。
+async fn run_in(tools: Arc<dyn ToolRegistry>, query: &str) -> String {
+    let tool = ToolSearchTool::new(Default::default());
     let (progress, _) = mpsc::channel(1);
-    let context = Ctx::new(Arc::new(ScriptedInteractions::default())).build();
+    let context = ToolUseContext {
+        tools: Arc::new(RunTools::new(tools, &[])),
+        ..Ctx::new(Arc::new(ScriptedInteractions::default())).build()
+    };
     let output = tool
         .call(json!({"query": query}), context, progress)
         .await
@@ -40,23 +50,38 @@ async fn run(catalog: &Arc<ToolCatalog>, query: &str) -> String {
     output_text(&output)
 }
 
+async fn run(query: &str) -> String {
+    run_in(registry(), query).await
+}
+
 #[tokio::test]
 async fn select_returns_tool_references() {
-    let (catalog, _registry) = catalog();
-    assert_eq!(
-        run(&catalog, "select:EnterPlanMode").await,
-        "<ref:EnterPlanMode>"
-    );
+    assert_eq!(run("select:EnterPlanMode").await, "<ref:EnterPlanMode>");
     // 已加载的工具也能选中（无害的空操作）；重复与空项去掉；找不到的忽略。
     assert_eq!(
-        run(&catalog, "SELECT: Glob , EnterPlanMode,Glob,,Missing").await,
+        run("SELECT: Glob , EnterPlanMode,Glob,,Missing").await,
         "<ref:Glob>\n<ref:EnterPlanMode>"
     );
+    assert_eq!(run("select:Missing").await, texts::NO_DEFERRED_MATCH);
+    assert_eq!(run("plan mode").await, "<ref:EnterPlanMode>");
+}
+
+/// 只搜调用上下文里这次运行的工具（tools-more.md §3.5）：子代理的工具里没有 EnterPlanMode 时，`select:` 与关键词都找不到它，
+/// 即使主线程的注册表里有。修前 ToolSearch 搜主线程注册表的视图，子代理里找得到 agent 定义不给的工具。
+#[tokio::test]
+async fn only_the_tools_of_this_run_are_searched() {
+    let subagent: Arc<dyn ToolRegistry> = Arc::new(ListTools(vec![
+        Arc::new(crate::GlobTool::new()),
+        Arc::new(ToolSearchTool::new(Default::default())),
+    ]));
     assert_eq!(
-        run(&catalog, "select:Missing").await,
+        run_in(subagent.clone(), "select:EnterPlanMode").await,
         texts::NO_DEFERRED_MATCH
     );
-    assert_eq!(run(&catalog, "plan mode").await, "<ref:EnterPlanMode>");
+    assert_eq!(
+        run_in(subagent, "plan mode").await,
+        texts::NO_DEFERRED_MATCH
+    );
 }
 
 fn request(model: &str, names: &[&str]) -> ContextRequest {
@@ -122,17 +147,15 @@ fn the_setting_enables_the_tool_search_tool() {
         (ToolSearchSetting::Auto { percent: 10 }, true),
         (ToolSearchSetting::Off, false),
     ] {
-        let tool = ToolSearchTool::new(Arc::new(ToolCatalog::new(setting)));
+        let tool = ToolSearchTool::new(setting);
         assert_eq!(tool.is_enabled(), enabled, "{setting:?}");
     }
-    let (catalog, _registry) = catalog();
-    assert!(ToolSearchTool::new(catalog).is_enabled());
+    assert!(ToolSearchTool::new(Default::default()).is_enabled());
 }
 
 #[test]
 fn tool_search_itself_is_never_deferred() {
-    let (catalog, _registry) = catalog();
-    let tool = ToolSearchTool::new(catalog);
+    let tool = ToolSearchTool::new(Default::default());
     assert!(!is_deferred(&tool));
 }
 
@@ -144,6 +167,13 @@ struct Named {
 
 #[async_trait::async_trait]
 impl Tool for Named {
+    fn classifier_input(
+        &self,
+        _input: &serde_json::Value,
+    ) -> rust_cli_kernel_api::classifier::ClassifierInput {
+        rust_cli_kernel_api::classifier::ClassifierInput::Skip
+    }
+
     fn name(&self) -> &str {
         self.name
     }
@@ -177,7 +207,7 @@ impl Tool for Named {
 async fn the_deferred_listing_is_in_code_unit_order() {
     let catalog = Arc::new(ToolCatalog::default());
     let registry: Arc<dyn ToolRegistry> = Arc::new(ListTools(vec![
-        Arc::new(ToolSearchTool::new(catalog.clone())),
+        Arc::new(ToolSearchTool::new(Default::default())),
         Arc::new(Named {
             name: "mcp__fixture__lookup",
             mcp: Some(McpToolInfo {
@@ -214,22 +244,12 @@ async fn the_deferred_listing_is_in_code_unit_order() {
     );
 }
 
-/// R1-13：没绑定注册表时两处都报错（原来静默当作没有工具：ToolSearch 什么都找不到、延迟清单为空）。
+/// R1-13：没绑定注册表时延迟清单报错（原来静默当作没有工具：清单为空）。ToolSearch 不经目录（tools-more.md §3.5）。
 #[tokio::test]
-async fn an_unbound_catalog_fails_instead_of_finding_nothing() {
+async fn an_unbound_catalog_fails_instead_of_listing_nothing() {
     let catalog = Arc::new(ToolCatalog::default());
     let listed = catalog
         .listings(&request(GLM_5_3, &["ToolSearch", "WebFetch"]))
         .await;
     assert!(listed.is_err());
-    let tool = ToolSearchTool::new(catalog.clone());
-    let (progress, _) = mpsc::channel(1);
-    let context = Ctx::new(Arc::new(ScriptedInteractions::default())).build();
-    let searched = tool
-        .call(json!({"query": "select:WebFetch"}), context, progress)
-        .await;
-    assert!(matches!(
-        searched,
-        Err(rust_cli_kernel_api::tool::ToolError::Failed { .. })
-    ));
 }

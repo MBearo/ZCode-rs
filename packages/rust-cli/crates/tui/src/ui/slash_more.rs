@@ -57,6 +57,31 @@ impl App {
         None
     }
 
+    /// `/add-dir <path>`（session-dirs.md §5）：内核检查路径，能加时弹确认框（permission-updates.md §6.1），选了之后经会话 actor
+    /// 加进去；不带路径时提示用法（permission-updates.md D9）。
+    pub(super) fn add_dir_command(&mut self, args: &str) -> Option<Action> {
+        use rust_cli_kernel_api::working_dirs;
+        if !args.is_empty() {
+            return Some(Action::Manage(Manage::AddDirectory(args.to_owned())));
+        }
+        self.info(match self.lang {
+            Lang::En => working_dirs::USAGE,
+            Lang::Zh => "用法：/add-dir <路径>",
+        });
+        // 同 `/cd` 的用法：记这一句（缺省显示，加固定说明，tui-manage.md §11.2）。
+        self.records
+            .push(rust_cli_kernel_api::user_command::LocalCommandRecord {
+                name: working_dirs::COMMAND.to_owned(),
+                args: String::new(),
+                output: rust_cli_kernel_api::user_command::LocalCommandOutput::Stdout(
+                    working_dirs::USAGE.to_owned(),
+                ),
+                caveat: true,
+                meta: Vec::new(),
+            });
+        None
+    }
+
     /// Node `/mode`：不带参数时打开列表，带参数时直接切换（以 `ModeChanged` / `PlanChanged` 为准）。列表照 Puffin（kit
     /// `modes::MODE_ROWS`）：没有头，四行——三个模式与计划模式，名字与说明是 Puffin 的，在用的模式说 `current`，计划模式说
     /// `on` / `off`；选中计划模式那一行开关计划模式。以前（工作线 F76）只有三个模式，名字与说明是 App 的，有头与副标题。
@@ -102,14 +127,9 @@ impl App {
             });
             return None;
         };
-        // 切到完全访问先弹确认框，确认后才切换（tui.md §7.8，工作线 F87）。模式的一句在视图里的模式变了时说
-        // （status_motion.rs，Puffin `asked`：不论从哪里变）；以前 `/mode` 在命令发出之前就说了，⇧⇥ 与请求的回答不说。
-        self.switch_mode(mode, false)
-    }
-
-    /// `/mode` 切换时输入框上方安静的一句（Puffin `mode_says`；以前是 `Mode switched to …`）。
-    pub(super) fn mode_switched(&mut self, mode: PermissionMode) {
-        self.info(super::i18n::mode_says(self.lang, mode));
+        // 切到完全访问先弹确认框，确认后才切换（tui.md §7.8，工作线 F87）。切换的反馈是状态栏里淡入的新模式
+        // （status_motion.rs；2026-11-12 起不再在输入框上方说一句，tui-display.md §4.3）。
+        self.switch_mode(mode)
     }
 
     /// `/copy [N]`：第 N 新的回复（1 是最后一条）。

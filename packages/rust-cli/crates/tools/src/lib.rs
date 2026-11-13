@@ -12,7 +12,8 @@
 
 mod ask_user_question;
 mod asking;
-mod base64;
+mod attachment_image;
+mod attachment_media;
 mod bash;
 mod bash_mode;
 pub mod bash_output;
@@ -23,6 +24,7 @@ mod bash_timeouts;
 pub mod budget;
 mod changes;
 mod checkpoint;
+mod classifier_input;
 mod common;
 mod cron_board;
 mod cron_durable;
@@ -88,6 +90,7 @@ use std::sync::Arc;
 use rust_cli_kernel_api::clock::Clock;
 use rust_cli_kernel_api::orchestration::PermissionGate;
 use rust_cli_kernel_api::tool::Tool;
+use rust_cli_prompts::models::ToolSearchSetting;
 
 pub use ask_user_question::AskUserQuestionTool;
 pub use bash::BashTool;
@@ -131,14 +134,14 @@ pub fn file_tools(files: &FileTools) -> Vec<Arc<dyn Tool>> {
 }
 
 /// 交互、计划模式与 ToolSearch（docs/specs/rust-cli/tools-more.md）。`interactive` 为假（`-p`）时
-/// AskUserQuestion 与计划模式的两个工具不可用（非交互会话里不提供它们）；`catalog` 由 runtime
-/// 在主线程注册表建好后绑定，同时作为 `deferred_tools_delta` 的清单来源。
-pub fn interaction_tools(catalog: &Arc<ToolCatalog>, interactive: bool) -> Vec<Arc<dyn Tool>> {
+/// AskUserQuestion 与计划模式的两个工具不可用（非交互会话里不提供它们）；`tool_search` 是入口读到的
+/// `ENABLE_TOOL_SEARCH`（为关时 ToolSearch 不启用，§3.2.1）。
+pub fn interaction_tools(tool_search: ToolSearchSetting, interactive: bool) -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(AskUserQuestionTool::new(interactive)),
         Arc::new(EnterPlanModeTool::new(interactive)),
         Arc::new(ExitPlanModeTool::new(interactive)),
-        Arc::new(ToolSearchTool::new(catalog.clone())),
+        Arc::new(ToolSearchTool::new(tool_search)),
     ]
 }
 

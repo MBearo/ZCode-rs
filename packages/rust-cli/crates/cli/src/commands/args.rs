@@ -331,12 +331,8 @@ enum Stop {
     Error(String),
 }
 
-/// 命令行给的规则（来源 `CliArg`）与 `--add-dir` 的目录（shell-permissions.md §5、cli-args.md §6）。
-pub(crate) fn cli_rules(
-    allowed: &[String],
-    disallowed: &[String],
-    add_dirs: Vec<rust_cli_kernel_api::env::EnvPath>,
-) -> PermissionRules {
+/// 命令行给的规则（来源 `CliArg`，shell-permissions.md §5）。`--add-dir` 的目录是会话的状态（session-dirs.md §3.4），不在这里。
+pub(crate) fn cli_rules(allowed: &[String], disallowed: &[String]) -> PermissionRules {
     let sourced = |behavior: RuleBehavior| {
         move |text: &String| SourcedRule {
             source: RuleSource::CliArg,
@@ -351,7 +347,6 @@ pub(crate) fn cli_rules(
             .map(sourced(RuleBehavior::Allow))
             .chain(disallowed.iter().map(sourced(RuleBehavior::Deny)))
             .collect(),
-        additional_directories: add_dirs,
         ..PermissionRules::default()
     }
 }
@@ -369,7 +364,7 @@ pub(crate) fn names_search_tools(allowed: &[String]) -> bool {
 /// `--permission-mode` 的取值（cli-args.md §5.1：帮助列出的六个，另认旧名 `default`；同 agent 的
 /// frontmatter，kernel-api `from_cli_choice`），加上本工程的 `yolo`（工作线 F63，cli-args.md §5.3：TUI 与 Node 里
 /// bypass 模式的名字，等于 bypassPermissions；对外的字段仍写 `bypassPermissions`）。`yolo` 只给命令行，frontmatter 照旧。
-fn permission_mode(value: &str) -> Option<PermissionMode> {
+pub(crate) fn permission_mode(value: &str) -> Option<PermissionMode> {
     match value {
         "yolo" => Some(PermissionMode::BypassPermissions),
         _ => PermissionMode::from_cli_choice(value),

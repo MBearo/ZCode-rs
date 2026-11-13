@@ -6,6 +6,7 @@
 
 use async_trait::async_trait;
 use rust_cli_base::names::{DOT_DIR, SCHEDULED_TASKS_FILE};
+use rust_cli_kernel_api::classifier::ClassifierInput;
 use rust_cli_kernel_api::cron_store::NewCronTask;
 use rust_cli_kernel_api::ids::SessionId;
 use rust_cli_kernel_api::permission::{PermissionDecision, PermissionMode};
@@ -142,6 +143,10 @@ pub struct CronCreateTool(Shared);
 
 #[async_trait]
 impl Tool for CronCreateTool {
+    fn classifier_input(&self, input: &Value) -> ClassifierInput {
+        crate::classifier_input::cron_create(input)
+    }
+
     fn name(&self) -> &str {
         CREATE
     }
@@ -259,6 +264,10 @@ pub struct CronDeleteTool(Shared);
 
 #[async_trait]
 impl Tool for CronDeleteTool {
+    fn classifier_input(&self, input: &Value) -> ClassifierInput {
+        ClassifierInput::field(input, "id")
+    }
+
     fn name(&self) -> &str {
         DELETE
     }

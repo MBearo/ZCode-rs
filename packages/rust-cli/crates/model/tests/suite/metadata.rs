@@ -14,7 +14,9 @@ use futures_util::FutureExt;
 use rust_cli_base::secret::RedactedString;
 use rust_cli_kernel_api::ids::SessionId;
 use rust_cli_kernel_api::model::QuerySource;
-use rust_cli_kernel_api::provider::{Credential, ModelCapabilities, ModelEndpoint, WireProtocol};
+use rust_cli_kernel_api::provider::{
+    Credential, EndpointAccess, ModelCapabilities, ModelEndpoint, WireProtocol,
+};
 use rust_cli_kernel_api::side_request::SideSource;
 use rust_cli_model::{DeviceIdSource, FixedEndpoint, ProviderModel, RouteOptions};
 use rust_cli_net::{Egress, NetworkPolicy};
@@ -49,6 +51,9 @@ fn endpoint(protocol: WireProtocol, base_url: String) -> ModelEndpoint {
             ..ModelCapabilities::default()
         },
         renewable: false,
+        binding: None,
+        single_use: false,
+        access: EndpointAccess::default(),
     }
 }
 

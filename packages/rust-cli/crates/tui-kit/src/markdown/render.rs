@@ -7,8 +7,8 @@
 //! 作为第一行 / 接续行的段传下去，嵌套直接组合，不用铺完再改。
 //!
 //! 正文用终端自己的前景；h1 brand，h3 及以下 fg2；圆点（按深度 `•` `◦` `▪`）与序号 fg3；任务的 `✓` / `□` 代替圆点；
-//! 引用是 line 色的栏、fg2 的文字；表格没有竖线；行内代码冷灰、夹在半色调的反引号里；链接 brand、下划线更安静；
-//! 删除线 fg3。rich 主题里代码块在面板上、用安静的语法墨，plain 模式在暗色的细栏后面。
+//! 引用是 line 色的栏、fg2 的文字；表格没有竖线；行内代码是主题的 `code_ink`；链接 brand、下划线更安静；删除线 fg3；
+//! 公式排成 Unicode、mermaid 代码块画成文字图（tui-kit.md §3.5）。rich 主题里代码块在面板上、用安静的语法墨，plain 模式在暗色的细栏后面。
 //!
 //! 流式回答里代理的字标成 `Written`，调用方的笔据此落定最新的字；末尾开着的块带笔尖（见 [`answer`]）。
 //!
@@ -40,6 +40,25 @@ pub const CURSOR_GLYPH: &str = "█";
 
 /// 早已落定的块的年龄（Scala 的 `Long.MaxValue / 2`）。
 pub const SETTLED: i64 = i64::MAX / 2;
+
+/// 回答里随界面语言变的字（tui-kit.md §3.5「Mermaid」）：图画不出时代码块上面那一句原因。别的界面语言由调用方给译文
+/// （tui 的 `i18n_kit::markdown`）；铺法与墨色不随语言变。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MarkdownWords {
+    /// 图用到了画不了的语法（`RenderError::Unsupported`）。
+    pub mermaid_unsupported: &'static str,
+    /// 图在当前宽度里放不下（`RenderError::TooWide`）。
+    pub mermaid_too_wide: &'static str,
+    /// 图超出了能画的大小（`RenderError::Limit`）。
+    pub mermaid_limit: &'static str,
+}
+
+/// 英文的字（同上游的说法）。
+pub const MARKDOWN_WORDS: MarkdownWords = MarkdownWords {
+    mermaid_unsupported: "This Mermaid diagram uses features the terminal renderer doesn't support.",
+    mermaid_too_wide: "This Mermaid diagram doesn't fit the current terminal width.",
+    mermaid_limit: "This Mermaid diagram exceeds the terminal renderer's size limits.",
+};
 
 /// 顶层块 `i` 这张表格整张落下了多少个 tick。
 pub type Landed = Arc<dyn Fn(usize) -> i64 + Send + Sync>;
@@ -107,14 +126,15 @@ impl Tail {
 /// [`Document`] 保证最终化的块不可变、只追加，所以它们的 Element 只渲染一次、从这里重放；每个都包在
 /// [`memo`](crate::app::element::memo) 里，占大头的折行与布局在每个宽度上也只付一次。每帧只重渲染开放的尾段。
 ///
-/// 构造上就安全：缓存以它渲染的最后一个最终化块的身份（`Arc` 指针；缓存持有这个 `Arc`，地址不会被重用）与主题为键。
-/// 交给它一篇**别的**文档（新回合复用这个位置、两篇回答共用一个缓存）或换了主题，键不符，从头重建——退化成无缓存的
-/// 代价，从不退化成过时的输出。归视图所有（单线程），字段直接改。
+/// 构造上就安全：缓存以它渲染的最后一个最终化块的身份（`Arc` 指针；缓存持有这个 `Arc`，地址不会被重用）、主题与字
+/// （[`MarkdownWords`]）为键。交给它一篇**别的**文档（新回合复用这个位置、两篇回答共用一个缓存）、换了主题或界面语言，
+/// 键不符，从头重建——退化成无缓存的代价，从不退化成过时的输出。归视图所有（单线程），字段直接改。
 #[derive(Debug, Default)]
 pub struct AnswerRenderCache {
     elems: Vec<Element>,
     last_final: Option<Arc<Block>>,
     theme: Option<Theme>,
+    words: Option<MarkdownWords>,
 }
 
 impl AnswerRenderCache {
@@ -123,19 +143,24 @@ impl AnswerRenderCache {
     }
 }
 
-/// 渲染一篇完全落定的文档（不发光）：已提交的回答、测试。
+/// 渲染一篇完全落定的文档（不发光），用英文的字（[`MARKDOWN_WORDS`]）：测试与不分语言的地方。
 pub fn render(doc: &Document, theme: &Theme) -> Element {
-    Md::new(theme, false).render(&doc.blocks().collect::<Vec<_>>())
+    Md::new(theme, false, &MARKDOWN_WORDS).render(&doc.blocks().collect::<Vec<_>>())
 }
 
 /// 同 [`render`]，直接给块。
 pub fn render_blocks<'a>(blocks: impl IntoIterator<Item = &'a Block>, theme: &Theme) -> Element {
-    Md::new(theme, false).render(&blocks.into_iter().collect::<Vec<_>>())
+    Md::new(theme, false, &MARKDOWN_WORDS).render(&blocks.into_iter().collect::<Vec<_>>())
 }
 
-/// 渲染一篇流式回答：有 `tail` 时它的字标成 `Written`、开放的块带笔尖；`None` 按已提交渲染。
-pub fn answer(doc: &Document, tail: Option<&Tail>, theme: &Theme) -> Element {
-    Md::new(theme, tail.is_some()).answer(doc, tail)
+/// 渲染一篇流式回答：有 `tail` 时它的字标成 `Written`、开放的块带笔尖；`None` 按已提交渲染。`words` 是界面语言的字。
+pub fn answer(
+    doc: &Document,
+    tail: Option<&Tail>,
+    theme: &Theme,
+    words: &MarkdownWords,
+) -> Element {
+    Md::new(theme, tail.is_some(), words).answer(doc, tail)
 }
 
 /// 每帧流式路径上的 [`answer`]：输出相同，但最终化块的 Element 来自 `cache`（只渲染一次、布局记忆），
@@ -145,18 +170,20 @@ pub fn answer_cached(
     tail: Option<&Tail>,
     cache: &mut AnswerRenderCache,
     theme: &Theme,
+    words: &MarkdownWords,
 ) -> Element {
-    Md::new(theme, tail.is_some()).answer_cached(doc, tail, cache)
+    Md::new(theme, tail.is_some(), words).answer_cached(doc, tail, cache)
 }
 
-/// 流式回答的笔尖是否在文字末尾：末块是文字（段落或标题）、代码、还在到达的表格、最后一条以它们之一结尾的列表，
-/// 或者还没有块。别的块不带笔尖。
+/// 流式回答的笔尖是否在文字末尾：末块是文字（段落或标题）、代码（闭合的 mermaid 图除外）、没闭合的公式块、还在到达的
+/// 表格、最后一条以它们之一结尾的列表，或者还没有块。别的块不带笔尖。
 pub fn rides_tail(doc: &Document) -> bool {
     doc.last_block().is_none_or(rides_block)
 }
 
 /// 回答以一个整块出现前不画的东西结尾：还在到达的表格，或第一行以 `|` 开头的段落（可能是 `|---|` 行到来前的表头）。
-/// 笔尖停在它的位置（§4.2「流式节奏」的「表格」）。
+/// 笔尖停在它的位置（§4.2「流式节奏」的「表格」）。没闭合的公式块与 mermaid 围栏不在这里：它们先流式显示原文
+/// （tui-kit.md §3.5「流式」）。
 pub fn waits(doc: &Document) -> bool {
     doc.last_block().is_some_and(waits_block)
 }
@@ -173,6 +200,9 @@ fn waits_block(b: &Block) -> bool {
 
 fn rides_block(b: &Block) -> bool {
     match b {
+        // 没闭合时原文流式打出、笔尖骑在末尾；闭合的那一帧换成图或公式，整块画出、不带笔尖（tui-kit.md §3.5「流式」）。
+        Block::Code { lang, closed, .. } if blocks::is_mermaid(lang.as_deref()) => !closed,
+        Block::Math { closed, .. } => !closed,
         Block::Paragraph(_) | Block::Heading { .. } | Block::Code { .. } | Block::Table { .. } => {
             true
         }
@@ -198,10 +228,11 @@ fn is_table(b: &Block) -> bool {
     matches!(b, Block::Table { .. })
 }
 
-/// 一次渲染的上下文。`written`：把代理的字标成 `Written`（回答在流式中）。
+/// 一次渲染的上下文。`written`：把代理的字标成 `Written`（回答在流式中）；`words`：界面语言的字。
 struct Md {
     theme: Theme,
     written: bool,
+    words: MarkdownWords,
     /// 链接：brand、下划线。
     link_style: Style,
     /// 链接的下划线：brand 向背景混合 45 %，长链接下的线比字安静。plain 模式用终端的。
@@ -209,7 +240,7 @@ struct Md {
 }
 
 impl Md {
-    fn new(theme: &Theme, written: bool) -> Md {
+    fn new(theme: &Theme, written: bool, words: &MarkdownWords) -> Md {
         let link_underline = match (theme.brand, theme.bg) {
             (Color::TrueColor(r, g, b), Some(bg)) => {
                 crate::theme::Rgb::new(r, g, b).mix(bg, 0.45).color()
@@ -219,6 +250,7 @@ impl Md {
         Md {
             theme: *theme,
             written,
+            words: *words,
             link_style: Style::new(theme.brand, Color::Default, attr::UNDERLINE),
             link_underline,
         }
@@ -340,7 +372,8 @@ impl Md {
                 .last_final
                 .as_ref()
                 .is_some_and(|lf| Arc::ptr_eq(lf, &fin[have - 1]))
-            && cache.theme == Some(self.theme);
+            && cache.theme == Some(self.theme)
+            && cache.words == Some(self.words);
         if !keep {
             cache.elems.clear();
         }
@@ -350,6 +383,7 @@ impl Md {
             }
             cache.last_final = Some(Arc::clone(&fin[n - 1]));
             cache.theme = Some(self.theme);
+            cache.words = Some(self.words);
         }
         cache.elems.clone()
     }

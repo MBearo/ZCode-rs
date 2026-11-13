@@ -80,22 +80,27 @@ impl Install {
         }
     }
 
-    /// 安装命令的参数：npm 与 bun 是 `install -g <包>`，pnpm 是 `add -g <包>`。
-    pub(crate) fn args(&self) -> Vec<String> {
+    /// 安装命令的参数：npm 与 bun 是 `install -g <包>`，pnpm 是 `add -g <包>`。有 `version` 时包写成 `<包>@<版本>`
+    /// （执行更新时总有，update.md §8；选择屏上显示的命令没有）。
+    pub(crate) fn args(&self, version: Option<&str>) -> Vec<String> {
         let verb: &[&str] = match self.manager {
             Manager::Npm | Manager::Bun => &["install", "-g"],
             Manager::Pnpm => &["add", "-g"],
         };
+        let package = match version {
+            Some(version) => format!("{}@{version}", self.package),
+            None => self.package.clone(),
+        };
         verb.iter()
             .map(|word| (*word).to_owned())
-            .chain(std::iter::once(self.package.clone()))
+            .chain(std::iter::once(package))
             .collect()
     }
 
-    /// 显示用的命令行：程序名与参数用一个空格连起来（包名已校验，没有要转义的字符）。
-    pub(crate) fn command_line(&self) -> String {
+    /// 显示用的命令行：程序名与参数用一个空格连起来（包名与版本已校验，没有要转义的字符）。
+    pub(crate) fn command_line(&self, version: Option<&str>) -> String {
         std::iter::once(self.program().to_owned())
-            .chain(self.args())
+            .chain(self.args(version))
             .collect::<Vec<_>>()
             .join(" ")
     }

@@ -27,9 +27,9 @@ pub fn effort_of(m: &CatalogModel, wish: &str) -> String {
     }
 }
 
-/// 一个键在设置页里的意思（Puffin 的 `Key`，只留设置页认的）。
+/// 一个键在设置页里的意思（Puffin 的 `Key`，只留设置页认的）。翻页与 ⇥ 只有只读的段用（`live.rs`）。
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Pressed {
+pub(super) enum Pressed {
     Up,
     Down,
     Left,
@@ -41,10 +41,14 @@ enum Pressed {
     Delete,
     Home,
     End,
+    PageUp,
+    PageDown,
+    Tab,
     CtrlC,
     CtrlU,
     CtrlK,
-    CtrlW,
+    CutWordLeft,
+    CutWordRight,
     WordLeft,
     WordRight,
     Text(String),
@@ -54,21 +58,32 @@ enum Pressed {
 impl App {
     fn settings_k(&self, key: &KeyEvent) -> Pressed {
         let ctrl = crate::ui::keyboard::ctrl(key);
-        let alt = crate::ui::keyboard::alt(key);
+        // 按词删除与移动和输入框同一套键（tui-input.md §5）：以前删词只认 ctrl+w 与 alt+⌫，ctrl+⌫ 只删一个字符，alt+d
+        // 打出 `d`，没有删后一个词。规则行上只有 ⌫ 删规则，ctrl / alt 加 ⌫ 不删。
+        match crate::ui::keyboard::word_kill(key) {
+            Some(crate::ui::keyboard::WordKill::Left) => return Pressed::CutWordLeft,
+            Some(crate::ui::keyboard::WordKill::Right) => return Pressed::CutWordRight,
+            None => {}
+        }
+        match crate::ui::keyboard::word_move(key) {
+            Some(false) => return Pressed::WordLeft,
+            Some(true) => return Pressed::WordRight,
+            None => {}
+        }
         match key.code {
             KeyCode::Up => Pressed::Up,
             KeyCode::Down => Pressed::Down,
-            KeyCode::Left if ctrl || alt => Pressed::WordLeft,
-            KeyCode::Right if ctrl || alt => Pressed::WordRight,
             KeyCode::Left => Pressed::Left,
             KeyCode::Right => Pressed::Right,
             KeyCode::Enter => Pressed::Enter,
             KeyCode::Esc => Pressed::Esc,
-            KeyCode::Backspace if alt => Pressed::CtrlW,
             KeyCode::Backspace => Pressed::Backspace,
             KeyCode::Delete => Pressed::Delete,
             KeyCode::Home => Pressed::Home,
             KeyCode::End => Pressed::End,
+            KeyCode::PageUp => Pressed::PageUp,
+            KeyCode::PageDown => Pressed::PageDown,
+            KeyCode::Tab => Pressed::Tab,
             KeyCode::Char(c) if ctrl => match c.to_ascii_lowercase() {
                 'p' => Pressed::Up,
                 'n' => Pressed::Down,
@@ -81,7 +96,6 @@ impl App {
                 'c' => Pressed::CtrlC,
                 'u' => Pressed::CtrlU,
                 'k' => Pressed::CtrlK,
-                'w' => Pressed::CtrlW,
                 _ => Pressed::Other,
             },
             KeyCode::Char(' ') => Pressed::Space,
@@ -156,6 +170,12 @@ impl App {
     }
 
     fn settings_browse_key(&mut self, ui: &Settings, key: Pressed, narrow: bool) -> Option<Action> {
+        // 只读的段（Status、Context、Details、Stats）先拿它们的键（滚动、⏎、⇥、Details 的 ← →），其余照别的页。
+        if let Some(live) = self.settings_live()
+            && let Some(done) = self.live_key(ui, live, &key)
+        {
+            return done;
+        }
         let rows: Vec<Row> = self
             .settings_view(ui, 0)
             .rows
@@ -250,6 +270,8 @@ impl App {
             },
             Pressed::Backspace => searched(self, ui.search.backspace()),
             Pressed::CtrlU => searched(self, Field::default()),
+            // 搜索只在末尾编辑：删前一个词（以前什么都不做）；删后一个词什么都不做。
+            Pressed::CutWordLeft => searched(self, ui.search.cut_word_left()),
             Pressed::Space => searched(self, ui.search.insert(" ")),
             Pressed::Text(t) => searched(self, ui.search.insert(&t)),
             _ => None,
@@ -356,7 +378,8 @@ impl App {
             Pressed::End => put(self, d.to_end()),
             Pressed::CtrlU => put(self, d.cut_to_start()),
             Pressed::CtrlK => put(self, d.cut_to_end()),
-            Pressed::CtrlW => put(self, d.cut_word_left()),
+            Pressed::CutWordLeft => put(self, d.cut_word_left()),
+            Pressed::CutWordRight => put(self, d.cut_word_right()),
             Pressed::WordLeft => put(self, d.word_left()),
             Pressed::WordRight => put(self, d.word_right()),
             _ => None,
@@ -463,18 +486,17 @@ impl App {
                 let pick = super::data::Pick {
                     provider: m.provider.clone(),
                     model: m.model.clone(),
-                    effort: effort.clone(),
+                    effort,
                 };
-                let tail = if effort.is_empty() {
-                    String::new()
-                } else {
-                    format!(" · {effort}")
-                };
-                let said = format!("Saved. New sessions start on {}{tail}.", m.model);
-                let write = Write::new(Change::DefaultModel { pick }, Applies::Next).saying(said);
+                // 不说成功：关上设置时一起说（`Set default model to …`，tui-kit.md §4.5「关上时说改了什么」）。
+                let write = Write::new(Change::DefaultModel { pick }, Applies::Next);
                 self.settings_run("defaultModel", Act::Write(write))
             }
             _ => None,
         }
     }
 }
+
+#[cfg(test)]
+#[path = "keys_tests.rs"]
+mod tests;

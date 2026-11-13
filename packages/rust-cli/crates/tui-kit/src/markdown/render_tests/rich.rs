@@ -74,9 +74,9 @@ fn rich_headings_inline_code_links_and_bullets_take_their_tokens() {
     assert_eq!(first("## A").fg_color(), Color::Default);
     assert_eq!(first("### A").fg_color(), r.fg2.fg_color());
     assert_eq!(
-        first("`x`").fg_color(),
-        r.tick.fg_color(),
-        "the opening backtick"
+        first("`x`"),
+        r.code_ink.with_attr(attr::WHOLE),
+        "no backticks"
     );
     assert_eq!(first("[x](https://example.com)").fg_color(), r.brand);
     assert_eq!(
@@ -86,18 +86,17 @@ fn rich_headings_inline_code_links_and_bullets_take_their_tokens() {
     );
 }
 
+/// 行内代码不写反引号（用户要求 2026-11-12，同主流的 Markdown 渲染）：字与底是主题的 `code_ink`，前后的字照常。
 #[test]
-fn rich_inline_code_is_cool_grey_between_half_tone_backticks() {
+fn rich_inline_code_has_its_ink_and_ground_and_no_backticks() {
     let r = rich_theme();
-    let ls = rich("see `x` now");
-    assert_eq!(ls[0].plain(), "   see `x` now");
+    let ls = rich("see `feat/rust-cli` now");
+    assert_eq!(ls[0].plain(), "   see feat/rust-cli now");
     assert_eq!(ls.len(), 1);
-    let spans = &ls[0].spans;
-    let i = spans.iter().position(|sp| sp.text == "x").unwrap();
-    assert_eq!(spans[i].style.fg_color(), r.code_ink.fg_color());
-    assert_eq!(spans[i - 1].style.fg_color(), r.tick.fg_color());
-    assert_eq!(spans[i + 1].style.fg_color(), r.tick.fg_color());
-    assert_eq!((&*spans[i - 1].text, &*spans[i + 1].text), ("`", "`"));
+    let code = span_of(&ls, "feat/rust-cli");
+    assert_eq!(code.style, r.code_ink.with_attr(attr::WHOLE));
+    assert!(code.style.bg_color() != Color::Default);
+    assert_eq!(span_of(&ls, " now").style.bg_color(), Color::Default);
 }
 
 #[test]
@@ -119,14 +118,12 @@ fn rich_inline_code_in_bold_or_a_heading_takes_the_weight_not_the_colour() {
         span_of(&h1, "x").style,
         r.code_ink.with_attr(attr::BOLD | attr::WHOLE)
     );
-    assert_eq!(
-        span_of(&h1, "`").style,
-        r.tick.with_attr(attr::BOLD | attr::WHOLE)
-    );
+    assert!(!h1[0].plain().contains('`'), "{:?}", h1[0].plain());
 }
 
+/// 链接里的代码随链接（brand 与下划线），没有行内代码的底。
 #[test]
-fn rich_inside_a_link_the_link_wins_backticks_too() {
+fn rich_inside_a_link_the_link_wins() {
     let r = rich_theme();
     let ls = rich("[`x`](https://example.com)");
     let spans: Vec<&Span> = ls[0]
@@ -134,7 +131,8 @@ fn rich_inside_a_link_the_link_wins_backticks_too() {
         .iter()
         .filter(|sp| !sp.text.trim().is_empty())
         .collect();
-    assert_eq!(spans.iter().map(|sp| &*sp.text).collect::<String>(), "`x`");
+    assert_eq!(spans.iter().map(|sp| &*sp.text).collect::<String>(), "x");
+    assert!(spans.iter().all(|sp| sp.style.bg_color() == Color::Default));
     assert!(
         spans
             .iter()

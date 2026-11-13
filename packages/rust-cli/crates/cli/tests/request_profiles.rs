@@ -132,6 +132,31 @@ fn offers_web_search(body: &Value) -> bool {
     text.contains("\\nWebSearch\\n") || text.contains("\"name\":\"WebSearch\"")
 }
 
+/// MODEL-OPTIONS 的 MO-3（model-options.md §12.3）：显式覆盖下没有自己卡片的模型（GLM，配置路）按内置规则的 option map 写推理
+/// 字段与输出上限，`--effort` 按规则的档位对档（glm-5.3 是 low、high、max），没有时取最后一档；对不上（medium）时不改，同没有。
+/// 卡片模型没有补丁（上下两项）。修改：以前显式覆盖一律没有补丁，GLM 一个推理字段都不发（F121 时借卡片发 adaptive）。
+#[tokio::test]
+async fn the_explicit_override_writes_the_option_maps_off_the_card_path() {
+    let vars = [
+        ("ZCODE_MODEL_BASE_URL", "<fixture>"),
+        ("ZCODE_API_KEY", "test-key"),
+        ("ZCODE_MODEL", GLM_5_3),
+    ];
+    let (body, _) = Sandbox::new().first_request(&vars, &["--effort", "low"]);
+    assert_eq!(body["thinking"], serde_json::json!({"type": "enabled"}));
+    assert_eq!(body["output_config"], serde_json::json!({"effort": "low"}));
+    assert_eq!(body["max_tokens"], 128_000);
+    assert!(body.get("context_management").is_none(), "{body}");
+    for args in [&[][..], &["--effort", "medium"][..]] {
+        let (body, _) = Sandbox::new().first_request(&vars, args);
+        assert_eq!(
+            body["output_config"],
+            serde_json::json!({"effort": "max"}),
+            "{args:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_local_gateway_gets_the_third_party_shape() {
     let (body, beta) = first_request(&[]);
@@ -205,8 +230,8 @@ async fn a_release_build_ignores_the_test_declarations() {
     assert!(!offers_web_search(&body), "{body}");
 }
 
-/// 用户报的场景（2026-10-22）：自定义 provider（anthropic-messages，第三方网关，后面是 Bedrock）上的有卡片形状的模型
-/// （这里用按 opus 处理的 GLM）。
+/// 用户报的场景（2026-10-22）：自定义 provider（anthropic-messages，第三方网关，后面是 Bedrock）上的模型（原报告是有卡片
+/// 的模型；工作线 F89 起 ToolSearch 不看卡片，这里用缺省的 GLM）。
 /// 修 bug（F52）：以前按模型卡片打开 ToolSearch，工具带 `defer_loading`、header 带 `advanced-tool-use-2025-11-20`，
 /// Bedrock 报 `Unexpected value(s) advanced-tool-use-2025-11-20 for the anthropic-beta header`。工作线 F84：这里是本地
 /// ToolSearch，延迟工具照样只在清单里宣布，请求仍然没有 `defer_loading`、占位工具与这个 beta。

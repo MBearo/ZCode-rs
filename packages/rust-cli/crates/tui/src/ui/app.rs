@@ -96,6 +96,8 @@ pub struct App {
     pub keys: KeyState,
     /// 当前会话的快照（任务、后台任务、请求统计、子代理）。
     pub snapshots: Snapshots,
+    /// 状态栏第 2 行的分支与行数（tui-display.md §2.6「第 2 行」）：属于工作区，不属于会话，`/clear` 不清。
+    pub working_tree: super::status_place::WorkingTrees,
     /// 上次排版的 transcript 总行数与可视高度。
     pub transcript_lines: usize,
     pub viewport: usize,
@@ -158,6 +160,9 @@ pub struct App {
     pub page_rows: (usize, usize),
     /// 驾驶舱记着的分组（启动时读 `puffin-tui/cockpit.json`，⇥ 时写）。
     pub cockpit_by_folder: bool,
+    /// 空的输入框上 ← 打开任务列表（tui-cockpit.md §3.6，缺省开）：启动时读 `puffin-tui/cockpit.json`，设置的 General 段改它、
+    /// 当场生效。关掉时 ← 不经手势、槽与 `?` 表里不写 `← 任务列表`。
+    pub cockpit_left_arrow: bool,
     /// 别的会话里有消息的组（不是 Rest 的；runner 在页关着时按监听重读，tui-cockpit.md §3.4）：槽的 ← 提示按它数，画的时候
     /// 才去掉现在的会话。
     pub cockpit_news: Vec<(String, super::cockpit::Kind)>,
@@ -176,6 +181,8 @@ pub struct App {
     pub shell_name: String,
     /// 在远程 shell 里（`Services::remote_shell`，Puffin `place.remote`）：门道的登录链接整段折出。
     pub remote_shell: bool,
+    /// 回答里的链接能单击打开（tui-select.md §10）：入口给了打开方式、又不在远程 shell 里。不能时链接不算能点，也不悬停。
+    pub links_open: bool,
     pub shell_noted: bool,
     /// 恢复的会话（`/resume`）：transcript 的顶上是它的标题与开始的时刻，不是欢迎块（Puffin `header`）。
     pub resumed: Option<Resumed>,
@@ -256,6 +263,7 @@ impl App {
             pointer: Pointer::default(),
             keys: KeyState::default(),
             snapshots: Snapshots::default(),
+            working_tree: Default::default(),
             transcript_lines: 0,
             viewport: 0,
             shown_top: 0,
@@ -289,6 +297,7 @@ impl App {
             zone: std::sync::Arc::new(|_| 0),
             page_rows: (1, 0),
             cockpit_by_folder: false,
+            cockpit_left_arrow: true,
             cockpit_news: Vec::new(),
             tmux_socket: None,
             page_at: (super::layout::DEFAULT_WIDTH, 0),
@@ -298,6 +307,7 @@ impl App {
             goal_met_seen: None,
             shell_name: "sh".to_owned(),
             remote_shell: false,
+            links_open: false,
             shell_noted: false,
             resumed: None,
             opening: None,
@@ -355,11 +365,13 @@ impl App {
             .pointer
             .selection
             .is_some_and(|s| s.dragging && s.edge != 0);
+        // 修 bug（FLAKES）：复制的提示、设置页、卡与输入框的淡入以前在这里读墙上时钟（`elapsed()`），与槽的淡入同一个
+        // 问题：落定的时刻落在画帧与判断之间时不再重画，画面停在落定之前。都按画出那一帧的时刻 `now` 判断（tui.md §4.1）。
         let copied = self
             .pointer
             .copied
             .as_ref()
-            .is_some_and(|(notice, at)| at.elapsed() < notice.duration);
+            .is_some_and(|(notice, at)| now.saturating_duration_since(*at) < notice.duration);
         // 查看在跑的子代理时状态行的
         // spinner 是它的（F112），主会话空闲时也按动画节拍重画。
         let viewed_running = self.viewed_entry().is_some_and(|entry| {
@@ -370,13 +382,13 @@ impl App {
             // 背景标志只在画着、按压或亮度还没停下时重画（tui.md §7.3）。
             || (self.pointer.hits.mark.is_some() && self.mark.moving(now))
             || self.creating
-            || self.notice_text().is_some()
+            || self.notice_text(now).is_some()
             || dragging_at_edge
             || copied
-            || self.slot_fading()
-            || self.settings_moving()
-            || self.cards_fading()
-            || self.bottom_motion.moving()
+            || self.slot_fading(now)
+            || self.settings_moving(now)
+            || self.cards_fading(now)
+            || self.bottom_motion.moving(now)
             || self.status_motion.moving()
             // 缺陷修复（twin-harness，2026-10-31）：以前读 `Instant::now()`，孪生里重不重画随机器快慢；改按这一帧的时钟。
             || self.asks_moving(now)
@@ -384,14 +396,20 @@ impl App {
             // `@` 与 `$` 面板的淡入（at_view.rs、skill_view.rs）：以前 `@` 面板不在这里，真终端里淡入停在第一帧。
             || self.at_moving(self.status_motion.tick())
             || self.skills_moving(self.status_motion.tick())
+            // 修 bug（2026-11-12，用户报告）：`/model` 里按 ← → 换档位后，档位名从板的底色淡入（list.rs `note_level`），
+            // 以前这里不看它：换档位那一帧画出的名字与板同色、看不见，之后不再重画，要等鼠标之类的事件才出现。
+            || matches!(&self.overlay, Some(Overlay::List(list)) if list.level_fading(self.status_motion.tick()))
             // 驾驶舱里换组的行与窗格的淡入（cockpit_view.rs）。
             || self.cockpit_fading(now)
     }
 
-    /// 槽在淡入（kit `fade::TICKS` 个 tick）：按动画节拍重画到它落定。
-    pub fn slot_fading(&self) -> bool {
+    /// 槽在淡入（kit `fade::TICKS` 个 tick）：按动画节拍重画到它落定。`now` 是画出的那一帧的时刻（tui.md §4.1）。
+    ///
+    /// 修 bug（FLAKES）：以前读 `at.elapsed()`。淡入在“画帧”与“判断”之间落定时，判断说已落定、不再重画，画面停在
+    /// 淡入中途的墨。按帧的时刻判断，帧里没落定就再画一帧。
+    pub fn slot_fading(&self, now: Instant) -> bool {
         self.slot_seen.as_ref().is_some_and(|(_, at)| {
-            at.elapsed().as_millis()
+            now.saturating_duration_since(*at).as_millis()
                 < u128::from(rust_cli_tui_kit::app::widgets::playhead::TICK_MS)
                     * rust_cli_tui_kit::app::widgets::fade::TICKS as u128
         })
@@ -506,14 +524,16 @@ impl App {
         self.pointer.clear_selection();
     }
 
-    /// 离开会话（`/clear`、切换会话）：模型、模式与工作区留作新会话的草稿（`/clear` 留在原来的工作目录：
-    /// EnterWorktree 与 `/cd` 都改它）；`@` 补全的索引属于旧工作区，丢掉。
+    /// 离开会话（`/clear`、切换会话）：模型、模式、工作区与附加工作目录留作新会话的草稿（`/clear` 留在原来的工作目录：
+    /// EnterWorktree 与 `/cd` 都改它；`/add-dir` 加的同样带过去，session-dirs.md §5.4）；`@` 补全的索引属于旧工作区，丢掉。
     pub fn reset(&mut self) {
+        let directories = self.view.additional_directories().to_vec();
         self.view = Transcript::new(
             self.view.selection().clone(),
             self.view.execution(),
             self.view.workspace().clone(),
-        );
+        )
+        .with_draft_directories(directories);
         self.composer.files = Default::default();
         self.session = None;
         self.interaction = None;
@@ -554,3 +574,7 @@ pub(crate) fn label(path: &str, home: Option<&str>) -> String {
         None => path.to_owned(),
     }
 }
+
+#[cfg(test)]
+#[path = "animating_tests.rs"]
+mod animating_tests;

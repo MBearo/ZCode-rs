@@ -115,8 +115,9 @@ pub fn preservable(record: &Record) -> bool {
     matches!(info["role"].as_str(), Some("user" | "assistant"))
 }
 
-/// Node `invalidateRuntimeTokenUsage`：保留段里 assistant 的用量属于被替换的前缀。
-fn invalidated(record: &Record) -> Record {
+/// Node `invalidateRuntimeTokenUsage`：保留段里 assistant 的用量属于被替换的前缀。活动历史里只有保留段的行是它改过的副本（`Cow::Owned`），
+/// 冷读取逐条解码时对整份记录再改一次（node-store.md §5.4）。
+pub(crate) fn invalidated(record: &Record) -> Record {
     let mut copy = record.clone();
     if copy.info["role"] == "assistant"
         && let Some(tokens) = copy.info.get_mut("tokens").and_then(Value::as_object_mut)

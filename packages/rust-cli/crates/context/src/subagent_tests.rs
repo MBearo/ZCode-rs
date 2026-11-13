@@ -32,6 +32,7 @@ impl ListingSource for Fixed {
             deferred_tools: vec![entry("WebFetch")],
             agents: vec![entry("Explore")],
             skills: vec![entry("review")],
+            dynamic_skills: Vec::new(),
         })
     }
 }

@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use rust_cli_kernel_api::env::WorkspaceRef;
+use rust_cli_kernel_api::env::{EnvPath, WorkspaceRef};
 use rust_cli_kernel_api::tool::ToolUseContext;
 use rust_cli_kernel_api::user_command::{
     ExpandedKind, ExpandedMessage, Expansion, LOCAL_COMMAND_CAVEAT_SOURCE, LOCAL_COMMAND_SOURCE,
@@ -98,9 +98,9 @@ fn local(command: String, output: String) -> Expansion {
 
 #[async_trait]
 impl UserCommands for SkillCommands {
-    async fn commands(&self, workspace: &WorkspaceRef) -> Vec<UserCommand> {
+    async fn commands(&self, workspace: &WorkspaceRef, additional: &[EnvPath]) -> Vec<UserCommand> {
         self.catalog
-            .skills(workspace)
+            .skills(workspace, additional)
             .await
             .iter()
             .map(|skill| UserCommand {
@@ -109,6 +109,7 @@ impl UserCommands for SkillCommands {
                 argument_hint: skill.argument_hint.clone(),
                 // `user-invocable: false` 不进 `/` 菜单，但输入时仍按命令处理（给出提示）。
                 hidden: !skill.user_invocable,
+                kind: skill.kind,
             })
             .collect()
     }
@@ -117,7 +118,15 @@ impl UserCommands for SkillCommands {
         let Some((name, args)) = parse(text) else {
             return Expansion::NotCommand;
         };
-        let skills = self.catalog.skills(&context.workspace).await;
+        // 嵌套目录的 skill 也能用 `/` 调用（ext.md §2.6.1）：历史问会话。
+        let history = super::history_of(&context).await;
+        let skills = self
+            .catalog
+            .skills_seen(
+                (&context.workspace, &context.additional_directories),
+                &history,
+            )
+            .await;
         let Some((skill, args)) = find(&skills, name, args) else {
             // `-p` 的回退：输入照常发给模型，后面跟一条提醒（TUI 在发送前自己提示未知命令）。
             if self.catalog.print_session()

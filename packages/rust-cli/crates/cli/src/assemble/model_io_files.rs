@@ -14,8 +14,7 @@ use serde_json::{Map, Value, json};
 
 use crate::assemble::model_io::Pending;
 
-const FILE_PREFIX: &str = "model-io-";
-const FILE_SUFFIX: &str = ".jsonl";
+use rust_cli_paths::{MODEL_IO_FILE_PREFIX as FILE_PREFIX, MODEL_IO_FILE_SUFFIX as FILE_SUFFIX};
 /// 没有会话时的文件名段（Node `"no-session"`）。
 const NO_SESSION: &str = "no-session";
 /// 文件名段的上限（Node `sanitizeFileSegment` 的 `slice(0, 80)`）。

@@ -147,10 +147,12 @@ async fn no_one_to_ask_answers_by_the_kind_of_question() {
         rule_seed: None,
         asked_by: None,
         machine: crate::ids::MachineName::primary(),
+        once: false,
     };
     let question = InteractionRequest::Question {
         tool_use: ToolUseId::new("toolu_2"),
         questions: serde_json::Value::Null,
+        asked_by: None,
     };
     let nobody = crate::testing::NoOneToAsk;
     assert_eq!(
@@ -178,9 +180,48 @@ fn the_asking_agent_is_optional_on_the_wire() {
     assert_eq!(*asked_by, None);
     assert_eq!(serde_json::to_value(&request).unwrap(), old);
     let mut tagged = old;
-    tagged["asked_by"] = serde_json::json!("Explore");
+    tagged["asked_by"] = serde_json::json!({
+        "agent": "agent_1", "agent_type": "Explore", "session": "sess_child",
+        "parent": "sess_main", "description": "Look around", "tool_use": "toolu_agent"
+    });
     let request: InteractionRequest = serde_json::from_value(tagged.clone()).unwrap();
     assert_eq!(serde_json::to_value(&request).unwrap(), tagged);
+    assert_eq!(
+        request.asked_by().map(|by| by.agent_type.as_str()),
+        Some("Explore")
+    );
+}
+
+/// 三种询问都能带来源（agents.md §4.1.1）：转发的一层经 `asked_by_mut` 写入，读的一方经 `asked_by`。
+#[test]
+fn every_kind_of_ask_carries_the_asking_agent() {
+    let by = AskedBy {
+        agent: AgentId::new("agent_1"),
+        agent_type: "general-purpose".to_owned(),
+        session: SessionId::new("sess_child"),
+        parent: SessionId::new("sess_main"),
+        description: "Run it".to_owned(),
+        tool_use: None,
+    };
+    for mut request in [
+        InteractionRequest::Question {
+            tool_use: ToolUseId::new("toolu_q"),
+            questions: serde_json::json!([]),
+            asked_by: None,
+        },
+        InteractionRequest::PlanApproval {
+            tool_use: ToolUseId::new("toolu_p"),
+            plan: "do it".to_owned(),
+            asked_by: None,
+        },
+    ] {
+        assert_eq!(request.asked_by(), None);
+        *request.asked_by_mut() = Some(Box::new(by.clone()));
+        assert_eq!(request.asked_by(), Some(&by));
+        let round: InteractionRequest =
+            serde_json::from_value(serde_json::to_value(&request).unwrap()).unwrap();
+        assert_eq!(round, request);
+    }
 }
 
 /// 会话关闭是自己的变体（工作线 F130）：文字不变，序列化成 `{"kind": "closed"}`。

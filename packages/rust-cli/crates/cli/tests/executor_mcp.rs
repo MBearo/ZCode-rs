@@ -92,6 +92,8 @@ impl Session {
             match event {
                 McpTransportEvent::Message { message } if message["id"] == id => return message,
                 McpTransportEvent::Message { .. } => {}
+                // stdio 的服务器没有续读，传输不会送它（ext.md §3.10.6）。
+                lost @ McpTransportEvent::ReplyLost { .. } => panic!("lost: {lost:?}"),
                 closed @ McpTransportEvent::Closed { .. } => panic!("closed: {closed:?}"),
             }
         }

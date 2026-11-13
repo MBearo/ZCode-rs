@@ -7,72 +7,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 
-use crate::ids::ArtifactId;
 use crate::ids::MessageId;
 use crate::ids::SessionId;
 use crate::message::AttachmentMessage;
 use crate::message::Message;
+use crate::session_facts::SessionFacts;
 use crate::store::{
     ArtifactPurpose, ArtifactRef, ArtifactStore, CommitReceipt, Fact, FactBatch, ForkReceipt,
     LoadedSession, LocalSettings, SessionFilter, SessionFork, SessionKind, SessionMeta,
     SessionOrder, SessionPage, SessionQuery, SessionRecord, SessionStore, SessionSummary,
-    StoreError, StoreQueries,
+    SideChatFork, StoreError, StoreQueries,
 };
 
-/// 重放事实得到活动历史与 checkpoint 清单：`RevertSet` 之后活动历史 = `kept` + 切点之后追加的
-/// 消息（docs/specs/rust-cli/session-lifecycle.md §5.3）；`CheckpointsRestored` 去掉撤销过的。
-fn replay(facts: &[Fact]) -> (Vec<Message>, Vec<crate::store::WorkspaceCheckpoint>) {
-    let mut all: Vec<Message> = Vec::new();
-    let mut active: Vec<usize> = Vec::new();
-    let mut checkpoints = Vec::new();
-    for fact in facts {
-        match fact {
-            Fact::MessageAppended { message } => {
-                all.push(message.clone());
-                active.push(all.len() - 1);
-            }
-            Fact::RevertSet { cursor } => {
-                active = cursor
-                    .kept
-                    .iter()
-                    .filter_map(|id| all.iter().position(|m| m.id() == id))
-                    .collect();
-            }
-            Fact::CheckpointCreated { checkpoint } => checkpoints.push(checkpoint.clone()),
-            Fact::CheckpointsRestored { checkpoints: gone } => {
-                checkpoints.retain(|c: &crate::store::WorkspaceCheckpoint| !gone.contains(&c.id));
-            }
-            _ => {}
-        }
-    }
-    (
-        active.into_iter().map(|i| all[i].clone()).collect(),
-        checkpoints,
-    )
-}
-
-/// 冷读取按 node-store 的形状切分（工作线 F102，docs/specs/rust-cli/compact.md §5.1）：活动历史（最后一个压缩点起，
-/// 保留段接在摘要之后）是模型侧的历史；之前的、不在活动历史里、也不是保留段首尾的消息只供显示。返回（只供显示，模型侧）。
-fn split_cold(messages: Vec<Message>) -> (Vec<Message>, Vec<Message>) {
-    let Some((start, boundary)) = crate::history::last_boundary(&messages) else {
-        return (Vec::new(), messages);
-    };
-    let mut skip: HashSet<MessageId> = HashSet::new();
-    if let Some(segment) = &boundary.preserved {
-        skip.extend([segment.head.clone(), segment.tail.clone()]);
-    }
-    let active: Vec<Message> = crate::history::active(&messages)
-        .into_iter()
-        .map(std::borrow::Cow::into_owned)
-        .collect();
-    skip.extend(active.iter().map(|message| message.id().clone()));
-    let earlier = messages[..start]
-        .iter()
-        .filter(|message| !skip.contains(message.id()))
-        .cloned()
-        .collect();
-    (earlier, active)
-}
+// 事实的回放（活动历史、checkpoint、标题、回合记录）放在分出的文件里（800 行上限）。
+#[path = "store_replay.rs"]
+mod replay;
+use replay::{entries, first_prompt, last_title, last_turn_failed, replay, split_cold};
 
 /// 内存里的会话存储：记录每次提交的事实，`load` 重放消息、回退游标与 checkpoint。
 #[derive(Default)]
@@ -87,6 +37,11 @@ pub struct MemoryStore {
     trusted: Mutex<Vec<crate::workspace_trust::TrustKey>>,
     /// 每个批次带的回合锚点，按提交顺序（node-store.md §4，修复线 F6）。
     turns: Mutex<HashMap<SessionId, Vec<Option<crate::store::TurnAnchor>>>>,
+    /// 每个批次带的命令 id，按提交顺序（session-lifecycle.md §10.2、§10.3）。
+    commands: Mutex<HashMap<SessionId, Vec<Option<crate::ids::CommandId>>>>,
+    /// 效果记录（§10.3、§10.30）：带命令 id 的批次里每条 user 一侧消息与这个命令（node-store 把它写在这些消息的 `anchor.sourceCommandId`），
+    /// 按提交顺序。
+    sources: Mutex<HashMap<SessionId, Vec<crate::store::InputSource>>>,
     /// 软删除的会话（修复线 F29，node-store.md §5.1）：事实保留，读、列、提交都当作不存在。
     deleted: Mutex<HashSet<SessionId>>,
     /// 测试给的活动时间（`set_updated`）；没有时取创建时间。
@@ -99,6 +54,12 @@ pub struct MemoryStore {
     fail_title: std::sync::atomic::AtomicBool,
     /// 下一次 `load` 等这道门（[`Self::hold_next_load`]）。
     load_gate: Mutex<Option<std::sync::Arc<tokio::sync::Notify>>>,
+    /// 列表会话的事实变化（session-facts.md §3）：写方法改了事实之后发一项（`tracked`）。
+    changes: crate::session_facts::FactChanges,
+    /// 会话的文件（永久删除的替身，store_purge.rs）：测试经 [`Self::add_file`] 放进去。
+    files: Mutex<HashMap<SessionId, Vec<crate::deletion::SessionFile>>>,
+    /// 删除凭据（永久删除的替身，store_purge.rs）：根 → 范围、保留的附件与状态。
+    receipts: Mutex<HashMap<SessionId, purge::MemoryReceipt>>,
 }
 
 impl MemoryStore {
@@ -126,6 +87,14 @@ impl MemoryStore {
     }
 
     /// 每个成功提交的批次带的回合锚点，按提交顺序。
+    pub fn batch_commands(&self, session: &SessionId) -> Vec<Option<crate::ids::CommandId>> {
+        self.commands
+            .lock_unpoisoned()
+            .get(session)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     pub fn batch_turns(&self, session: &SessionId) -> Vec<Option<crate::store::TurnAnchor>> {
         self.turns
             .lock_unpoisoned()
@@ -173,11 +142,22 @@ impl MemoryStore {
 
 #[async_trait]
 impl SessionStore for MemoryStore {
-    async fn create(&self, meta: SessionMeta) -> Result<(), StoreError> {
-        self.sessions
-            .lock_unpoisoned()
-            .insert(meta.id.clone(), (meta, Vec::new()));
-        Ok(())
+    async fn create(
+        &self,
+        meta: SessionMeta,
+        batch: FactBatch,
+    ) -> Result<CommitReceipt, StoreError> {
+        let session = meta.id.clone();
+        self.tracked(&session, || {
+            self.sessions
+                .lock_unpoisoned()
+                .insert(session.clone(), (meta, Vec::new()));
+            Ok(())
+        })?;
+        if batch.facts.is_empty() && batch.command.is_none() {
+            return Ok(CommitReceipt { sequence: 0 });
+        }
+        self.commit(&session, batch).await
     }
 
     async fn commit(
@@ -185,53 +165,80 @@ impl SessionStore for MemoryStore {
         session: &SessionId,
         batch: FactBatch,
     ) -> Result<CommitReceipt, StoreError> {
-        if self.is_deleted(session) {
-            return Err(StoreError::NotFound {
-                session: session.clone(),
-            });
-        }
-        let titled = batch
-            .facts
-            .iter()
-            .any(|fact| matches!(fact, Fact::TitleChanged { .. }));
-        if titled && self.fail_title.swap(false, Ordering::SeqCst) {
-            return Err(StoreError::Storage {
-                message: "injected title failure".to_owned(),
-            });
-        }
-        let mut sessions = self.sessions.lock_unpoisoned();
-        let (meta, facts) = sessions
-            .get_mut(session)
-            .ok_or_else(|| StoreError::NotFound {
-                session: session.clone(),
-            })?;
-        // “总是允许”与 node-store 一样写进会话所在项目的规则集（追加、去重）。
-        for fact in &batch.facts {
-            if let Fact::PermissionRulesAdded { behavior, rules } = fact {
+        self.tracked(session, || {
+            if self.is_deleted(session) {
+                return Err(StoreError::NotFound {
+                    session: session.clone(),
+                });
+            }
+            let titled = batch
+                .facts
+                .iter()
+                .any(|fact| matches!(fact, Fact::TitleChanged { .. }));
+            if titled && self.fail_title.swap(false, Ordering::SeqCst) {
+                return Err(StoreError::Storage {
+                    message: "injected title failure".to_owned(),
+                });
+            }
+            let mut sessions = self.sessions.lock_unpoisoned();
+            // 草稿落库（session-facts.md §4）：第一项建会话（node-store 的同一规则）；事实里留着它。
+            if let Some(Fact::SessionCreated { meta }) = batch.facts.first() {
+                sessions.insert(meta.id.clone(), (meta.clone(), Vec::new()));
+            }
+            let (meta, facts) = sessions
+                .get_mut(session)
+                .ok_or_else(|| StoreError::NotFound {
+                    session: session.clone(),
+                })?;
+            // 本机的权限事实与 node-store 一样写进会话所在项目的规则集（追加去重、替换、删除、记住的目录）。
+            for fact in &batch.facts {
                 let mut all = self.project_rules.lock_unpoisoned();
                 let project = all
                     .entry(meta.workspace.root.as_str().to_owned())
                     .or_default();
-                let list = match behavior {
-                    crate::permission::RuleBehavior::Allow => &mut project.allow,
-                    crate::permission::RuleBehavior::Deny => &mut project.deny,
-                    crate::permission::RuleBehavior::Ask => &mut project.ask,
-                };
-                for rule in rules {
-                    if !list.contains(rule) {
-                        list.push(rule.clone());
-                    }
-                }
+                local_fact(project, fact);
             }
-        }
-        facts.extend(batch.facts);
-        self.turns
-            .lock_unpoisoned()
-            .entry(session.clone())
-            .or_default()
-            .push(batch.turn);
-        Ok(CommitReceipt {
-            sequence: self.sequence.fetch_add(1, Ordering::Relaxed) + 1,
+            // node-store 给 user 一侧的消息（人类输入、attachment、meta）写 `anchor.sourceCommandId`，工具结果与压缩摘要不写。
+            if let Some(command) = &batch.command {
+                let carried = batch.facts.iter().filter_map(|fact| match fact {
+                    Fact::MessageAppended {
+                        message: Message::User(user),
+                    } if !matches!(
+                        user.origin,
+                        crate::message::UserOrigin::ToolResult { .. }
+                            | crate::message::UserOrigin::CompactSummary
+                    ) =>
+                    {
+                        Some(&user.id)
+                    }
+                    Fact::MessageAppended {
+                        message: Message::Attachment(attachment),
+                    } => Some(&attachment.id),
+                    _ => None,
+                });
+                self.sources
+                    .lock_unpoisoned()
+                    .entry(session.clone())
+                    .or_default()
+                    .extend(carried.map(|message| crate::store::InputSource {
+                        message: message.clone(),
+                        command: command.clone(),
+                    }));
+            }
+            facts.extend(batch.facts);
+            self.commands
+                .lock_unpoisoned()
+                .entry(session.clone())
+                .or_default()
+                .push(batch.command);
+            self.turns
+                .lock_unpoisoned()
+                .entry(session.clone())
+                .or_default()
+                .push(batch.turn);
+            Ok(CommitReceipt {
+                sequence: self.sequence.fetch_add(1, Ordering::Relaxed) + 1,
+            })
         })
     }
 
@@ -249,7 +256,13 @@ impl SessionStore for MemoryStore {
         let (meta, facts) = sessions.get(session).ok_or_else(|| StoreError::NotFound {
             session: session.clone(),
         })?;
-        let (messages, checkpoints) = replay(facts);
+        let (messages, checkpoints, reverted) = replay(facts);
+        let sources = self
+            .sources
+            .lock_unpoisoned()
+            .get(session)
+            .cloned()
+            .unwrap_or_default();
         // 标题与 node-store 的会话行一样取最后一次写入（会话关闭后再打开时 actor 从这里拿标题）。
         let title = last_title(facts);
         let mut meta = meta.clone();
@@ -269,6 +282,7 @@ impl SessionStore for MemoryStore {
             mode: None,
             plan: false,
             checkpoints,
+            reverted,
             // 最后一个批次之后的当前轮（node-store 按库推导；这里取最后一个带锚点的批次）。
             turn: self
                 .turns
@@ -276,6 +290,35 @@ impl SessionStore for MemoryStore {
                 .get(session)
                 .and_then(|turns| turns.iter().rev().find_map(Clone::clone)),
             last_turn_failed: last_turn_failed(facts),
+            turns: entries(facts, crate::store::entry_kinds::TURN)
+                .into_iter()
+                .filter_map(|(id, data)| crate::store::TurnRecord::from_entry(&id, &data))
+                .collect(),
+            inputs: entries(facts, crate::store::entry_kinds::INPUT)
+                .into_iter()
+                .filter_map(|(id, data)| crate::input_extras::InputRecord::from_entry(&id, &data))
+                .collect(),
+            plans: entries(facts, crate::store::entry_kinds::PLAN)
+                .into_iter()
+                .filter_map(|(id, data)| crate::plan::ShownPlan::from_entry(&id, &data))
+                .collect(),
+            sources,
+            // 输出头部（session-lifecycle.md §10.34）：node-store 写进 tool part、冷读读回；这里按提交顺序取事实。
+            output_heads: facts
+                .iter()
+                .filter_map(|fact| match fact {
+                    Fact::OutputHead { head } => Some(head.clone()),
+                    _ => None,
+                })
+                .collect(),
+            // 工具调用的开工与结束（§10.37）：node-store 按同批的计量写进 tool part；这里按提交顺序取计量。
+            tool_times: facts
+                .iter()
+                .filter_map(|fact| match fact {
+                    Fact::ToolCalled { call } => Some(call.time()),
+                    _ => None,
+                })
+                .collect(),
         })
     }
 
@@ -304,82 +347,91 @@ impl SessionStore for MemoryStore {
         let (_, facts) = sessions.get(session).ok_or_else(|| StoreError::NotFound {
             session: session.clone(),
         })?;
-        Ok(facts
-            .iter()
-            .filter_map(|fact| match fact {
-                Fact::Entry {
-                    kind: entry,
-                    id,
-                    data,
-                } if entry == kind => Some((id.clone(), data.clone())),
-                _ => None,
-            })
-            .collect())
+        Ok(entries(facts, kind))
     }
 
     /// Node `/fork` 的替身：活动历史到 `through` 为止原样复制（内存里不必换 ID），末尾是一条
     /// `source = fork` 的 attachment（正文是简化的分叉提示）。
     async fn fork(&self, fork: SessionFork) -> Result<ForkReceipt, StoreError> {
-        let mut sessions = self.sessions.lock_unpoisoned();
-        let (parent, facts) =
-            sessions
-                .get(&fork.parent)
-                .cloned()
-                .ok_or_else(|| StoreError::NotFound {
-                    session: fork.parent.clone(),
-                })?;
-        let (messages, _) = replay(&facts);
-        let end = messages
-            .iter()
-            .position(|m| m.id() == &fork.through)
-            .ok_or_else(|| StoreError::Storage {
-                message: format!(
-                    "Checkpoint message not found in session store: {}",
-                    fork.through
-                ),
-            })?
-            + 1;
-        let title = if parent.title.is_empty() {
-            crate::title::UNTITLED
-        } else {
-            parent.title.as_str()
-        };
-        let meta = SessionMeta {
-            id: fork.child.clone(),
-            kind: SessionKind::Fork,
-            parent: Some(parent.id.clone()),
-            workspace: parent.workspace.clone(),
-            title: format!("Fork of {title}"),
-            trace: parent.trace.clone(),
-            created_at_ms: fork.created_at_ms,
-        };
-        let notice = Message::Attachment(AttachmentMessage {
-            id: MessageId::new(format!("msg_fork_notice_{}", fork.child)),
-            source: "fork".to_owned(),
-            text: rust_cli_base::reminder::wrap(&format!(
-                "This session was forked from {}.",
-                parent.id
-            )),
-            data: serde_json::Value::Null,
-        });
-        let mut copied = vec![
-            Fact::ModelSelected {
-                selection: fork.selection,
-            },
-            Fact::ExecutionChanged {
-                state: crate::permission::ExecutionState::from_parts(fork.mode, fork.plan),
-            },
-        ];
-        copied.extend(
-            messages[..end]
+        self.tracked(&fork.child.clone(), || {
+            let mut sessions = self.sessions.lock_unpoisoned();
+            // 同 node-store：`child` 已经是这个父会话分出的 fork → 什么都不写；是别的会话 → 拒绝（session-lifecycle.md §10.57）
+            if let Some((child, _)) = sessions.get(&fork.child) {
+                return if child.kind == SessionKind::Fork
+                    && child.parent.as_ref() == Some(&fork.parent)
+                {
+                    Ok(ForkReceipt::Existing)
+                } else {
+                    Err(StoreError::Exists {
+                        session: fork.child.clone(),
+                    })
+                };
+            }
+            let (parent, facts) =
+                sessions
+                    .get(&fork.parent)
+                    .cloned()
+                    .ok_or_else(|| StoreError::NotFound {
+                        session: fork.parent.clone(),
+                    })?;
+            let (messages, _, _) = replay(&facts);
+            let end = messages
                 .iter()
-                .chain(std::iter::once(&notice))
-                .map(|message| Fact::MessageAppended {
-                    message: message.clone(),
-                }),
-        );
-        sessions.insert(fork.child, (meta, copied));
-        Ok(ForkReceipt { copied: end })
+                .position(|m| m.id() == &fork.through)
+                .ok_or_else(|| StoreError::Storage {
+                    message: format!(
+                        "Checkpoint message not found in session store: {}",
+                        fork.through
+                    ),
+                })?
+                + 1;
+            let title = if parent.title.is_empty() {
+                crate::title::UNTITLED
+            } else {
+                parent.title.as_str()
+            };
+            let meta = SessionMeta {
+                id: fork.child.clone(),
+                kind: SessionKind::Fork,
+                parent: Some(parent.id.clone()),
+                workspace: parent.workspace.clone(),
+                title: format!("Fork of {title}"),
+                trace: parent.trace.clone(),
+                created_at_ms: fork.created_at_ms,
+            };
+            let notice = Message::Attachment(AttachmentMessage {
+                id: MessageId::new(format!("msg_fork_notice_{}", fork.child)),
+                source: "fork".to_owned(),
+                text: rust_cli_base::reminder::wrap(&format!(
+                    "This session was forked from {}.",
+                    parent.id
+                )),
+                data: serde_json::Value::Null,
+            });
+            let mut copied = vec![
+                Fact::ModelSelected {
+                    selection: fork.selection,
+                },
+                Fact::ExecutionChanged {
+                    state: crate::permission::ExecutionState::from_parts(fork.mode, fork.plan),
+                },
+            ];
+            copied.extend(
+                messages[..end]
+                    .iter()
+                    .chain(std::iter::once(&notice))
+                    .map(|message| Fact::MessageAppended {
+                        message: message.clone(),
+                    }),
+            );
+            copied.extend(fork_records::copied_records(&facts, &messages[..end]));
+            sessions.insert(fork.child, (meta, copied));
+            Ok(ForkReceipt::Created { copied: end })
+        })
+    }
+
+    async fn side_chat(&self, fork: SideChatFork) -> Result<ForkReceipt, StoreError> {
+        self.side_chat_fork(fork)
     }
 
     /// node-store 的同一口径（node-store.md §5.1）：按根目录筛、删除的不列、按时间从新到旧（同一时刻 id 大的在前）。
@@ -390,7 +442,7 @@ impl SessionStore for MemoryStore {
             .sessions
             .lock_unpoisoned()
             .values()
-            .filter(|(meta, _)| !deleted.contains(&meta.id) && meta.kind != SessionKind::Subagent)
+            .filter(|(meta, _)| !deleted.contains(&meta.id) && listed(meta.kind))
             .filter(|(meta, _)| {
                 query
                     .root
@@ -426,31 +478,35 @@ impl SessionStore for MemoryStore {
     }
 
     async fn rename(&self, session: &SessionId, title: &str) -> Result<(), StoreError> {
-        if self.is_deleted(session) {
-            return Err(StoreError::NotFound {
-                session: session.clone(),
+        self.tracked(session, || {
+            if self.is_deleted(session) {
+                return Err(StoreError::NotFound {
+                    session: session.clone(),
+                });
+            }
+            let mut sessions = self.sessions.lock_unpoisoned();
+            let (_, facts) = sessions
+                .get_mut(session)
+                .ok_or_else(|| StoreError::NotFound {
+                    session: session.clone(),
+                })?;
+            facts.push(Fact::TitleChanged {
+                title: title.to_owned(),
             });
-        }
-        let mut sessions = self.sessions.lock_unpoisoned();
-        let (_, facts) = sessions
-            .get_mut(session)
-            .ok_or_else(|| StoreError::NotFound {
-                session: session.clone(),
-            })?;
-        facts.push(Fact::TitleChanged {
-            title: title.to_owned(),
-        });
-        Ok(())
+            Ok(())
+        })
     }
 
     async fn delete(&self, session: &SessionId) -> Result<(), StoreError> {
-        if !self.sessions.lock_unpoisoned().contains_key(session) {
-            return Err(StoreError::NotFound {
-                session: session.clone(),
-            });
-        }
-        self.deleted.lock_unpoisoned().insert(session.clone());
-        Ok(())
+        self.tracked(session, || {
+            if !self.sessions.lock_unpoisoned().contains_key(session) {
+                return Err(StoreError::NotFound {
+                    session: session.clone(),
+                });
+            }
+            self.deleted.lock_unpoisoned().insert(session.clone());
+            Ok(())
+        })
     }
 }
 
@@ -466,6 +522,18 @@ impl LocalSettings for MemoryStore {
             .get(workspace.root.as_str())
             .cloned()
             .unwrap_or_default())
+    }
+
+    /// 与 node-store 相同的语义：追加去重。
+    async fn remember_directories(
+        &self,
+        workspace: &crate::env::WorkspaceRef,
+        directories: Vec<crate::env::EnvPath>,
+    ) -> Result<(), StoreError> {
+        let mut all = self.project_rules.lock_unpoisoned();
+        let rules = all.entry(workspace.root.as_str().to_owned()).or_default();
+        local_fact(rules, &Fact::DirectoriesRemembered { directories });
+        Ok(())
     }
 
     /// 与 node-store 相同的语义：这一类里先删、再加并去重（保留先出现的）。
@@ -566,6 +634,73 @@ impl StoreQueries for MemoryStore {
             })
             .sum();
         Ok(crate::metering::SessionMetering { api_duration_ms })
+    }
+
+    /// 历史的一段（node-store.md §5.5，node-store 的同一口径）：重放出的消息里 [`Message::record`] 在 `records` 之中的，按 `records` 的顺序
+    /// （同一条存储的消息里的先后不变）；回合记录取 `first` 在其中的，输出头部与起止取这些消息里的调用的。
+    async fn history(
+        &self,
+        session: &SessionId,
+        records: &[crate::ids::MessageId],
+    ) -> Result<crate::store::HistorySlice, StoreError> {
+        let sessions = self.sessions.lock_unpoisoned();
+        let (_, facts) = sessions.get(session).ok_or_else(|| StoreError::NotFound {
+            session: session.clone(),
+        })?;
+        let (messages, _, _) = replay(facts);
+        let mut messages: Vec<Message> = records
+            .iter()
+            .flat_map(|record| {
+                messages
+                    .iter()
+                    .filter(move |message| message.record() == record)
+            })
+            .cloned()
+            .collect();
+        messages.dedup_by(|a, b| a.id() == b.id());
+        let calls: std::collections::HashSet<&crate::ids::ToolUseId> =
+            messages.iter().flat_map(Message::tool_uses).collect();
+        let mut slice = crate::store::HistorySlice {
+            turns: entries(facts, crate::store::entry_kinds::TURN)
+                .into_iter()
+                .filter_map(|(id, data)| crate::store::TurnRecord::from_entry(&id, &data))
+                .filter(|turn| records.contains(&turn.first))
+                .collect(),
+            ..Default::default()
+        };
+        for fact in facts {
+            match fact {
+                Fact::OutputHead { head } if calls.contains(&head.tool_use) => {
+                    slice.output_heads.push(head.clone());
+                }
+                Fact::ToolCalled { call } if calls.contains(&call.time().tool_use) => {
+                    slice.tool_times.push(call.time());
+                }
+                _ => {}
+            }
+        }
+        slice.messages = messages;
+        Ok(slice)
+    }
+
+    /// 历史的一段（node-store.md §5.6，node-store 的同一口径）：整段读出再按显示顺序选段（`store_range`）。
+    async fn range(
+        &self,
+        session: &SessionId,
+        span: crate::store::HistorySpan,
+    ) -> Result<crate::store::HistoryRange, StoreError> {
+        let loaded = SessionStore::load(self, session).await?;
+        let subagents = crate::store::StoreQueries::subagents(self, session).await?;
+        store_range::range(loaded, subagents, &span)
+    }
+
+    /// 会话里的 `SubagentLinked`（node-store 的同一口径，session-lifecycle.md §10.46；`store_subagents`）。
+    async fn subagents(
+        &self,
+        session: &SessionId,
+    ) -> Result<Vec<crate::agents::StoredSubagent>, StoreError> {
+        let sessions = self.sessions.lock_unpoisoned();
+        store_subagents::subagents(&sessions, session)
     }
 
     /// 会话里 `ModelCalled{source: 主线程或子代理, status: completed}` 的聚合（node-store 的同一口径，usage.md §4.1；
@@ -675,7 +810,59 @@ impl StoreQueries for MemoryStore {
             })
             .unwrap_or_default())
     }
+
+    async fn session_facts(&self, sessions: &[SessionId]) -> Result<Vec<SessionFacts>, StoreError> {
+        Ok(sessions.iter().filter_map(|id| self.facts_of(id)).collect())
+    }
+
+    /// 最后一个 `RevertSet` 的游标（node-store 是会话行的 `revert` 原文；这里只要「变了就不同」）。
+    async fn branch_cut(&self, session: &SessionId) -> Result<Option<String>, StoreError> {
+        let sessions = self.sessions.lock_unpoisoned();
+        let (_, facts) = sessions.get(session).ok_or_else(|| StoreError::NotFound {
+            session: session.clone(),
+        })?;
+        Ok(facts.iter().rev().find_map(|fact| match fact {
+            Fact::RevertSet { cursor } => Some(serde_json::json!(cursor).to_string()),
+            _ => None,
+        }))
+    }
+
+    async fn recent_session_facts(
+        &self,
+        workspace: &crate::env::WorkspaceRef,
+        limit: usize,
+    ) -> Result<Vec<SessionFacts>, StoreError> {
+        Ok(self.recent_listed(workspace, limit))
+    }
+
+    fn session_fact_changes(&self) -> crate::session_facts::FactStream {
+        self.changes.subscribe()
+    }
 }
+
+// 会话事实的替身（session-facts.md §2）放在分出的文件里（800 行上限）。
+#[path = "store_rules.rs"]
+mod rules;
+
+#[path = "store_subagents.rs"]
+mod store_subagents;
+use rules::local_fact;
+
+#[path = "store_facts.rs"]
+mod facts;
+use facts::listed;
+
+#[path = "store_fork.rs"]
+mod fork_records;
+
+#[path = "store_side_chat.rs"]
+mod side_chat;
+
+#[path = "store_purge.rs"]
+mod purge;
+
+#[path = "store_range.rs"]
+mod store_range;
 
 #[async_trait]
 impl ArtifactStore for MemoryStore {
@@ -696,123 +883,4 @@ impl ArtifactStore for MemoryStore {
             what: "memory artifacts".to_owned(),
         })
     }
-}
-
-/// 内存里的 Artifact（`MemoryStore` 的 artifact 不可用，测试 checkpoint 与落盘时用这个）。
-///
-/// 与 NodeStore 一样核对会话与大小（缺陷修复 F18：以前只按 id 取、不核对大小，Read 自己造的 `size: 0` 引用在
-/// 单测里能读，生产路径上读不回）。
-#[derive(Default)]
-pub struct MemoryArtifacts {
-    objects: Mutex<HashMap<ArtifactId, (ArtifactRef, Vec<u8>)>>,
-    next: AtomicU64,
-}
-
-impl MemoryArtifacts {
-    pub fn count(&self) -> usize {
-        self.objects.lock_unpoisoned().len()
-    }
-}
-
-#[async_trait]
-impl ArtifactStore for MemoryArtifacts {
-    async fn put(
-        &self,
-        session: &SessionId,
-        purpose: ArtifactPurpose,
-        media_type: String,
-        bytes: Vec<u8>,
-    ) -> Result<ArtifactRef, StoreError> {
-        let id = ArtifactId::new(format!(
-            "tool-result-{}",
-            self.next.fetch_add(1, Ordering::Relaxed) + 1
-        ));
-        let artifact = ArtifactRef {
-            session: session.clone(),
-            id: id.clone(),
-            purpose,
-            media_type,
-            size: bytes.len() as u64,
-        };
-        self.objects
-            .lock_unpoisoned()
-            .insert(id, (artifact.clone(), bytes));
-        Ok(artifact)
-    }
-
-    async fn get(&self, artifact: &ArtifactRef) -> Result<Vec<u8>, StoreError> {
-        let objects = self.objects.lock_unpoisoned();
-        let Some((_, bytes)) = objects
-            .get(&artifact.id)
-            .filter(|(stored, _)| stored.session == artifact.session)
-        else {
-            return Err(StoreError::Storage {
-                message: format!("artifact {} not found", artifact.id),
-            });
-        };
-        if bytes.len() as u64 != artifact.size {
-            return Err(StoreError::Storage {
-                message: format!(
-                    "artifact {} has {} bytes, expected {}",
-                    artifact.id,
-                    bytes.len(),
-                    artifact.size
-                ),
-            });
-        }
-        Ok(bytes.clone())
-    }
-
-    async fn find(
-        &self,
-        session: &SessionId,
-        id: &ArtifactId,
-    ) -> Result<Option<ArtifactRef>, StoreError> {
-        Ok(self
-            .objects
-            .lock_unpoisoned()
-            .get(id)
-            .filter(|(stored, _)| &stored.session == session)
-            .map(|(stored, _)| stored.clone()))
-    }
-}
-
-/// 最后一条开启新一轮的输入之后，最后一次回合结束是错误（node-store 按 `turn_usage` 的同一口径）。
-fn last_turn_failed(facts: &[Fact]) -> bool {
-    let mut failed = false;
-    for fact in facts {
-        match fact {
-            Fact::MessageAppended {
-                message: Message::User(user),
-            } if crate::user_input::opens_turn(user) => failed = false,
-            Fact::TurnEnded { status } => {
-                failed = *status == crate::metering::CallStatus::Error;
-            }
-            _ => {}
-        }
-    }
-    failed
-}
-
-/// 最后一次写入的标题（用户改名与生成的标题）。
-fn last_title(facts: &[Fact]) -> Option<String> {
-    facts.iter().rev().find_map(|fact| match fact {
-        Fact::TitleChanged { title } | Fact::TitleGenerated { title, .. } => Some(title.clone()),
-        _ => None,
-    })
-}
-
-/// 第一条人类输入的文字（node-store 取首条真实用户输入的第一个文字 part）。
-fn first_prompt(facts: &[Fact]) -> Option<String> {
-    facts.iter().find_map(|fact| match fact {
-        Fact::MessageAppended {
-            message: Message::User(user),
-        } if user.origin == crate::message::UserOrigin::Human => {
-            user.content.iter().find_map(|block| match block {
-                crate::message::ContentBlock::Text { text } => Some(text.clone()),
-                _ => None,
-            })
-        }
-        _ => None,
-    })
 }

@@ -49,6 +49,7 @@ fn kernel(
             search_tools: false,
             task_tools: None,
             limits: Default::default(),
+            additional_directories: Vec::new(),
         },
     );
     // SessionStart 与 SessionEnd 各一个 command hook：执行环境记下它们的 stdin，看得出谁在什么时候跑过。
@@ -76,6 +77,9 @@ fn request() -> CreateSession {
         selection: selection(),
         mode: PermissionMode::Default,
         plan: false,
+        persistence: rust_cli_kernel_api::session_api::Persistence::Immediate,
+        additional_directories: Vec::new(),
+        preferences: Default::default(),
     }
 }
 
@@ -103,8 +107,9 @@ async fn run_a_turn(session: &Arc<dyn SessionHandle>, text: &str) {
             id: CommandId::new(text),
             command: Command::Submit {
                 text: text.to_owned(),
-                attachments: Vec::new(),
+                extras: Default::default(),
                 delivery: Delivery::Queue,
+                target: None,
             },
         })
         .await;
@@ -477,6 +482,50 @@ async fn two_opens_of_one_session_share_one_cold_load() {
     assert_eq!(store.loads(), 1, "one cold load for both opens");
 }
 
+struct HeldEdits(tokio::sync::Notify);
+
+#[async_trait]
+impl StoreHooks for HeldEdits {
+    async fn before(&self, call: StoreCall<'_>) -> Result<(), StoreError> {
+        if matches!(call, StoreCall::Rename(_) | StoreCall::Delete(_)) {
+            self.0.notified().await;
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn opening_waits_for_an_offline_rename_or_delete() {
+    for delete in [false, true] {
+        let memory = Arc::new(MemoryStore::default());
+        let id = stored_session(&memory).await;
+        let edits = Arc::new(HeldEdits(tokio::sync::Notify::new()));
+        let kernel = kernel(
+            Arc::new(ClosingEnvironment::held()),
+            Arc::new(StoreProxy::new(memory, edits.clone())),
+            Arc::new(ScriptedModel::new(Vec::new())),
+        );
+        let mut edit = pin!(async {
+            if delete {
+                kernel.delete(&id).await
+            } else {
+                kernel.rename(&id, "after".into()).await
+            }
+        });
+        assert!(futures_util::poll!(edit.as_mut()).is_pending());
+        let mut open = pin!(kernel.open_session_as(&id, StartSource::Resume));
+        assert!(futures_util::poll!(open.as_mut()).is_pending());
+        edits.0.notify_one();
+        let (edited, opened) = tokio::join!(edit, open);
+        edited.unwrap();
+        if delete {
+            assert!(matches!(opened, Err(KernelError::NotFound { .. })));
+        } else {
+            assert_eq!(opened.unwrap().view().await.unwrap().meta.title, "after");
+        }
+    }
+}
+
 /// 冷加载失败：这个调用得到自己的错误，等它的调用醒来自己再加载。
 #[tokio::test]
 async fn a_failed_cold_load_lets_the_waiting_open_load_again() {
@@ -530,4 +579,94 @@ async fn dropping_the_loading_open_hands_the_load_to_the_waiting_one() {
         .unwrap();
     opened.view().await.unwrap();
     assert_eq!(store.loads(), 2);
+}
+
+/// 空闲时关闭判出不空闲（session-lifecycle.md §3.3.2）：判的时候会话表是「关闭中」，打开同一个会话要等；判完换回打开着，打开拿到原句柄；
+/// 没有 SessionEnd，在跑的回合照常跑完。
+#[tokio::test]
+async fn a_refused_idle_close_puts_the_session_back_open() {
+    let env = Arc::new(ClosingEnvironment::held());
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let model = Arc::new(
+        ScriptedModel::new(vec![text_response(&["first"]), text_response(&["again"])])
+            .gated_at(1, gate.clone()),
+    );
+    let kernel = kernel(env.clone(), Arc::new(MemoryStore::default()), model);
+    let id = kernel.create_session(request()).await.unwrap();
+    let first = kernel.open_session(&id).await.unwrap();
+    run_a_turn(&first, "hello").await;
+    // 第二个回合停在模型请求上：会话在忙
+    let mut events = first.subscribe(None);
+    first
+        .send(CommandEnvelope {
+            id: CommandId::new("again"),
+            command: Command::Submit {
+                text: "again".to_owned(),
+                extras: Default::default(),
+                delivery: Delivery::Queue,
+                target: None,
+            },
+        })
+        .await;
+    while !matches!(
+        tokio::time::timeout(WAIT, events.next())
+            .await
+            .expect("the turn must start")
+            .unwrap()
+            .event,
+        KernelEvent::TurnStarted { .. }
+    ) {}
+    let mut idle = pin!(first.close_idle(EndReason::Other));
+    assert!(futures_util::poll!(idle.as_mut()).is_pending());
+    let mut open = pin!(kernel.open_session_as(&id, StartSource::Resume));
+    assert!(
+        futures_util::poll!(open.as_mut()).is_pending(),
+        "the open must wait while the session actor decides"
+    );
+    let (closed, reopened) = tokio::time::timeout(WAIT, async { tokio::join!(idle, open) })
+        .await
+        .expect("the idle close and the open must finish");
+    assert!(!closed);
+    assert!(Arc::ptr_eq(&first, &reopened.unwrap()), "the same actor");
+    gate.notify_one();
+    while !matches!(
+        tokio::time::timeout(WAIT, events.next())
+            .await
+            .expect("the turn must finish")
+            .unwrap()
+            .event,
+        KernelEvent::TurnFinished { .. }
+    ) {}
+    assert_eq!(hooks_run(&env), ["SessionStart:startup"]);
+    assert_eq!(env.close_calls(), 0);
+}
+
+/// 空闲时关闭判出空闲：照 `close` 关（SessionEnd(other)、执行环境的 `close_session`、移出会话表），之后的打开是新 actor（SessionStart(resume)）。
+#[tokio::test]
+async fn an_idle_close_releases_the_session_and_the_next_open_starts_a_new_actor() {
+    let env = Arc::new(ClosingEnvironment::held());
+    env.release();
+    let model = Arc::new(ScriptedModel::new(vec![text_response(&["first"])]));
+    let kernel = kernel(env.clone(), Arc::new(MemoryStore::default()), model);
+    let id = kernel.create_session(request()).await.unwrap();
+    let first = kernel.open_session(&id).await.unwrap();
+    run_a_turn(&first, "hello").await;
+    assert!(
+        tokio::time::timeout(WAIT, first.close_idle(EndReason::Other))
+            .await
+            .expect("the idle close must finish")
+    );
+    assert!(kernel.sessions().get(&id).is_none(), "out of the table");
+    let reopened = kernel.open_session(&id).await.unwrap();
+    assert!(!Arc::ptr_eq(&first, &reopened));
+    reopened.view().await.unwrap();
+    assert_eq!(
+        hooks_run(&env),
+        [
+            "SessionStart:startup",
+            "SessionEnd:other",
+            "SessionStart:resume"
+        ]
+    );
+    assert_eq!(env.close_calls(), 1);
 }

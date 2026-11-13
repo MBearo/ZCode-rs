@@ -44,6 +44,10 @@ pub struct GitSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitDiffRequest {
     pub cwd: EnvPath,
+    /// 只要 `--numstat`（状态栏第 2 行的增删行数，docs/specs/rust-cli/tui-display.md §2.6）：`patch` 与 `untracked` 给空串。
+    /// 缺省 false；不认识它的执行环境照旧给全部，结果相同。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub numstat_only: bool,
 }
 
 /// 未提交改动的原始输出；解析与显示在前端，执行环境不拼文本。命令失败时对应项为空串。
@@ -59,6 +63,28 @@ pub enum GitDiff {
         /// `git ls-files --others --exclude-standard`。
         untracked: String,
     },
+}
+
+/// 工作区的 git 摘要（状态栏第 2 行，docs/specs/rust-cli/tui-display.md §2.6）：当前分支（不是仓库、分离的 HEAD 时为 None）与
+/// 未提交的增删行数（`git diff HEAD --numstat` 的合计，二进制文件不算行）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkingTree {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub added: u64,
+    pub removed: u64,
+}
+
+/// `git diff --numstat` 的合计（新增，删除）：每行 `新增\t删除\t路径`，二进制是 `-\t-`，不算。
+pub fn numstat_totals(numstat: &str) -> (u64, u64) {
+    numstat.lines().fold((0, 0), |(added, removed), line| {
+        let mut columns = line.split('\t');
+        let count = |column: Option<&str>| column.and_then(|n| n.parse::<u64>().ok()).unwrap_or(0);
+        (
+            added + count(columns.next()),
+            removed + count(columns.next()),
+        )
+    })
 }
 
 /// git 根的标记：这一层的 `.git` 是目录（普通仓库）或文件（worktree、submodule）；FIFO、socket、设备不算

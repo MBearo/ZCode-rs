@@ -13,20 +13,26 @@ use serde_json::{Value, json};
 use crate::index::{CONFIG_PREFIX, INDEX_PREFIX, Summary};
 use crate::live::{CONVERSATION_PREFIX, Live};
 use crate::projection::state::Phase;
-use crate::server::{Server, kernel_error};
+use crate::server::Server;
 use crate::wire::Purpose;
 use rust_cli_protocol_core::sessions::Bridged;
 
 /// 会话列表的快照最多从存储里取这么多个会话。
 const STORED_SESSIONS_LIMIT: usize = 200;
 
-/// 存储里一个工作区的会话 → 会话列表的行。
+/// 存储里一个工作区的会话 → 会话列表的行。这个工作区的内核已经组装时合并它打开着的会话；没有组装时只读库（不为
+/// 列表组装内核：这个工作区还没有会话打开过，F145）。
 async fn stored_rows(server: &Server, workspace: &str) -> Vec<Value> {
     let filter = SessionFilter {
         workspace: server.workspace(workspace),
         limit: STORED_SESSIONS_LIMIT,
     };
-    match server.kernel.workspace_sessions(filter).await {
+    let kernel = server
+        .workspaces
+        .existing(workspace)
+        .unwrap_or_else(|| server.workspaces.process())
+        .kernel;
+    match kernel.workspace_sessions(filter).await {
         Ok(sessions) => sessions
             .into_iter()
             .map(|session| {
@@ -62,10 +68,12 @@ pub async fn subscribe(server: &Server, params: &Value) -> Result<Reply, RpcErro
         .unwrap_or_default()
         .to_owned();
     if let Some(session) = topic.strip_prefix(CONVERSATION_PREFIX) {
+        let session = SessionId::new(session);
+        route(server, &session, params)?;
         let live = server
-            .live(&SessionId::new(session))
+            .live(&session)
             .await
-            .map_err(|error| kernel_error(&error))?;
+            .map_err(|error| error.rpc(&session))?;
         let subscription = server.context.fresh("sub");
         let epoch = live.sink.subscribe(&subscription, &connection);
         return Ok(Reply::then(
@@ -94,6 +102,30 @@ pub async fn subscribe(server: &Server, params: &Value) -> Result<Reply, RpcErro
             Box::pin(async {})
         }),
     ))
+}
+
+/// 订阅时登记会话所在的工作区（app-protocol.md §15.1）：带了 `workspace` 时登记它（已经归别的工作区时拒绝）；没带时
+/// 要已经登记过，否则拒绝（不回落到进程 cwd）。
+fn route(server: &Server, session: &SessionId, params: &Value) -> Result<(), RpcError> {
+    let declared = params["workspace"]["workspacePath"]
+        .as_str()
+        .filter(|path| !path.is_empty());
+    match declared {
+        Some(workspace) => server
+            .context
+            .route(session.as_str(), workspace)
+            .map_err(|_| {
+                RpcError::invalid_params(format!(
+                    "Session {} belongs to another workspace",
+                    session.as_str()
+                ))
+            }),
+        None if server.context.workspace_of(session.as_str()).is_some() => Ok(()),
+        None => Err(RpcError::invalid_params(format!(
+            "Request workspace is not known for session {}",
+            session.as_str()
+        ))),
+    }
 }
 
 pub async fn unsubscribe(server: &Server, params: &Value) -> Result<Reply, RpcError> {
@@ -171,7 +203,7 @@ pub async fn reconcile(server: &Server, params: &Value) -> Result<Reply, RpcErro
         let session = SessionId::new(id);
         let row = match server.bridge.get(&session) {
             Some(live) => Some(live.sink.summary()),
-            None => match server.kernel.session_snapshot(&session).await {
+            None => match server.reader(&session).session_snapshot(&session).await {
                 Ok(view) => Some(
                     Summary {
                         session: id,

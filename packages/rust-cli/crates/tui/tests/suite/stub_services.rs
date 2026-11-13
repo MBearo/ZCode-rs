@@ -107,6 +107,8 @@ pub fn services() -> Services {
         file_len: None,
         plan_usage: None,
         peek_file: None,
+        opener: None,
+        keychain: None,
     }
 }
 

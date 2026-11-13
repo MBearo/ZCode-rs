@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use rmcp::model::ProtocolVersion;
 use rust_cli_base::Spawner;
 use rust_cli_kernel_api::env::WorkspaceRef;
 use rust_cli_kernel_api::env_registry::EnvironmentRegistry;
@@ -12,10 +13,22 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::McpServer;
-use super::rpc::{Client, RpcError};
+use super::config::McpProtocol;
+use super::rpc::{Client, Refusal, RpcError};
 
-/// MCP 协议版本（Node 配置的警告文字也引用它，F55）。
-pub(crate) const PROTOCOL_VERSION: &str = "2025-06-18";
+/// 本客户端认的 MCP 修订（docs/specs/rust-cli/ext.md §3.10.2），都用 `initialize` 握手，新的在前。SDK 的表里还有发布前
+/// 的草稿 `2024-10-07`，不认；rmcp 认的新纪元 `2026-07-28` 没有 `initialize`，本客户端还不会（§3.10.4 第 3 项）。
+///
+/// 三种传输都可用（v5r-mcp2 线）：streamable HTTP 以前只到 `2025-06-18`，因为 `2025-11-25` 起服务器可以在回复之前断开
+/// SSE 流（SEP-1699），而传输那时不会续读；传输补上续读之后（§3.10.6）放开。
+pub(super) static REVISIONS: [ProtocolVersion; 4] = [
+    ProtocolVersion::V_2025_11_25,
+    ProtocolVersion::V_2025_06_18,
+    ProtocolVersion::V_2025_03_26,
+    ProtocolVersion::V_2024_11_05,
+];
+/// 新纪元的第一个修订（没有 `initialize`，§3.10.1）：Node 配置的 `protocolVersion` 可以钉死它，本客户端还不会。
+pub(crate) const MODERN_REVISION: &str = "2026-07-28";
 /// 服务器 instructions 与工具描述的上限。
 pub(crate) const MAX_DESCRIPTION: usize = 2048;
 /// 清单翻页的上限（防止服务器一直给 cursor）。
@@ -27,6 +40,18 @@ pub(crate) struct Session {
     pub notices: super::notices::NoticeReceiver,
     pub capabilities: Value,
     pub instructions: Option<String>,
+    /// 这条连接协商到的修订（只属于这条连接，重连时重新协商）。
+    pub protocol_version: &'static str,
+}
+
+/// 这个服务器可用的修订，新的在前（§3.10.2：本客户端认的、配置允许的）；`Err` 是配置要的修订本客户端不会，不连接。
+fn revisions(server: &McpServer) -> Result<&'static [ProtocolVersion], String> {
+    if server.options.protocol == McpProtocol::Modern {
+        return Err(format!(
+            "protocolVersion \"{MODERN_REVISION}\" requires the {MODERN_REVISION} protocol revision, which this client does not support yet"
+        ));
+    }
+    Ok(&REVISIONS)
 }
 
 /// 超过 2048 字符时截断加 `… [truncated]`。
@@ -69,21 +94,16 @@ impl Pipe<'_> {
 }
 
 /// 连接并握手；整个过程受 `MCP_TIMEOUT` 限制（绑定到远端的服务器等它的机器连上也算在里面）。`client_version` 是入口
-/// 给的本工程版本（`clientInfo`）。
+/// 给的本工程版本（`clientInfo`），`asking` 是问用户的端口（前端声明的询问，§3.13）。握手发可用修订的第一项，服务器回的修订
+/// 不在可用修订里时断开（§3.10.2）。
 pub(crate) async fn open(
     pipe: &Pipe<'_>,
     spawner: &Spawner,
     server: &McpServer,
     timeout: Duration,
-    client_version: &str,
-) -> Result<Session, String> {
-    let timed_out = || {
-        format!(
-            "MCP server \"{}\" connection timed out after {}ms",
-            server.name,
-            timeout.as_millis()
-        )
-    };
+    (client_version, asking): (&str, Option<&Arc<super::asks::AskPorts>>),
+) -> Result<Session, Refusal> {
+    let revisions = revisions(server)?;
     let handshake = async {
         let (transport, workspace) = pipe.resolve(&server.machine).await?;
         let transport = &transport;
@@ -97,46 +117,48 @@ pub(crate) async fn open(
                 },
             )
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(Refusal::of)?;
         let roots = vec![workspace.root.as_str().to_owned()];
-        let (client, notices) = Client::start(transport.clone(), connection, spawner, roots);
-        let params = json!({
-            "protocolVersion": PROTOCOL_VERSION,
-            "capabilities": {"roots": {}},
-            "clientInfo": {"name": rust_cli_base::names::CLIENT_NAME, "version": client_version},
-        });
-        let never = CancellationToken::new();
-        let result = match client.request("initialize", params, timeout, &never).await {
-            Ok(result) => result,
-            Err(error) => {
-                client.close().await;
-                // 缺陷修复：initialize 自己的期限与整个握手的期限相同，总是先到，原来报的是 RPC 的
-                // `timed out`；按 spec（ext.md §3.3）报连接超时的文本。
-                return Err(match error {
-                    RpcError::TimedOut => timed_out(),
-                    other => other.to_string(),
-                });
-            }
-        };
-        if let Err(error) = client.notify("notifications/initialized", None).await {
-            client.close().await;
-            return Err(error.to_string());
-        }
-        let instructions = result
+        // 出错返回时不用显式关闭：适配器随握手放下，关闭连接（§3.10.7；握手被丢弃时同样）。`initialize` 没有自己的期限
+        // （§3.10.8），到期只走下面整个握手的期限。回的修订不认时适配器不让 rmcp 发 initialized（§3.10.2、§3.11 的 G2）。
+        let opened = Client::connect(
+            transport.clone(),
+            connection,
+            spawner,
+            roots,
+            revisions,
+            (
+                client_version,
+                asking.map(|ports| (ports, server.name.as_str())),
+            ),
+        )
+        .await?;
+        let instructions = opened
+            .result
             .get("instructions")
             .and_then(Value::as_str)
             .filter(|text| !text.is_empty())
             .map(truncate_description);
         Ok(Session {
-            client,
-            notices,
-            capabilities: result.get("capabilities").cloned().unwrap_or(Value::Null),
+            client: opened.client,
+            notices: opened.notices,
+            capabilities: opened
+                .result
+                .get("capabilities")
+                .cloned()
+                .unwrap_or(Value::Null),
             instructions,
+            protocol_version: opened.protocol_version,
         })
     };
+    // 握手只有这一个期限（§3.10.8）：到了丢弃握手，`client` 随之释放、连接关闭，不发取消。
     match tokio::time::timeout(timeout, handshake).await {
         Ok(result) => result,
-        Err(_) => Err(timed_out()),
+        Err(_) => Err(Refusal::Failed(format!(
+            "MCP server \"{}\" connection timed out after {}ms",
+            server.name,
+            timeout.as_millis()
+        ))),
     }
 }
 
@@ -173,3 +195,7 @@ pub(crate) async fn list(
 pub(crate) fn has_capability(capabilities: &Value, name: &str) -> bool {
     capabilities.get(name).is_some_and(|value| !value.is_null())
 }
+
+#[cfg(test)]
+#[path = "connection_tests.rs"]
+mod tests;

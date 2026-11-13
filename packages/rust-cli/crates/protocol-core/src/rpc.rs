@@ -1,9 +1,11 @@
 //! JSON-RPC 形状的消息（docs/specs/rust-cli/app-protocol.md §3.3、§4.1）：请求、回复、错误回复与通知。
 //!
-//! 没有 `"jsonrpc"` 字段（对端的 schema 是 strict）；id 是字符串或整数，回复时原样带回。入站的消息允许多余的字段
-//! （例如追踪信息），由协议 crate 决定要不要看。
+//! 写出的消息带不带 `"jsonrpc"` 字段由 [`Dialect`] 决定（v4 的对端 schema 是 strict，不带；v5 是 JSON-RPC 2.0，带）；
+//! id 是字符串或整数，回复时原样带回。入站的消息允许多余的字段（例如追踪信息、`jsonrpc`），由协议 crate 决定要不要看。
 
 use serde_json::{Map, Value, json};
+
+use crate::framing::Dialect;
 
 /// 标准错误码。
 pub mod codes {
@@ -159,23 +161,31 @@ pub fn parse(line: &str) -> Result<Incoming, Box<Malformed>> {
     }
 }
 
-/// 回复一行（不带换行）。
-pub fn response(id: &Value, result: &Result<Value, RpcError>) -> String {
-    let value = match result {
-        Ok(result) => json!({"id": id, "result": result}),
-        Err(error) => json!({"id": id, "error": error.to_value()}),
-    };
-    value.to_string()
+/// 回复（不带分帧）。
+pub fn response(dialect: Dialect, id: &Value, result: &Result<Value, RpcError>) -> String {
+    match result {
+        Ok(result) => dialect.message(vec![("id", id.clone()), ("result", result.clone())]),
+        Err(error) => dialect.message(vec![("id", id.clone()), ("error", error.to_value())]),
+    }
 }
 
-/// 请求一行。
-pub fn request(id: &Value, method: &str, params: &Value) -> String {
-    json!({"id": id, "method": method, "params": params}).to_string()
+/// 请求（不带分帧）。
+pub fn request(dialect: Dialect, id: &Value, method: &str, params: &Value) -> String {
+    dialect.message(vec![
+        ("id", id.clone()),
+        ("method", json!(method)),
+        ("params", params.clone()),
+    ])
 }
 
-/// 通知一行。
-pub fn notification(method: &str, params: &Value) -> String {
-    json!({"method": method, "params": params}).to_string()
+/// 通知（不带分帧）。
+pub fn notification(dialect: Dialect, method: &str, params: &Value) -> String {
+    dialect.message(vec![("method", json!(method)), ("params", params.clone())])
+}
+
+/// params 已经是 JSON 文字的通知（不带分帧）：与 [`notification`] 写出的字节相同（键的顺序、方法名的转义一样），只是不再解析、重编 params。
+pub fn notification_text(dialect: Dialect, method: &str, params: &str) -> String {
+    dialect.message_text(&[("method", &json!(method).to_string()), ("params", params)])
 }
 
 #[cfg(test)]

@@ -1,10 +1,11 @@
-//! 插件的 hooks（hooks.md §2.2 第 5–7 条）。
+//! 插件的 hooks（hooks.md §2.2 第 1–4 条）。
 
 use rust_cli_kernel_api::hooks::HookEventName;
 use serde_json::{Value, json};
 
 use super::*;
 use crate::config::{HookCommand, HookSource, HooksConfig, HooksSettings};
+use crate::test_support::plugin_context as context;
 
 fn stop_file(command: &str) -> Value {
     json!({"description": "kit hooks", "hooks": {"Stop": [
@@ -24,16 +25,19 @@ fn stop_commands(config: &HooksConfig, plugins: &[PluginHooks]) -> Vec<(String, 
         .get(&HookEventName::Stop)
         .into_iter()
         .flatten()
-        .flat_map(|matcher| matcher.hooks.iter())
+        .flat_map(|sourced| sourced.matcher.hooks.iter())
         .map(|hook| match hook {
-            HookCommand::Command(command) => (command.command.clone(), command.plugin_root.clone()),
+            HookCommand::Command(command) => (
+                command.command.clone(),
+                command.plugin.as_ref().map(|plugin| plugin.root.clone()),
+            ),
             other => (other.display(), None),
         })
         .collect()
 }
 
 fn plugin(name: &str, root: &str, command: &str) -> PluginHooks {
-    let (plugin, warnings) = PluginHooks::from_json(name, root, &[stop_file(command)]);
+    let (plugin, warnings) = PluginHooks::from_json(context(name, root), &[stop_file(command)]);
     assert!(warnings.is_empty(), "{warnings:?}");
     plugin
 }
@@ -114,4 +118,39 @@ fn the_same_command_in_two_plugins_is_not_deduplicated() {
     );
     // 同一插件目录的重复项去掉，不同插件目录的保留。
     assert_eq!(hooks.len(), 2);
+}
+
+/// ZCode 的 `process` 形态（hooks.md §2.2 第 4 条）：旧代码记一条 “not supported” 并丢掉它。
+#[test]
+fn plugin_hooks_accept_the_process_shape() {
+    let file = json!({"hooks": {"SessionStart": [{"matcher": "startup|clear|compact", "hooks": [
+        {"type": "process", "command": "node", "args": ["${ZCODE_PLUGIN_ROOT}/hooks/session-start.mjs"],
+         "timeoutMs": 5000, "statusMessage": "loading rules"},
+        {"type": "process", "command": "node", "args": ["off.mjs"], "enabled": false},
+        {"type": "process", "command": "node"}
+    ]}]}});
+    let (plugin, warnings) = PluginHooks::from_json(context("tripo", "/p/tripo"), &[file]);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let hooks = &plugin.settings.hooks[0].1[0].hooks;
+    assert_eq!(hooks.len(), 2, "the disabled one is skipped");
+    let HookCommand::Command(first) = &hooks[0] else {
+        panic!("a command hook");
+    };
+    assert_eq!(first.command, "node");
+    assert_eq!(
+        first.args.as_deref(),
+        Some(&["${ZCODE_PLUGIN_ROOT}/hooks/session-start.mjs".to_owned()][..])
+    );
+    assert_eq!(first.timeout, Some(5.0));
+    assert_eq!(first.status_message.as_deref(), Some("loading rules"));
+    assert_eq!(
+        first.plugin.as_ref().map(|p| p.root.as_str()),
+        Some("/p/tripo")
+    );
+    let HookCommand::Command(second) = &hooks[1] else {
+        panic!("a command hook");
+    };
+    // 没写 `timeoutMs`：Node 的缺省 60 s；没有 `args` 是空数组（exec 形式）。
+    assert_eq!(second.timeout, Some(60.0));
+    assert_eq!(second.args.as_deref(), Some(&[][..]));
 }

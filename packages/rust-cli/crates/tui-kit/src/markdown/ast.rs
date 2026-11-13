@@ -24,6 +24,12 @@ pub enum Inline {
     Strikethrough(Vec<Inline>),
     /// 行内代码：原样，不再解析。
     Code(String),
+    /// 行内公式（`$…$`、`\(…\)`）排成的一行 Unicode（docs/specs/rust-cli/tui-kit.md §3.5）：解析时已排好；排不成一行或
+    /// 不支持的公式不是这个节点，是原文的 `Text`。`source` 是原文（连同定界符），复制时用它（§3.5「复制」）。
+    Math {
+        text: String,
+        source: String,
+    },
     /// `[content](dest "title")`。
     Link {
         content: Vec<Inline>,
@@ -56,12 +62,21 @@ pub enum Block {
         content: Vec<Inline>,
     },
     Paragraph(Vec<Inline>),
-    /// 围栏或缩进代码块。`lang` 是信息串的第一个词，`info` 是整个信息串；`code` 保留原来的换行。
+    /// 围栏或缩进代码块。`lang` 是信息串的第一个词，`info` 是整个信息串；`code` 保留原来的换行。`closed`：围栏闭合了
+    /// （缩进代码总是闭合的）；没闭合的围栏一直到文字的末尾，流式回答里 mermaid 围栏闭合之前不画（tui-kit.md §3.5）。
     Code {
         info: Option<String>,
         lang: Option<String>,
         code: String,
         fenced: bool,
+        closed: bool,
+    },
+    /// 独立的公式（行首的 `$$` / `\[` 到 `$$` / `\]`，docs/specs/rust-cli/tui-kit.md §3.5）。`source` 是原文（含定界符，
+    /// 去掉缩进，行之间 `\n`）；`rows` 是排好的几行（闭合且支持时有）；`closed`：闭合的定界符到了。
+    Math {
+        source: String,
+        rows: Option<Vec<String>>,
+        closed: bool,
     },
     Quote(Vec<Block>),
     /// 有序或无序列表（Scala 的 `ListBlock`）。`start` 是第一个序号（只对有序列表有意义，无序为 1）；

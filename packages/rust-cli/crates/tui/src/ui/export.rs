@@ -4,6 +4,7 @@
 //! `export_list::EXPORT_ROWS` 的名字与说明）；选了复制就复制，选了存成文件，草稿变成 `/export <缺省文件名>`，在草稿里改名、
 //! ⏎ 存。以前是自己的对话框：头一行 `Export conversation  Select export method`，文件名在门道里填，esc 说 `Export cancelled`。
 use rust_cli_base::units;
+use rust_cli_tui_kit::app::select_units::copied_rows;
 
 use super::app::{Action, App};
 use super::cells::Ctx;
@@ -41,8 +42,10 @@ pub fn conversation_text(app: &App, now_ms: u64) -> (String, Option<String>) {
     };
     let layout = transcript::lines(app, &mut Cache::default(), &ctx);
     let mut text = String::new();
-    for index in 0..layout.len() {
-        text.push_str(layout.styled(index).plain().trim_end());
+    // 回答里的公式与 Mermaid 图写原文（用户决定 2026-11-12，tui-kit.md §3.5「复制」）：以前每行写屏幕上的字，导出的是
+    // 方框图与 Unicode 公式。
+    for row in copied_rows(&layout.styled_lines(0, layout.len())) {
+        text.push_str(&row);
         text.push('\n');
     }
     let first = layout.prompts.first().map(|prompt| prompt.text.clone());

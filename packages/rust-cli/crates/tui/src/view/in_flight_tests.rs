@@ -5,11 +5,7 @@ use rust_cli_kernel_api::session_api::{Command, Delivery, KernelEvent, QueuedInp
 use super::{InFlight, input_of};
 
 fn item(id: &str, text: &str) -> QueuedInput {
-    QueuedInput {
-        command: CommandId::new(id),
-        text: text.to_owned(),
-        delivery: Delivery::Queue,
-    }
+    QueuedInput::new(CommandId::new(id), text.to_owned(), Delivery::Queue)
 }
 
 fn texts(list: &InFlight) -> Vec<&str> {
@@ -33,6 +29,9 @@ fn an_input_leaves_when_the_kernel_queues_or_starts_it_by_its_id() {
     list.claim(&KernelEvent::TurnStarted {
         turn: TurnId::new("t"),
         command: Some(CommandId::new("b")),
+        origin: rust_cli_kernel_api::session_api::TurnOrigin::Input,
+        started_at: 0,
+        works: Vec::new(),
     });
     assert!(list.is_empty());
 }
@@ -58,8 +57,9 @@ fn a_rejected_input_leaves_and_a_snapshot_keeps_only_the_unanswered() {
 fn inputs_are_kept_as_the_kernel_will_queue_them() {
     let submit = Command::Submit {
         text: "hi".into(),
-        attachments: Vec::new(),
+        extras: Default::default(),
         delivery: Delivery::Steer,
+        target: None,
     };
     assert_eq!(input_of(&submit), Some(("hi".into(), Delivery::Steer)));
     let bash = Command::Bash {

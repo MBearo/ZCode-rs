@@ -8,6 +8,12 @@ use std::path::Path;
 use super::super::install::Manager;
 use super::*;
 
+/// 从 0.1.54 更新到 0.1.55。
+const TARGET: Target<'static> = Target {
+    from: "0.1.54",
+    to: "0.1.55",
+};
+
 fn install(manager: Manager) -> Install {
     Install {
         manager,
@@ -48,9 +54,9 @@ async fn the_package_manager_gets_the_install_arguments_and_the_result_is_printe
     let bin = dir.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     for (manager, name, expected) in [
-        (Manager::Npm, "npm", "install\n-g\n@scope/zcode\n"),
-        (Manager::Pnpm, "pnpm", "add\n-g\n@scope/zcode\n"),
-        (Manager::Bun, "bun", "install\n-g\n@scope/zcode\n"),
+        (Manager::Npm, "npm", "install\n-g\n@scope/zcode@0.1.55\n"),
+        (Manager::Pnpm, "pnpm", "add\n-g\n@scope/zcode@0.1.55\n"),
+        (Manager::Bun, "bun", "install\n-g\n@scope/zcode@0.1.55\n"),
     ] {
         fake_manager(&bin, name);
         let args = dir.path().join(format!("{name}.args"));
@@ -59,17 +65,17 @@ async fn the_package_manager_gets_the_install_arguments_and_the_result_is_printe
             ("FAKE_ARGS", args.display().to_string()),
         ]);
         let mut out = Vec::new();
-        let code = run(&install(manager), "0.1.55", &vars, &mut out)
+        let code = run(&install(manager), TARGET, &vars, &mut out)
             .await
             .unwrap();
         assert_eq!(code, 0);
-        // Unix 照旧不带版本（版本只给交接文件）。
+        // 装的是目标版本（update.md §8；以前 Unix 不带版本），前后两句都写两个版本。
         assert_eq!(std::fs::read_to_string(&args).unwrap(), expected);
-        let line = install(manager).command_line();
+        let line = install(manager).command_line(Some("0.1.55"));
         assert_eq!(
             String::from_utf8(out).unwrap(),
             format!(
-                "\nUpdating ZCode via `{line}`...\n\n🎉 Update ran successfully! Please restart ZCode.\n"
+                "\nUpdating ZCode 0.1.54 → 0.1.55 via `{line}`...\n\n🎉 Updated ZCode from 0.1.54 to 0.1.55. Please restart ZCode.\n"
             )
         );
     }
@@ -86,18 +92,18 @@ async fn a_failing_package_manager_is_an_error_with_its_status() {
         ("FAKE_EXIT", "3".to_owned()),
     ]);
     let mut out = Vec::new();
-    let error = run(&install(Manager::Npm), "0.1.55", &vars, &mut out)
+    let error = run(&install(Manager::Npm), TARGET, &vars, &mut out)
         .await
         .unwrap_err();
     assert_eq!(
         error.to_string(),
-        "Error: `npm install -g @scope/zcode` failed with status exit status: 3"
+        "Error: `npm install -g @scope/zcode@0.1.55` failed with status exit status: 3"
     );
     assert!(error.is::<Fatal>());
     // 开头的那句已经打印，没有成功的那句。
     assert_eq!(
         String::from_utf8(out).unwrap(),
-        "\nUpdating ZCode via `npm install -g @scope/zcode`...\n"
+        "\nUpdating ZCode 0.1.54 → 0.1.55 via `npm install -g @scope/zcode@0.1.55`...\n"
     );
 }
 
@@ -106,7 +112,7 @@ async fn a_failing_package_manager_is_an_error_with_its_status() {
 async fn a_missing_package_manager_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
     let vars = env(&[("PATH", dir.path().display().to_string())]);
-    let error = run(&install(Manager::Bun), "0.1.55", &vars, &mut Vec::new())
+    let error = run(&install(Manager::Bun), TARGET, &vars, &mut Vec::new())
         .await
         .unwrap_err();
     assert!(error.is::<Fatal>());
@@ -132,7 +138,7 @@ async fn a_handoff_writes_the_version_and_runs_nothing() {
         (handoff::VARIABLE, handoff.display().to_string()),
     ]);
     let mut out = Vec::new();
-    let code = run(&install(Manager::Npm), "0.1.55", &vars, &mut out)
+    let code = run(&install(Manager::Npm), TARGET, &vars, &mut out)
         .await
         .unwrap();
     assert_eq!(code, 0);
@@ -153,7 +159,7 @@ async fn a_handoff_that_cannot_be_written_is_an_error() {
     let error = execute(
         Route::Handoff(path),
         &install(Manager::Npm),
-        "latest",
+        TARGET,
         &rust_cli_base::secret::EnvSnapshot::default(),
         &mut out,
     )
@@ -169,15 +175,15 @@ async fn a_handoff_that_cannot_be_written_is_an_error() {
 #[tokio::test]
 async fn windows_without_a_handoff_only_names_the_command() {
     for (manager, line) in [
-        (Manager::Npm, "npm install -g @scope/zcode"),
-        (Manager::Pnpm, "pnpm add -g @scope/zcode"),
-        (Manager::Bun, "bun install -g @scope/zcode"),
+        (Manager::Npm, "npm install -g @scope/zcode@0.1.55"),
+        (Manager::Pnpm, "pnpm add -g @scope/zcode@0.1.55"),
+        (Manager::Bun, "bun install -g @scope/zcode@0.1.55"),
     ] {
         let mut out = Vec::new();
         let error = execute(
             Route::Manual,
             &install(manager),
-            "0.1.55",
+            TARGET,
             &rust_cli_base::secret::EnvSnapshot::default(),
             &mut out,
         )

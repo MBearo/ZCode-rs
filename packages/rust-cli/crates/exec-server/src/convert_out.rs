@@ -15,8 +15,9 @@ use rust_cli_kernel_api::env::{
     CommandEvent, EnvError, EnvFacts, FileContent, Outcome, OutputStream,
 };
 use rust_cli_kernel_api::env_files::{
-    DirEntry, FileKind, FileStat, FileWritten, GlobMatches, GrepCount, GrepFileHit, GrepFileLines,
-    GrepLine, GrepLineKind, GrepOutcome, GrepSubmatch, PathFacts, PathStyle, TextRead, TextSlice,
+    DirEntry, FileKind, FileStat, FileTail, FileWritten, GlobMatches, GrepCount, GrepFileHit,
+    GrepFileLines, GrepLine, GrepLineKind, GrepOutcome, GrepSubmatch, PathFacts, PathStyle,
+    TextRead, TextSlice,
 };
 use rust_cli_kernel_api::env_git::{GitDiff, GitSnapshot, GitStatus};
 use rust_cli_kernel_api::env_pdf::PdfRender;
@@ -98,6 +99,14 @@ pub(crate) fn file_content(content: FileContent, body: &mut BodyBuilder) -> wf::
     wf::FileContent {
         bytes: body.push(&bytes),
         version: version.as_str().to_owned(),
+    }
+}
+
+pub(crate) fn file_tail(tail: FileTail, body: &mut BodyBuilder) -> wf::FileTail {
+    let FileTail { bytes, total_bytes } = tail;
+    wf::FileTail {
+        bytes: body.push(&bytes),
+        total_bytes,
     }
 }
 
@@ -446,7 +455,10 @@ pub(crate) fn shell_notice(notice: ShellNotice) -> ws::ShellNotice {
 /// 执行器的 `McpError` → 线上的错误（§22.4）：`Connect` 与 `Io` 是 `io`，`Closed` 是 `not_found`，原文不变。
 pub(crate) fn mcp_error(error: McpError) -> WireError {
     match error {
-        McpError::Connect { message } | McpError::Io { message } => WireError::Io { message },
+        // 执行器的传输不做 OAuth（docs/specs/rust-cli/ext.md §3.12.8），不会给出 `AuthRequired`；按连接失败报。
+        McpError::Connect { message }
+        | McpError::Io { message }
+        | McpError::AuthRequired { message, .. } => WireError::Io { message },
         McpError::Closed { message } => WireError::NotFound { path: message },
         McpError::Unsupported { what } => WireError::Unsupported { what },
     }
@@ -455,6 +467,7 @@ pub(crate) fn mcp_error(error: McpError) -> WireError {
 pub(crate) fn mcp_event(event: McpTransportEvent) -> wm::McpEvent {
     match event {
         McpTransportEvent::Message { message } => wm::McpEvent::Message { message },
+        McpTransportEvent::ReplyLost { id, reason } => wm::McpEvent::ReplyLost { id, reason },
         McpTransportEvent::Closed {
             reason,
             session_expired,

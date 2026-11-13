@@ -12,15 +12,22 @@ use serde_json::json;
 use tokio::sync::mpsc;
 
 use super::*;
-use crate::classifier::{ClassifierRequest, ClassifierVerdict};
 use crate::test_support::rules;
 use crate::texts;
+use rust_cli_kernel_api::classifier::ClassifierVerdict;
 
 /// 一个名字可选、自身检查可选的工具。
 struct Named(&'static str, PermissionDecision);
 
 #[async_trait]
 impl Tool for Named {
+    fn classifier_input(
+        &self,
+        _input: &serde_json::Value,
+    ) -> rust_cli_kernel_api::classifier::ClassifierInput {
+        rust_cli_kernel_api::classifier::ClassifierInput::Skip
+    }
+
     fn name(&self) -> &str {
         self.0
     }
@@ -76,6 +83,75 @@ fn context(mode: PermissionMode) -> ToolUseContext {
             },
         ),
         ..rust_cli_kernel_api::testing::tool_use_context()
+    }
+}
+
+/// 会话的替身（auto-classifier.md §16.2）：视图里的执行状态、主模型与拒绝计数由测试给，计数照 owner 的规则改。
+pub(super) struct Live(std::sync::Mutex<rust_cli_kernel_api::session_ops::RunView>);
+
+impl Live {
+    pub(super) fn new(state: rust_cli_kernel_api::permission::ExecutionState) -> Arc<Self> {
+        Arc::new(Self(std::sync::Mutex::new(
+            rust_cli_kernel_api::session_ops::RunView::new(
+                state,
+                context(PermissionMode::Default).workspace,
+            ),
+        )))
+    }
+
+    fn with<T>(&self, f: impl FnOnce(&mut rust_cli_kernel_api::session_ops::RunView) -> T) -> T {
+        use rust_cli_base::sync::LockUnpoisoned;
+        f(&mut self.0.lock_unpoisoned())
+    }
+
+    pub(super) fn set(&self, state: rust_cli_kernel_api::permission::ExecutionState) {
+        self.with(|view| view.execution = state);
+    }
+
+    pub(super) fn set_model(&self, model: &str) {
+        self.with(|view| {
+            view.selection = Some(rust_cli_kernel_api::model::ModelSelection::new(
+                "provider", model,
+            ));
+        });
+    }
+
+    pub(super) fn counts(&self) -> rust_cli_kernel_api::permission::auto_mode::DenialCounts {
+        self.with(|view| view.auto_denials)
+    }
+
+    pub(super) fn set_counts(
+        &self,
+        counts: rust_cli_kernel_api::permission::auto_mode::DenialCounts,
+    ) {
+        self.with(|view| view.auto_denials = counts);
+    }
+
+    /// 工具开工时读到的上下文：模式取视图这一刻的。
+    pub(super) fn context(self: &Arc<Self>) -> ToolUseContext {
+        ToolUseContext {
+            mode: self.with(|view| view.mode()),
+            session_ops: self.clone(),
+            ..context(PermissionMode::Default)
+        }
+    }
+}
+
+#[async_trait]
+impl rust_cli_kernel_api::testing::OpsOverride for Live {
+    async fn view(&self) -> Option<rust_cli_kernel_api::session_ops::RunView> {
+        Some(self.with(|view| view.clone()))
+    }
+
+    async fn note_auto_verdict(
+        &self,
+        verdict: rust_cli_kernel_api::permission::auto_mode::AutoVerdict,
+    ) -> Option<rust_cli_kernel_api::permission::auto_mode::DenialLimit> {
+        self.with(|view| {
+            let (counts, limit) = view.auto_denials.record(verdict);
+            view.auto_denials = counts;
+            limit
+        })
     }
 }
 
@@ -232,23 +308,28 @@ async fn accept_edits_only_covers_the_working_directories() {
     );
 }
 
+/// plan 里要询问的动作按自动语义交分类器（C2 起，auto-classifier.md §16.6；D6 时期询问用户）：这里的分类器是缺省的“判不了”，
+/// 拦下；设置关掉 `useAutoModeDuringPlan` 时询问用户。
 #[tokio::test]
-async fn plan_mode_sends_questions_to_the_classifier() {
+async fn plan_mode_goes_to_the_classifier_unless_the_setting_is_off() {
     let gate = PolicyGate::default();
     assert_eq!(
         bash(&gate, PermissionMode::Plan, "echo planning").await,
         allow()
     );
-    // 没有分类器时按“不可用”拦下。
     assert_eq!(
         bash(&gate, PermissionMode::Plan, "touch plan.txt").await,
         deny(texts::CLASSIFIER_UNAVAILABLE)
     );
-    let classic = PolicyGate::default().with_options(PolicyOptions {
-        auto_in_plan: false,
-    });
+    let mut off = rules(&[]);
+    off.auto_mode.use_auto_mode_during_plan = false;
     assert!(matches!(
-        bash(&classic, PermissionMode::Plan, "touch plan.txt").await,
+        bash(
+            &PolicyGate::new(off),
+            PermissionMode::Plan,
+            "touch plan.txt"
+        )
+        .await,
         PermissionDecision::Ask { .. }
     ));
 }
@@ -276,3 +357,9 @@ mod machine;
 
 #[path = "lib_tests_allowed.rs"]
 mod allowed;
+
+#[path = "lib_tests_session_layer.rs"]
+mod session_layer;
+
+#[path = "lib_tests_auto.rs"]
+mod auto_chain;

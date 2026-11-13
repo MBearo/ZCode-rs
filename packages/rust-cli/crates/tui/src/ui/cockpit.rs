@@ -295,6 +295,21 @@ impl App {
         }))
     }
 
+    /// 草稿空着时的 ←（tui-cockpit.md §3.5 的手势）：连发与刚打开、回去之后的不算；草稿刚被删空时第一下只提示
+    /// “再按一次”，提示期间再按一下才打开。
+    pub(super) fn left_on_empty(&mut self, now: std::time::Instant) -> Option<Action> {
+        if !self.keys.cockpit.admits(now) {
+            return None;
+        }
+        if self.keys.cockpit.just_emptied(now)
+            && !self.second_press(super::notice::Armed::Cockpit, now)
+        {
+            return None;
+        }
+        self.keys.cockpit.fired(now);
+        self.open_cockpit()
+    }
+
     /// 回去：页关上，回到原来的 transcript 与滚动位置，现在的会话算看过（§1.2）。
     pub(super) fn cockpit_leave(&mut self) -> Option<Action> {
         self.overlay = None;
@@ -400,7 +415,9 @@ impl App {
                 let by_folder = cockpit.by_folder;
                 list.cockpit_keep(was);
                 self.cockpit_by_folder = by_folder;
-                return Some(Some(Action::Projects(Request::RememberGrouping(by_folder))));
+                return Some(Some(Action::Projects(Request::RememberCockpit(
+                    crate::ui::preferences::Pref::Grouping,
+                ))));
             }
             KeyCode::Char('f') if ctrl => {
                 let was = list.chosen_found().map(|x| x.id.clone());
@@ -520,6 +537,31 @@ fn ask_of(request: &InteractionRequest, lang: super::i18n::Lang) -> PeerAsk {
             answers: vec![
                 answer(say(lang, "Approve", "批准"), ""),
                 answer(say(lang, "Keep planning", "继续计划"), ""),
+            ],
+        },
+        InteractionRequest::McpElicitation { elicitation, .. } => PeerAsk {
+            question: clip(&elicitation.message),
+            detail: Some(clip(&elicitation.server)),
+            answers: vec![
+                answer(say(lang, "Accept", "提交"), ""),
+                answer(say(lang, "Decline", "拒绝"), ""),
+            ],
+        },
+        InteractionRequest::McpSampling { sampling, .. } => PeerAsk {
+            question: say(
+                lang,
+                "Let this MCP server use the model?",
+                "让这个 MCP 服务器借用模型？",
+            )
+            .to_owned(),
+            detail: Some(clip(&sampling.server)),
+            answers: vec![
+                answer(say(lang, "Allow once", "允许一次"), ""),
+                answer(
+                    say(lang, "Always allow", "总是允许"),
+                    say(lang, "in this session", "本会话"),
+                ),
+                answer(say(lang, "Deny", "拒绝"), ""),
             ],
         },
     }

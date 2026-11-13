@@ -106,6 +106,31 @@ fn without_tz_the_localtime_link_names_the_zone() {
     assert_eq!(client_time_zone(None, None), None);
 }
 
+/// 界面语言（app-prefs.md §4.4）：Host 拉起时给的 `ZCODE_CLIENT_LANGUAGE` 去掉首尾空白后可打印时优先（所有平台），否则照旧按系统的
+/// locale 读（照 Node `resolveClientLanguageForHeaders`）。
+#[test]
+fn the_host_ui_language_comes_before_the_system_locale() {
+    fn env(pairs: [(&'static str, &'static str); 2]) -> impl Fn(&str) -> Option<String> {
+        move |name: &str| {
+            pairs
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_owned())
+        }
+    }
+    let host = Host::default();
+    let locale = |given: &'static str| {
+        let var = env([("ZCODE_CLIENT_LANGUAGE", given), ("LANG", "en_US.UTF-8")]);
+        facts(&var, "0.1.52", &host).unwrap().locale
+    };
+    assert_eq!(locale(" ja-JP ").as_deref(), Some("ja-JP"));
+    // 不可打印、空白：照旧按系统的 locale（Windows 上没有）
+    let system = (!cfg!(windows)).then(|| "en-US".to_owned());
+    for given in ["日本語", "  "] {
+        assert_eq!(locale(given), system, "{given:?}");
+    }
+}
+
 /// 版本默认是本工程的；ZCode 服务地址无效时报错（启动失败，Node 建 App 时同样抛错）。
 #[test]
 fn the_version_and_the_service_address() {

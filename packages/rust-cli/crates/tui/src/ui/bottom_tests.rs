@@ -41,6 +41,9 @@ fn started() -> KernelEvent {
     KernelEvent::TurnStarted {
         turn: TurnId::new("t1"),
         command: None,
+        origin: rust_cli_kernel_api::session_api::TurnOrigin::Input,
+        started_at: 0,
+        works: Vec::new(),
     }
 }
 
@@ -49,17 +52,22 @@ fn finished() -> KernelEvent {
         turn: TurnId::new("t1"),
         outcome: TurnOutcome::Success,
         usage: None,
+        time: rust_cli_kernel_api::session_api::TurnTime {
+            ended_at: 0,
+            active_ms: 0,
+        },
+        files: Vec::new(),
     }
 }
 
 fn queued(text: &str) -> KernelEvent {
     KernelEvent::QueueChanged {
-        items: vec![QueuedInput {
-            command: CommandId::new("c2"),
-            text: text.to_owned(),
-            // 等下一轮的（栈只放它们；插进这一回合的在 transcript 的尾巴里，tui-kit.md §4.0）。
-            delivery: Delivery::Queue,
-        }],
+        // 等下一轮的（栈只放它们；插进这一回合的在 transcript 的尾巴里，tui-kit.md §4.0）。
+        items: vec![QueuedInput::new(
+            CommandId::new("c2"),
+            text,
+            Delivery::Queue,
+        )],
     }
 }
 
@@ -91,12 +99,21 @@ fn a_running_turn_shows_only_the_stack() {
     assert_eq!(lines(&zh).len(), 1, "{:?}", lines(&zh));
 }
 
-/// 空闲时栈照旧；队列空了、回合结束之后栈也空了。
+/// 栈只放回合在跑时等下一轮的；队列空了、回合结束之后栈也空了。
+///
+/// 没有回合在跑时队列里的项不上栈（tui.md §5.1.2）：会话有 SessionStart hook 时，第一条输入在 hook 跑完之前排在内核的
+/// 队列里，它一会儿就自己开回合，画在尾巴里你的回合的位置。修复前它上栈、槽写 `next turn`，
+/// 回合开了又跳进对话，页面闪一下。
 #[test]
 fn the_stack_follows_the_queue() {
     let mut idle = app_in(Lang::En);
     feed(&mut idle, vec![queued("also check the date")]);
-    assert_eq!(lines(&idle), [ROW.to_owned()]);
+    assert!(lines(&idle).is_empty(), "{:?}", lines(&idle));
+    assert!(!idle.has_stack());
+    // 尾巴画的是 `Steer` 位置的项（`transcript_tail::outgoing`）。
+    let outgoing = idle.view.outgoing();
+    assert_eq!(outgoing.len(), 1);
+    assert_eq!(outgoing[0].delivery, Delivery::Steer);
 
     let mut running = app_in(Lang::En);
     feed(&mut running, vec![started()]);
@@ -146,13 +163,18 @@ fn viewing_a_subagent_keeps_the_stack() {
 fn the_queue_is_puffins_stack() {
     let mut app = app_in(Lang::En);
     let items = (1..=6)
-        .map(|i| QueuedInput {
-            command: CommandId::new(format!("c{i}")),
-            text: format!("message {i}\nline two"),
-            delivery: Delivery::Queue,
+        .map(|i| {
+            QueuedInput::new(
+                CommandId::new(format!("c{i}")),
+                format!("message {i}\nline two"),
+                Delivery::Queue,
+            )
         })
         .collect();
-    feed(&mut app, vec![KernelEvent::QueueChanged { items }]);
+    feed(
+        &mut app,
+        vec![started(), KernelEvent::QueueChanged { items }],
+    );
     assert_eq!(
         lines(&app),
         [

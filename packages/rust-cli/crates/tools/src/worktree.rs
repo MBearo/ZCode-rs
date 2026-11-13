@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
 use rust_cli_base::names::{DOT_DIR, WORKTREES_DIR};
+use rust_cli_kernel_api::classifier::ClassifierInput;
 use rust_cli_kernel_api::env::EnvPath;
 use rust_cli_kernel_api::env_files::PathStyle;
 use rust_cli_kernel_api::env_worktree::{WorktreeCreate, WorktreeCreated};
@@ -183,6 +184,10 @@ impl EnterWorktreeTool {
 
 #[async_trait]
 impl Tool for EnterWorktreeTool {
+    fn classifier_input(&self, input: &Value) -> ClassifierInput {
+        ClassifierInput::first_of(input, &["path", "name"])
+    }
+
     fn name(&self) -> &str {
         ENTER
     }

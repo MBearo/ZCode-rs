@@ -96,6 +96,7 @@ impl Motion {
                         | Body::Returned { .. }
                         | Body::Peer(_)
                         | Body::ShellOutput { .. }
+                        | Body::Duration(_)
                 )
             {
                 self.notices.entry(row.id).or_insert(now);

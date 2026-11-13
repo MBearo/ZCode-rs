@@ -5,11 +5,14 @@
 
 use std::collections::HashMap;
 
+use rust_cli_kernel_api::admission::Refusal;
 use rust_cli_kernel_api::clock::Ids;
-use rust_cli_kernel_api::ids::{CommandId, MessageId, OwnerEpoch};
+use rust_cli_kernel_api::ids::{CommandId, MessageId, ToolUseId};
+use rust_cli_kernel_api::input_extras::InputRecord;
 use rust_cli_kernel_api::message::{Message, SystemMessage, UserOrigin};
+use rust_cli_kernel_api::plan::ShownPlan;
 use rust_cli_kernel_api::session_api::{Ack, CommandResult, Forked};
-use rust_cli_kernel_api::store::{Fact, FactBatch, SessionKind, SessionMeta};
+use rust_cli_kernel_api::store::{Fact, FactBatch, SessionKind, SessionMeta, TurnRecord};
 
 use crate::actor::{Actor, rejected};
 
@@ -24,9 +27,12 @@ pub(crate) fn fork_title(parent: &str) -> String {
     format!("Fork of {parent}")
 }
 
-/// 换新 ID 复制消息。续写时补的 assistant（session-lifecycle.md §6.3.1）不复制：新会话打开时按同一规则再补，随它的
-/// 第一批提交落库（F70 的缺陷修复把它从复制里去掉；F77 起它落库时是只给模型看的记录）。
-pub(crate) fn copy(messages: &[Message], ids: &dyn Ids) -> Vec<Message> {
+/// 换新 ID 复制消息，连同新旧 id 的映射。续写时补的 assistant（session-lifecycle.md §6.3.1）不复制：新会话打开时按同一规则再补，
+/// 随它的第一批提交落库（F70 的缺陷修复把它从复制里去掉；F77 起它落库时是只给模型看的记录）。
+pub(crate) fn copy(
+    messages: &[Message],
+    ids: &dyn Ids,
+) -> (Vec<Message>, HashMap<MessageId, MessageId>) {
     let persisted = || {
         messages.iter().filter(
             |message| !matches!(message, Message::Assistant(assistant) if assistant.is_resume_sentinel()),
@@ -36,7 +42,7 @@ pub(crate) fn copy(messages: &[Message], ids: &dyn Ids) -> Vec<Message> {
         .map(|m| (m.id().clone(), ids.message()))
         .collect();
     let mapped = |id: &MessageId| map.get(id).cloned().unwrap_or_else(|| id.clone());
-    persisted()
+    let copied = persisted()
         .map(|message| {
             let mut message = message.clone();
             match &mut message {
@@ -61,18 +67,58 @@ pub(crate) fn copy(messages: &[Message], ids: &dyn Ids) -> Vec<Message> {
             }
             message
         })
-        .collect()
+        .collect();
+    (copied, map)
+}
+
+/// 复制了的消息的回合记录与输入记录（session-lifecycle.md §10.18）：按映射换成新的消息 id；指向没复制的消息的不要。复制了的调用的计划
+/// （ExitPlanMode，§10.57）：键是调用 id，复制时不换，原样带上。
+fn copied_records(
+    actor: &Actor,
+    copied: &[Message],
+    map: &HashMap<MessageId, MessageId>,
+) -> Vec<Fact> {
+    let turns = actor.turns.iter().filter_map(|record| {
+        let first = map.get(&record.first)?.clone();
+        Some(
+            TurnRecord {
+                first,
+                ..record.clone()
+            }
+            .fact(),
+        )
+    });
+    let inputs = actor.inputs.iter().filter_map(|record| {
+        let message = map.get(&record.message)?.clone();
+        Some(
+            InputRecord {
+                message,
+                ..record.clone()
+            }
+            .fact(),
+        )
+    });
+    let calls: std::collections::HashSet<&ToolUseId> =
+        copied.iter().flat_map(Message::tool_uses).collect();
+    let plans = actor
+        .plans
+        .iter()
+        .filter(|plan| calls.contains(&plan.tool_use))
+        .map(ShownPlan::fact);
+    turns.chain(inputs).chain(plans).collect()
 }
 
 impl Actor {
     pub(crate) async fn fork(&mut self, command: CommandId, at: Option<MessageId>) -> Ack {
-        if self.busy() {
-            return rejected("a turn is running; fork after it finishes");
-        }
         let end = match &at {
             Some(at) => match self.messages.iter().position(|m| m.id() == at) {
                 Some(index) => index + 1,
-                None => return rejected(format!("{at} is not in the conversation")),
+                None => {
+                    return rejected(
+                        Refusal::NotFound,
+                        format!("{at} is not in the conversation"),
+                    );
+                }
             },
             None => self.messages.len(),
         };
@@ -80,9 +126,12 @@ impl Actor {
         // 提交时写入，内存里的 `meta.title` 可能还是空的，所以不用它。
         let parent_title = match self.deps.store.load(&self.meta.id).await {
             Ok(loaded) => loaded.meta.title,
-            Err(error) => return rejected(error.to_string()),
+            Err(error) => return rejected(Refusal::Failed, error),
         };
-        let copied = copy(&self.messages[..end], self.deps.ids.as_ref());
+        let (copied, map) = copy(&self.messages[..end], self.deps.ids.as_ref());
+        // 修 bug（02 §12.7 审定）：以前只复制消息，新会话里那些消息不属于任何回合。回合与输入的记录随消息同一批复制。
+        // 修 bug（§10.57）：计划也随它们复制，否则新会话冷读时 ExitPlanMode 行没有计划文字。
+        let records = copied_records(self, &copied, &map);
         // 回执写复制到原会话的哪一条、复制了几条（两种 fork 同一种回执，工作线 F134）。
         let through = end
             .checked_sub(1)
@@ -98,9 +147,6 @@ impl Actor {
             trace: self.meta.trace.clone(),
             created_at_ms: self.deps.clock.now_ms(),
         };
-        if let Err(error) = self.deps.store.create(meta).await {
-            return rejected(error.to_string());
-        }
         let mut facts = vec![
             Fact::ModelSelected {
                 selection: self.selection.clone(),
@@ -114,21 +160,28 @@ impl Actor {
                 .into_iter()
                 .map(|message| Fact::MessageAppended { message }),
         );
+        facts.extend(records);
         let batch = FactBatch {
-            owner_epoch: OwnerEpoch::LOCAL,
             command: Some(command),
             facts,
             turn: None,
         };
-        match self.deps.store.commit(&id, batch).await {
-            Ok(_) => Ack::Accepted {
-                result: CommandResult::Forked(Forked {
-                    session: id,
-                    through,
-                    copied: count,
-                }),
-            },
-            Err(error) => rejected(error.to_string()),
+        // 建会话与它的事实同一个事务（pg-store.md §3）：失败时不留空会话。
+        match self.deps.store.create(meta, batch).await {
+            Ok(_) => {
+                // 附加目录不落库，fork 出的会话之后由前端另行打开：记下此刻的，它第一次打开时取走（session-dirs.md §12.5）
+                self.deps
+                    .forks
+                    .inherit(id.clone(), self.additional_directories.clone());
+                Ack::Accepted {
+                    result: CommandResult::Forked(Forked {
+                        session: id,
+                        through,
+                        copied: count,
+                    }),
+                }
+            }
+            Err(error) => rejected(Refusal::Failed, error),
         }
     }
 }

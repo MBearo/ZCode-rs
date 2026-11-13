@@ -46,6 +46,9 @@ pub fn tokens(usage: Option<&Value>) -> Value {
     Value::Object(out)
 }
 
+/// Node 消息 `anchor` 里发起它的命令 id 的键（写在这里，冷读的效果记录在 node-store 读它，session-lifecycle.md §10.3）。
+pub const SOURCE_COMMAND_ID: &str = "sourceCommandId";
+
 /// Node `buildProjectionAnchor`。
 pub fn anchor(turn: Option<&str>, origin: Option<&str>, command: Option<&str>) -> Option<Value> {
     if turn.is_none() && origin.is_none() && command.is_none() {
@@ -59,7 +62,7 @@ pub fn anchor(turn: Option<&str>, origin: Option<&str>, command: Option<&str>) -
         out.insert("origin".into(), origin.into());
     }
     if let Some(command) = command.filter(|c| !c.is_empty()) {
-        out.insert("sourceCommandId".into(), command.into());
+        out.insert(SOURCE_COMMAND_ID.into(), command.into());
     }
     Some(Value::Object(out))
 }

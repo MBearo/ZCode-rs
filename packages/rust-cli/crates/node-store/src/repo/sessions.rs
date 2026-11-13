@@ -3,200 +3,190 @@
 //!
 //! 与复制来源的差异：只保留本 crate 用到的列与操作；`createSession` 的 insert 列与 Node 当前
 //! 源码一致（不再列出 `time_archived`）。
-use rusqlite::{Connection, OptionalExtension, Row, params, types::Value as Sql};
+use crate::{entities::session, orm::Db};
+use rusqlite::Connection;
 use rust_cli_base::js::json::encode;
-use serde_json::Value;
+use sea_orm::sea_query::{Expr, ExprTrait, Func, OnConflict};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set};
 
 /// 存储形态的 Node `SessionInfo`（本 crate 读取的列）。
-#[derive(Clone, Debug, PartialEq)]
-pub struct SessionRow {
-    pub id: String,
-    pub workspace_id: Option<String>,
-    pub parent_id: Option<String>,
-    pub trace_id: Option<String>,
-    pub task_type: String,
-    pub directory: String,
-    pub title: String,
-    pub revert: Option<Value>,
-    pub permission: Option<Value>,
-    pub time_created: i64,
-    pub time_updated: i64,
-    pub time_deleted: Option<i64>,
-}
+pub use rust_cli_node_records::rows::{Create, LISTED_TASK_TYPES, SessionRow, Update};
 
-/// Node `CreateSessionInput`（本 crate 写入的成员）。
-#[derive(Clone, Debug, Default)]
-pub struct Create {
-    pub id: String,
-    pub project_id: String,
-    pub workspace_id: Option<String>,
-    pub parent_id: Option<String>,
-    pub trace_id: Option<String>,
-    pub task_type: Option<String>,
-    pub slug: String,
-    pub directory: String,
-    pub path: Option<String>,
-    pub title: String,
-    pub title_source: Option<String>,
-    pub version: String,
-    pub permission: Option<Value>,
-    pub time_created: Option<i64>,
-}
-
-/// Node `UpdateSessionInput`（本 crate 写入的成员）。
-#[derive(Clone, Debug, Default)]
-pub struct Update {
-    pub id: String,
-    pub title: Option<String>,
-    pub expected_title_sources: Vec<String>,
-    pub title_source: Option<String>,
-    /// 生成标题时的首条输入（Node `titleMessageID`）。
-    pub title_message_id: Option<String>,
-    pub revert: Option<Value>,
-    pub permission: Option<Value>,
-    /// Node `lastOutcome`：completed / interrupted / error。
-    pub last_outcome: Option<String>,
-    pub time_updated: Option<i64>,
-}
-
-fn json_column(row: &Row, name: &str) -> rusqlite::Result<Option<Value>> {
-    let text: Option<String> = row.get(name)?;
-    text.map(|t| {
-        serde_json::from_str(&t).map_err(|e| {
-            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
-        })
-    })
-    .transpose()
-}
-
-/// Node `decodeSessionRow`：未知的 task type 回退到 `interactive`。
-fn decode(row: &Row) -> rusqlite::Result<SessionRow> {
-    let nonempty = |v: Option<String>| v.filter(|s| !s.is_empty());
-    let task_type: Option<String> = row.get("task_type")?;
+fn decode(row: session::Model) -> anyhow::Result<SessionRow> {
+    let nonempty = |value: Option<String>| value.filter(|text| !text.is_empty());
     Ok(SessionRow {
-        id: row.get("id")?,
-        workspace_id: nonempty(row.get("workspace_id")?),
-        parent_id: nonempty(row.get("parent_id")?),
-        trace_id: nonempty(row.get("trace_id")?),
-        task_type: task_type
-            .filter(|t| super::codecs::TASK_TYPES.contains(&t.as_str()))
-            .unwrap_or_else(|| "interactive".into()),
-        directory: row.get("directory")?,
-        title: row.get("title")?,
-        revert: json_column(row, "revert")?,
-        permission: json_column(row, "permission")?,
-        time_created: row.get("time_created")?,
-        time_updated: row.get("time_updated")?,
-        time_deleted: row.get("time_deleted")?,
+        id: row.id,
+        workspace_id: nonempty(row.workspace_id),
+        parent_id: nonempty(row.parent_id),
+        trace_id: nonempty(row.trace_id),
+        task_type: if super::codecs::TASK_TYPES.contains(&row.task_type.as_str()) {
+            row.task_type
+        } else {
+            "interactive".into()
+        },
+        directory: row.directory,
+        title: row.title,
+        title_source: Some(row.title_source),
+        revert: row
+            .revert
+            .map(|text| serde_json::from_str(&text))
+            .transpose()?,
+        permission: row
+            .permission
+            .map(|text| serde_json::from_str(&text))
+            .transpose()?,
+        last_outcome: row.last_outcome,
+        time_created: row.time_created,
+        time_updated: row.time_updated,
+        time_deleted: row.time_deleted,
     })
 }
-
-pub fn get(conn: &Connection, id: &str) -> rusqlite::Result<Option<SessionRow>> {
-    conn.prepare_cached("select * from session where id = ?")?
-        .query_row([id], decode)
-        .optional()
+pub fn get(conn: &Connection, id: &str) -> anyhow::Result<Option<SessionRow>> {
+    session::Entity::find_by_id(id)
+        .one(&Db(conn))?
+        .map(decode)
+        .transpose()
 }
 
 /// Node `createSession`（upsert，保留首次的 trace 与 time_created）。
-pub fn create(conn: &Connection, input: &Create, now: i64) -> rusqlite::Result<()> {
+pub fn create(conn: &Connection, input: &Create, now: i64) -> anyhow::Result<()> {
     let created = input.time_created.unwrap_or(now);
-    let updated = created;
-    let titled = input.title_source.as_deref().is_some_and(|s| !s.is_empty());
-    conn.prepare_cached(
-        "insert into session (
-        id, project_id, workspace_id, parent_id, trace_id, task_type, slug, directory, path,
-        title, title_source, title_message_id, version,
-        share_url, summary_additions, summary_deletions, summary_files, summary_diffs,
-        revert, permission, time_created, time_updated, time_title_updated,
-        time_compacting
-      ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, null, null, null, null, null, ?, ?, ?, ?, null)
-      on conflict(id) do update set
-        project_id = excluded.project_id,
-        workspace_id = excluded.workspace_id,
-        parent_id = excluded.parent_id,
-        trace_id = coalesce(session.trace_id, excluded.trace_id),
-        task_type = excluded.task_type,
-        slug = excluded.slug,
-        directory = excluded.directory,
-        path = excluded.path,
-        title = excluded.title,
-        title_source = excluded.title_source,
-        title_message_id = excluded.title_message_id,
-        version = excluded.version,
-        share_url = excluded.share_url,
-        permission = coalesce(excluded.permission, session.permission),
-        time_title_updated = excluded.time_title_updated,
-        time_updated = excluded.time_updated",
-    )?
-    .execute(params![
-        input.id,
-        input.project_id,
-        input.workspace_id,
-        input.parent_id,
-        input.trace_id,
-        input.task_type.as_deref().unwrap_or("interactive"),
-        input.slug,
-        input.directory,
-        input.path,
-        input.title,
-        input.title_source.as_deref().unwrap_or("first_input"),
-        Option::<String>::None,
-        input.version,
-        Option::<String>::None,
-        input.permission.as_ref().and_then(encode),
-        created,
-        updated,
-        titled.then_some(updated),
-    ])?;
+    let titled = input
+        .title_source
+        .as_deref()
+        .is_some_and(|source| !source.is_empty());
+    session::Entity::insert(session::ActiveModel {
+        id: Set(input.id.clone()),
+        project_id: Set(input.project_id.clone()),
+        workspace_id: Set(input.workspace_id.clone()),
+        parent_id: Set(input.parent_id.clone()),
+        trace_id: Set(input.trace_id.clone()),
+        task_type: Set(input
+            .task_type
+            .clone()
+            .unwrap_or_else(|| "interactive".into())),
+        slug: Set(input.slug.clone()),
+        directory: Set(input.directory.clone()),
+        path: Set(input.path.clone()),
+        title: Set(input.title.clone()),
+        title_source: Set(input
+            .title_source
+            .clone()
+            .unwrap_or_else(|| "first_input".into())),
+        title_message_id: Set(None),
+        version: Set(input.version.clone()),
+        share_url: Set(None),
+        permission: Set(input.permission.as_ref().and_then(encode)),
+        time_created: Set(created),
+        time_updated: Set(created),
+        time_title_updated: Set(titled.then_some(created)),
+        ..Default::default()
+    })
+    .on_conflict(
+        OnConflict::column(session::Column::Id)
+            .update_columns([
+                session::Column::ProjectId,
+                session::Column::WorkspaceId,
+                session::Column::ParentId,
+                session::Column::TaskType,
+                session::Column::Slug,
+                session::Column::Directory,
+                session::Column::Path,
+                session::Column::Title,
+                session::Column::TitleSource,
+                session::Column::TitleMessageId,
+                session::Column::Version,
+                session::Column::ShareUrl,
+                session::Column::TimeTitleUpdated,
+                session::Column::TimeUpdated,
+            ])
+            .value(
+                session::Column::TraceId,
+                Expr::expr(Func::coalesce([
+                    Expr::col((session::Entity, session::Column::TraceId)),
+                    Expr::col((
+                        sea_orm::sea_query::Alias::new("excluded"),
+                        session::Column::TraceId,
+                    )),
+                ])),
+            )
+            .value(
+                session::Column::Permission,
+                Expr::expr(Func::coalesce([
+                    Expr::col((
+                        sea_orm::sea_query::Alias::new("excluded"),
+                        session::Column::Permission,
+                    )),
+                    Expr::col((session::Entity, session::Column::Permission)),
+                ])),
+            )
+            .to_owned(),
+    )
+    .exec(&Db(conn))?;
     Ok(())
 }
 
 /// Node `updateSession`：只更新本次输入拥有的列；标题编辑不推进活动时间。给出
 /// `expected_title_sources` 时按当前标题来源做 CAS。返回改动的行数。
-pub fn update(conn: &Connection, input: &Update, now: i64) -> rusqlite::Result<usize> {
-    let mut fields = Vec::<String>::new();
-    let mut values = Vec::<Sql>::new();
-    let mut set = |name: &str, value: Option<Sql>| {
+pub fn update(conn: &Connection, input: &Update, now: i64) -> anyhow::Result<usize> {
+    let mut query = session::Entity::update_many().filter(session::Column::Id.eq(&input.id));
+    let mut changed = false;
+    for (column, value) in [
+        (session::Column::Title, &input.title),
+        (session::Column::TitleSource, &input.title_source),
+        (session::Column::TitleMessageId, &input.title_message_id),
+        (session::Column::LastOutcome, &input.last_outcome),
+    ] {
         if let Some(value) = value {
-            fields.push(format!("{name} = ?"));
-            values.push(value);
+            query = query.col_expr(column, Expr::val(value.clone()));
+            changed = true;
         }
-    };
-    let json = |v: &Value| encode(v).map_or(Sql::Null, Sql::Text);
-    set("title", input.title.clone().map(Sql::Text));
-    set("title_source", input.title_source.clone().map(Sql::Text));
-    set(
-        "title_message_id",
-        input.title_message_id.clone().map(Sql::Text),
-    );
-    set("last_outcome", input.last_outcome.clone().map(Sql::Text));
-    set("revert", input.revert.as_ref().map(json));
-    set("permission", input.permission.as_ref().map(json));
+    }
+    for (column, value) in [
+        (session::Column::Revert, &input.revert),
+        (session::Column::Permission, &input.permission),
+    ] {
+        if let Some(value) = value {
+            query = query.col_expr(column, Expr::val(encode(value)));
+            changed = true;
+        }
+    }
     if input.title.is_some() || input.title_source.is_some() {
-        set("time_title_updated", Some(now.into()));
+        query = query.col_expr(session::Column::TimeTitleUpdated, Expr::val(now));
     }
     if let Some(at) = input.time_updated {
-        fields.push("time_updated = max(time_updated, ?)".into());
-        values.push(at.into());
+        query = query.col_expr(
+            session::Column::TimeUpdated,
+            Expr::expr(
+                Func::cust(sea_orm::sea_query::Alias::new("max"))
+                    .args([Expr::col(session::Column::TimeUpdated), Expr::val(at)]),
+            ),
+        );
+        changed = true;
     }
-    if fields.is_empty() {
+    if !changed {
         return Ok(0);
     }
-    values.push(input.id.clone().into());
-    let guard = if input.title.is_some() && !input.expected_title_sources.is_empty() {
-        values.extend(input.expected_title_sources.iter().cloned().map(Sql::Text));
-        format!(
-            " and coalesce(title_source, 'first_input') in ({})",
-            vec!["?"; input.expected_title_sources.len()].join(",")
-        )
-    } else {
-        String::new()
-    };
-    conn.prepare_cached(&format!(
-        "update session set {} where id=?{guard}",
-        fields.join(",")
-    ))?
-    .execute(rusqlite::params_from_iter(values))
+    if input.title.is_some() && !input.expected_title_sources.is_empty() {
+        query = query.filter(
+            Expr::expr(Func::coalesce([
+                Expr::col(session::Column::TitleSource),
+                Expr::val("first_input"),
+            ]))
+            .is_in(input.expected_title_sources.clone()),
+        );
+    }
+    Ok(query.exec(&Db(conn))?.rows_affected as usize)
+}
+
+/// 有删除凭据（永久删除中或删完）的会话不列（Node `listSessions` 的同一条件，docs/specs/rust-cli/node-store.md §5.3）。
+const NOT_PURGED: &str = "not exists(select 1 from session_purge where session_id = session.id)";
+
+/// 列表会话（本机、[`LISTED_TASK_TYPES`]；不含“没删除”）：`query` 与 `recent` 共用一份。
+fn listed() -> sea_orm::Condition {
+    sea_orm::Condition::all()
+        .add(session::Column::WorkspaceId.is_null())
+        .add(session::Column::TaskType.is_in(LISTED_TASK_TYPES))
 }
 
 /// `/resume` 与 `-c` 的会话列表：本目录的顶层会话加 fork 出的会话（`task_type = 'fork'`），排序同
@@ -210,26 +200,24 @@ pub fn list(
     conn: &Connection,
     directory: &str,
     limit: Option<i64>,
-) -> rusqlite::Result<Vec<SessionRow>> {
-    let mut clauses: Vec<&str> = vec!["time_deleted is null"];
-    let mut values: Vec<Sql> = vec![];
+) -> anyhow::Result<Vec<SessionRow>> {
+    let mut query = session::Entity::find()
+        .filter(session::Column::TimeDeleted.is_null())
+        .filter(Expr::cust(NOT_PURGED))
+        .filter(
+            sea_orm::Condition::any()
+                .add(session::Column::ParentId.is_null())
+                .add(session::Column::TaskType.eq("fork")),
+        )
+        .order_by_desc(session::Column::TimeUpdated)
+        .order_by_desc(session::Column::Id);
     if !directory.is_empty() {
-        clauses.push("directory = ?");
-        values.push(Sql::Text(directory.to_owned()));
+        query = query.filter(session::Column::Directory.eq(directory));
     }
-    clauses.push("(parent_id is null or task_type = 'fork')");
-    let limit = limit.filter(|l| *l > 0);
-    if let Some(limit) = limit {
-        values.push(Sql::Integer(limit));
+    if let Some(limit) = limit.filter(|limit| *limit > 0) {
+        query = query.limit(limit as u64);
     }
-    let sql = format!(
-        "select * from session where {} order by time_updated desc, id desc{}",
-        clauses.join(" and "),
-        if limit.is_some() { " limit ?" } else { "" }
-    );
-    conn.prepare_cached(&sql)?
-        .query_map(rusqlite::params_from_iter(values), decode)?
-        .collect()
+    query.all(&Db(conn))?.into_iter().map(decode).collect()
 }
 
 /// ← 项目页与 `/resume` 页的会话（修复线 F29，docs/specs/rust-cli/node-store.md §5.1）：App 任务列表的口径
@@ -240,155 +228,80 @@ pub fn query(
     directory: Option<&str>,
     created: bool,
     limit: Option<i64>,
-) -> rusqlite::Result<Vec<SessionRow>> {
-    let mut clauses: Vec<&str> = vec![
-        "time_deleted is null",
-        "workspace_id is null",
-        "task_type in ('interactive', 'fork', 'workflow_parent')",
-    ];
-    let mut values: Vec<Sql> = vec![];
+) -> anyhow::Result<Vec<SessionRow>> {
+    let mut query = session::Entity::find()
+        .filter(session::Column::TimeDeleted.is_null())
+        .filter(listed())
+        .filter(Expr::cust(NOT_PURGED))
+        .order_by_desc(if created {
+            session::Column::TimeCreated
+        } else {
+            session::Column::TimeUpdated
+        })
+        .order_by_desc(session::Column::Id);
     if let Some(directory) = directory {
-        clauses.push("directory = ?");
-        values.push(Sql::Text(directory.to_owned()));
+        query = query.filter(session::Column::Directory.eq(directory));
     }
-    if let Some(limit) = limit {
-        values.push(Sql::Integer(limit));
+    if let Some(limit) = limit.filter(|limit| *limit >= 0) {
+        query = query.limit(limit as u64);
     }
-    let order = if created {
-        "time_created"
-    } else {
-        "time_updated"
-    };
-    let sql = format!(
-        "select * from session where {} order by {order} desc, id desc{}",
-        clauses.join(" and "),
-        if limit.is_some() { " limit ?" } else { "" }
-    );
-    conn.prepare_cached(&sql)?
-        .query_map(rusqlite::params_from_iter(values), decode)?
+    query.all(&Db(conn))?.into_iter().map(decode).collect()
+}
+
+/// 这些 id 的会话行（含软删除的；顺序不定，调用方按自己的顺序取）。
+pub fn by_ids(conn: &Connection, ids: &[&str]) -> anyhow::Result<Vec<SessionRow>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    session::Entity::find()
+        .filter(session::Column::Id.is_in(ids.iter().copied()))
+        .all(&Db(conn))?
+        .into_iter()
+        .map(decode)
+        .collect()
+}
+
+/// 这个目录最近活动的列表会话（[`listed`]，含软删除的），排序同 [`query`]（`time_updated desc, id desc`）。
+pub fn recent(conn: &Connection, directory: &str, limit: i64) -> anyhow::Result<Vec<SessionRow>> {
+    session::Entity::find()
+        .filter(listed())
+        .filter(Expr::cust(NOT_PURGED))
+        .filter(session::Column::Directory.eq(directory))
+        .order_by_desc(session::Column::TimeUpdated)
+        .order_by_desc(session::Column::Id)
+        .limit(u64::try_from(limit).unwrap_or(u64::MAX))
+        .all(&Db(conn))?
+        .into_iter()
+        .map(decode)
         .collect()
 }
 
 /// Node `softDeleteSession`：幂等，保留 message / part 与活动时间。
-pub fn soft_delete(conn: &Connection, id: &str, time_deleted: i64) -> rusqlite::Result<()> {
-    conn.prepare_cached(
-        "update session set time_deleted = coalesce(time_deleted, ?) where id = ?",
-    )?
-    .execute(params![time_deleted, id])?;
+pub fn soft_delete(conn: &Connection, id: &str, time_deleted: i64) -> anyhow::Result<()> {
+    session::Entity::update_many()
+        .filter(session::Column::Id.eq(id))
+        .col_expr(
+            session::Column::TimeDeleted,
+            Expr::expr(Func::coalesce([
+                Expr::col(session::Column::TimeDeleted),
+                Expr::val(time_deleted),
+            ])),
+        )
+        .exec(&Db(conn))?;
     Ok(())
 }
 
 /// Node `touchSession`。
-pub fn touch(conn: &Connection, id: &str, time_updated: i64) -> rusqlite::Result<()> {
-    conn.prepare_cached("update session set time_updated = max(time_updated, ?) where id = ?")?
-        .execute(params![time_updated, id])?;
-    Ok(())
-}
-
-/// 新会话行要从原会话行取的列（Node `buildForkedSessionInput`）。
-pub struct ForkParent {
-    pub project_id: String,
-    pub workspace_id: Option<String>,
-    pub trace_id: Option<String>,
-    pub slug: String,
-    pub directory: String,
-    pub path: Option<String>,
-    pub title: String,
-    pub version: String,
-    pub permission: Option<Value>,
-    pub revert: Option<Value>,
-}
-
-/// 分叉时新会话行要从原会话行取的列；原会话不在或已删时 None。
-pub fn fork_parent(conn: &Connection, id: &str) -> rusqlite::Result<Option<ForkParent>> {
-    let json = |text: Option<String>| text.and_then(|text| serde_json::from_str(&text).ok());
-    conn.query_row(
-        "select project_id, workspace_id, trace_id, slug, directory, path, title, version,
-           permission, revert
-         from session where id = ? and time_deleted is null",
-        [id],
-        |row| {
-            Ok(ForkParent {
-                project_id: row.get(0)?,
-                workspace_id: row.get::<_, Option<String>>(1)?.filter(|s| !s.is_empty()),
-                trace_id: row.get::<_, Option<String>>(2)?.filter(|s| !s.is_empty()),
-                slug: row.get(3)?,
-                directory: row.get(4)?,
-                path: row.get(5)?,
-                title: row.get(6)?,
-                version: row.get(7)?,
-                permission: json(row.get(8)?),
-                revert: json(row.get(9)?),
-            })
-        },
-    )
-    .optional()
-}
-
-/// 会话所属的项目（`session.project_id`）。
-pub fn project_id(conn: &Connection, id: &str) -> rusqlite::Result<String> {
-    conn.prepare_cached("select project_id from session where id = ?")?
-        .query_row(params![id], |row| row.get(0))
-}
-
-/// 会话的目标（Node `session_target`）：分叉时复制的列。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Target {
-    pub target_id: String,
-    pub objective: String,
-    pub summary_title: Option<String>,
-    pub status: String,
-    pub token_budget: Option<i64>,
-    pub tokens_used: i64,
-    pub time_used_seconds: i64,
-    pub time_created: i64,
-    pub time_updated: i64,
-}
-
-/// 这个会话的目标；没有时 None。
-pub fn target(conn: &Connection, session: &str) -> rusqlite::Result<Option<Target>> {
-    conn.query_row(
-        "select target_id, objective, summary_title, status, token_budget, tokens_used,
-               time_used_seconds, time_created, time_updated
-             from session_target where session_id = ?",
-        [session],
-        |row| {
-            Ok(Target {
-                target_id: row.get(0)?,
-                objective: row.get(1)?,
-                summary_title: row.get(2)?,
-                status: row.get(3)?,
-                token_budget: row.get(4)?,
-                tokens_used: row.get(5)?,
-                time_used_seconds: row.get(6)?,
-                time_created: row.get(7)?,
-                time_updated: row.get(8)?,
-            })
-        },
-    )
-    .optional()
-}
-
-/// Node `cloneSessionTargetForFork` 写的一行（没有正在跑的输入）。
-pub fn insert_target(conn: &Connection, session: &str, target: &Target) -> rusqlite::Result<()> {
-    conn.execute(
-        "insert into session_target (
-               session_id, target_id, objective, summary_title, status, token_budget, tokens_used,
-               time_used_seconds, active_input_id, active_run_started_at, active_run_last_seen_at,
-               time_created, time_updated
-             ) values (?, ?, ?, ?, ?, ?, ?, ?, null, null, null, ?, ?)",
-        params![
-            session,
-            target.target_id,
-            target.objective,
-            target.summary_title,
-            target.status,
-            target.token_budget,
-            target.tokens_used,
-            target.time_used_seconds,
-            target.time_created,
-            target.time_updated
-        ],
-    )?;
+pub fn touch(conn: &Connection, id: &str, time_updated: i64) -> anyhow::Result<()> {
+    session::Entity::update_many()
+        .filter(session::Column::Id.eq(id))
+        .col_expr(
+            session::Column::TimeUpdated,
+            Expr::expr(Func::cust(sea_orm::sea_query::Alias::new("max")).args([
+                Expr::col(session::Column::TimeUpdated),
+                Expr::val(time_updated),
+            ])),
+        )
+        .exec(&Db(conn))?;
     Ok(())
 }

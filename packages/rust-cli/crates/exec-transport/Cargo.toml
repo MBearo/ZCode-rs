@@ -18,6 +18,8 @@ async-trait.workspace = true
 bytes.workspace = true
 # stderr 的转发任务经 base 的 owned 启动（README §3.1）。
 rust-cli-base.workspace = true
+# WebSocket 传输经 net 拨号与收发（网络 IO 只在 net，F142）。
+rust-cli-net.workspace = true
 # stdio 传输的子进程经 proc 起（README §4）。
 rust-cli-proc.workspace = true
 thiserror.workspace = true

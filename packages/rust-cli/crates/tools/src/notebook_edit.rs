@@ -6,6 +6,7 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use async_trait::async_trait;
+use rust_cli_kernel_api::classifier::ClassifierInput;
 use rust_cli_kernel_api::env::{EnvError, EnvPath, ReadFile, WritePrecondition};
 use rust_cli_kernel_api::env_files::PutFile;
 use rust_cli_kernel_api::env_path;
@@ -73,6 +74,10 @@ fn new_cell_id(context: &ToolUseContext) -> String {
 
 #[async_trait]
 impl Tool for NotebookEditTool {
+    fn classifier_input(&self, input: &Value) -> ClassifierInput {
+        crate::classifier_input::notebook_edit(input)
+    }
+
     fn name(&self) -> &str {
         NAME
     }

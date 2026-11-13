@@ -1,5 +1,5 @@
-//! `/usage all` 打开的「This computer」页（docs/specs/rust-cli/usage.md §5；tui-kit.md §4.3）：会话的 API 时长、内核的
-//! 本机活动统计（热力图、范围内的合计），←→ 换范围，esc 回到用量卡；深浅主题。以前是旧界面的 Usage 与 Stats 两个标签页。
+//! `/stats` 打开的设置的 Stats 段（docs/specs/rust-cli/tui-panels.md §4.6、usage.md §5）：内核的本机活动统计（热力图、两列的数）
+//! 与会话的 API 时长，⇥ 换范围，esc 关上设置；深浅主题。以前是 `/usage all` 的「This computer」页。
 use crossterm::event::KeyCode;
 use rust_cli_base::models::{GLM_4_6, GLM_5_3};
 use rust_cli_kernel_api::metering::{ActivityDay, ActivityRange, ActivityStats, ModelTokens};
@@ -62,55 +62,58 @@ fn setup(lang: &'static str, background: (u8, u8, u8)) -> Setup {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn this_computer_shows_the_session_the_heat_map_and_cycles_ranges() {
+async fn stats_shows_the_heat_map_the_figures_and_cycles_ranges() {
     let model = GatedModel::scripted(Vec::new());
     with_ui(
         model.clone(),
         setup("en_US.UTF-8", (0, 0, 0)),
         |mut ui| async move {
             ui.wait_for("Ask before changes").await;
-            ui.submit("/usage all");
-            let page = ui.wait_for("Usage  ›  This computer").await;
-            assert!(page.contains("This session"), "{page}");
-            assert!(page.contains("API time"), "{page}");
-            // Puffin 的热力图（kit `heat_rows`）：段标题、半块的格子。
+            ui.submit("/stats");
+            let page = ui
+                .wait("the figures", |s| {
+                    s.contains("Settings  ›  Stats") && s.contains("Favorite model")
+                })
+                .await;
+            // Puffin 的热力图（kit `heat_rows`）：段标题、半块的格子与图例。
             assert!(page.contains("Messages, last 52 weeks"), "{page}");
             assert!(page.contains("5 total"), "{page}");
             assert!(page.contains("\u{2580}"), "{page}");
+            assert!(page.contains("Less ■ ■ ■ ■ More"), "{page}");
             assert!(
-                page.contains("On this computer   All time  7 days  30 days"),
+                page.contains("All time  ·  Last 7 days  ·  Last 30 days"),
                 "{page}"
             );
-            assert!(page.contains("3 sessions"), "{page}");
-            assert!(page.contains(GLM_5_3), "{page}");
-            assert!(page.contains("1m session"), "{page}");
-            // 页的键在槽里（Puffin 的页）。
-            assert!(page.contains("←→ range"), "{page}");
-            // →：Last 7 days 由内核查（MemoryStore 的预设）。
-            ui.key(KeyCode::Right);
-            ui.wait_for("7 sessions").await;
-            // →：Last 30 days 没有预设，内核给出空的统计。
-            ui.key(KeyCode::Right);
+            assert!(
+                page.contains(&format!("Favorite model   {GLM_5_3}")),
+                "{page}"
+            );
+            assert!(page.contains("Sessions         3"), "{page}");
+            assert!(page.contains("This session"), "{page}");
+            assert!(page.contains("API time"), "{page}");
+            // 这一页的键在状态栏右边（设置页）。
+            assert!(page.contains("⇥ range"), "{page}");
+            // ⇥：Last 7 days 由内核查（MemoryStore 的预设）。
+            ui.key(KeyCode::Tab);
+            ui.wait_for("Sessions         7").await;
+            // ⇥：Last 30 days 没有预设，内核给出空的统计。
+            ui.key(KeyCode::Tab);
             ui.wait("the empty range", |s| {
-                s.contains("No activity yet.") && !s.contains("7 sessions")
+                s.contains("No activity yet.") && !s.contains("Sessions         7")
             })
             .await;
-            ui.key(KeyCode::Right);
-            ui.wait_for("3 sessions").await;
-            // esc 回到用量卡（测试没有用量的来源：卡说读不到），再 esc 关上。
+            ui.key(KeyCode::Tab);
+            ui.wait_for("Sessions         3").await;
+            // esc 关上设置。
             ui.key(KeyCode::Esc);
-            ui.wait_for("Could not read your usage").await;
-            ui.key(KeyCode::Esc);
-            ui.wait("the card to close", |s| {
-                !s.contains("Could not read your usage")
-            })
-            .await;
+            ui.wait("the settings to close", |s| !s.contains("Settings  ›"))
+                .await;
         },
     )
     .await;
     assert!(
         model.requests().is_empty(),
-        "/usage all never reaches the model"
+        "/stats never reaches the model"
     );
 }
 
@@ -123,8 +126,8 @@ async fn light_backgrounds_choose_the_range_in_the_light_brand() {
         model,
         setup("en_US.UTF-8", (255, 255, 255)),
         |mut ui| async move {
-            ui.submit("/usage all");
-            ui.wait_for("On this computer").await;
+            ui.submit("/stats");
+            ui.wait_for("Last 30 days").await;
             *seen.lock().unwrap() = ui.shot.lock().unwrap().clone();
         },
     )
@@ -146,9 +149,9 @@ async fn light_backgrounds_choose_the_range_in_the_light_brand() {
             let text: String = (area.left()..area.right())
                 .map(|x| buffer[(x, y)].symbol().to_owned())
                 .collect();
-            text.contains("On this computer")
+            text.contains("Last 30 days")
         })
-        .expect("the totals heading");
+        .expect("the ranges");
     let text: Vec<String> = (area.left()..area.right())
         .map(|x| buffer[(x, row)].symbol().to_owned())
         .collect();
@@ -167,9 +170,9 @@ async fn an_empty_library_says_there_is_no_activity_yet() {
         ..Setup::default()
     };
     with_ui(model, setup, |mut ui| async move {
-        ui.submit("/usage all");
+        ui.submit("/stats");
         ui.wait("both empty sections", |s| {
-            s.contains("On this computer") && s.matches("No activity yet.").count() == 2
+            s.contains("Settings  ›  Stats") && s.matches("No activity yet.").count() == 2
         })
         .await;
     })

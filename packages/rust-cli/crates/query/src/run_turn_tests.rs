@@ -93,10 +93,11 @@ impl Compactor for Watching {
         Ok(AutoCompactOutcome::NotNeeded)
     }
 
-    async fn compact(
+    async fn compact_metered(
         &self,
         _request: CompactRequest,
         _cancel: CancellationToken,
+        _meter: &dyn rust_cli_kernel_api::compaction::CompactMeter,
     ) -> Result<CompactResult, OrchestrationError> {
         Err(OrchestrationError::Unsupported {
             what: "not used".to_owned(),

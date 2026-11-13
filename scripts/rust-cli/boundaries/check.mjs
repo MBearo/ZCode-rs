@@ -463,6 +463,13 @@ export function checkGraph(policy, packages, internal, isInside) {
             `${manifest}: only ${policy.THIRD_PARTY_OWNERS[name].join(", ")} may depend on ${name} (IO library)`,
           );
         }
+      } else if (name in policy.OWN_TASK_LIBRARIES) {
+        if (product) (owners[name] ??= new Set()).add(crate);
+        if (product && !policy.OWN_TASK_LIBRARIES[name].includes(crate)) {
+          failures.push(
+            `${manifest}: only ${policy.OWN_TASK_LIBRARIES[name].join(", ")} may depend on ${name} (spawns its own tasks outside TaskScope)`,
+          );
+        }
       } else if (policy.TEST_ONLY.includes(name)) {
         if (product) failures.push(`${manifest}: ${name} may only be a dev-dependency`);
       } else if (!policy.PURE.includes(name)) {
@@ -485,6 +492,11 @@ export function checkGraph(policy, packages, internal, isInside) {
   for (const [name, expected] of Object.entries(policy.THIRD_PARTY_OWNERS)) {
     for (const dead of expected.filter((crate) => !owners[name]?.has(crate))) {
       failures.push(`THIRD_PARTY_OWNERS.${name}: ${dead} does not depend on it (dead entry)`);
+    }
+  }
+  for (const [name, expected] of Object.entries(policy.OWN_TASK_LIBRARIES)) {
+    for (const dead of expected.filter((crate) => !owners[name]?.has(crate))) {
+      failures.push(`OWN_TASK_LIBRARIES.${name}: ${dead} does not depend on it (dead entry)`);
     }
   }
   for (const name of [...policy.PURE, ...policy.TEST_ONLY]) {

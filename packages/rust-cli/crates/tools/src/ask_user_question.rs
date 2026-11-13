@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use async_trait::async_trait;
+use rust_cli_kernel_api::classifier::ClassifierInput;
 use rust_cli_kernel_api::orchestration::{InteractionRequest, QuestionAnnotation, QuestionAnswer};
 use rust_cli_kernel_api::permission::{PermissionDecision, PermissionMode};
 use rust_cli_kernel_api::tool::{
@@ -277,6 +278,10 @@ pub(crate) fn result_text(input: &Value, given: &Answers<'_>) -> String {
 
 #[async_trait]
 impl Tool for AskUserQuestionTool {
+    fn classifier_input(&self, input: &Value) -> ClassifierInput {
+        crate::classifier_input::ask_user_question(input)
+    }
+
     fn name(&self) -> &str {
         NAME
     }
@@ -330,6 +335,7 @@ impl Tool for AskUserQuestionTool {
         let request = InteractionRequest::Question {
             tool_use: context.tool_use.clone(),
             questions: input.get("questions").cloned().unwrap_or(Value::Null),
+            asked_by: None,
         };
         let Ok(answer) = crate::asking::ask::<QuestionAnswer>(&context, request).await else {
             return Err(ToolError::Cancelled);

@@ -5,10 +5,12 @@
 //! 提交消息、改标题、决定流程，所以 hook 跑多久都不会挡住中断与 `view`。
 
 use rust_cli_kernel_api::hooks::{HookContext, HookEvent, HookEventName, HookOutcome};
-use rust_cli_kernel_api::ids::CommandId;
 // 权限询问多久没回答才发 Notification（6000 ms）：只定义在 kernel-api，TUI 的终端通知用同一个值（F58：
 // 以前这里与 tui 各写一份）。
 use rust_cli_kernel_api::interaction::NOTIFY_AFTER as PERMISSION_NOTIFY_DELAY;
+
+/// elicitation 等回答时的 Notification（ext.md §3.13.6）。
+const ELICITATION_WAITING: &str = "ZCode needs your input";
 use rust_cli_kernel_api::model::ModelSelection;
 use rust_cli_kernel_api::orchestration::InteractionRequest;
 use rust_cli_kernel_api::session_api::{
@@ -92,16 +94,15 @@ pub(crate) async fn session_end(
         meta,
         HookEventName::SessionEnd,
         payload,
-        HookContext::default(),
+        HookContext {
+            ..HookContext::default()
+        },
     );
     deps.hooks
         .run(event, CancellationToken::new())
         .await
         .notices
 }
-
-/// SessionStart 给的首条输入的命令 ID 前缀。
-pub(crate) const SESSION_START_INPUT: &str = "session-start-";
 
 impl Actor {
     /// actor 启动时：有 SessionStart hook 才进入"启动"后台工作（没有时不改变行为，无竞态）。
@@ -122,9 +123,17 @@ impl Actor {
         });
     }
 
-    /// SessionStart 的结果：一个事务提交 hook 消息，改标题，`initial_user_message` 排到队首（命令 ID 以
-    /// [`SESSION_START_INPUT`] 开头：回合结束后单独一个回合，不与排队输入成批，lane.rs）。
+    /// SessionStart 的结果：一个事务提交 hook 消息，改标题，`initial_user_message` 排到队首（回合结束后单独一个回合，
+    /// 不与排队输入成批，inbox.rs 的 `push_first`）。
     pub(crate) async fn finish_startup(&mut self, outcome: HookOutcome) {
+        // hook 行的事实（§10.51）：启动时不在回合里，先待挂
+        if !outcome.runs.is_empty() {
+            self.session_hooks_ran(rust_cli_kernel_api::hook_runs::HookInvocation {
+                event: HookEventName::SessionStart,
+                tool: None,
+                runs: outcome.runs.clone(),
+            });
+        }
         if !outcome.messages.is_empty() {
             match self.append(None, outcome.messages, Vec::new()).await {
                 Ok(appended) => self.after_commit(appended).await,
@@ -137,17 +146,12 @@ impl Actor {
             self.retitle(title).await;
         }
         if let Some(text) = outcome.initial_user_message {
-            let command = CommandId::new(format!(
-                "{SESSION_START_INPUT}{}",
-                self.deps.ids.operation()
-            ));
+            let command = self.deps.ids.command();
             // 排在最前（通道与队列的头部），回合结束后先开它。
-            self.inbox.push_first(QueuedInput {
-                command,
-                text,
-                delivery: Delivery::Queue,
-            });
+            self.inbox
+                .push_first(QueuedInput::new(command.clone(), text, Delivery::Queue));
             self.emit_queue();
+            self.input_fate(command, rust_cli_kernel_api::session_api::InputFate::Queued);
         }
         self.start_next().await;
     }
@@ -187,23 +191,43 @@ impl Actor {
         )
     }
 
-    /// 权限询问：6 s 内没有回答就发 Notification；回答或取消时（Pending 被丢弃）计时随之取消。
-    pub(crate) fn notify_permission(&self, request: &InteractionRequest) -> Option<DropGuard> {
-        let InteractionRequest::Permission { tool, .. } = request else {
-            return None;
+    /// 权限询问与 MCP 的 elicitation：6 s 内没有回答就发 Notification；回答或取消时（Pending 被丢弃）计时随之取消。elicitation 的
+    /// 种类与文字（`elicitation_dialog` / 网址模式 `elicitation_url_dialog`，docs/specs/rust-cli/ext.md §3.13.6）。
+    pub(crate) fn notify_waiting(&self, request: &InteractionRequest) -> Option<DropGuard> {
+        let (message, kind) = match request {
+            InteractionRequest::Permission { tool, .. } => (
+                format!("ZCode needs your permission to use {tool}"),
+                "permission_prompt",
+            ),
+            InteractionRequest::McpElicitation { elicitation, .. } => (
+                ELICITATION_WAITING.to_owned(),
+                match elicitation.kind {
+                    rust_cli_kernel_api::mcp_ask::ElicitationKind::Form { .. } => {
+                        "elicitation_dialog"
+                    }
+                    rust_cli_kernel_api::mcp_ask::ElicitationKind::Url { .. } => {
+                        "elicitation_url_dialog"
+                    }
+                },
+            ),
+            InteractionRequest::Question { .. }
+            | InteractionRequest::PlanApproval { .. }
+            | InteractionRequest::McpSampling { .. } => return None,
         };
         if !self.deps.hooks.has_hooks(HookEventName::Notification) {
             return None;
         }
         let payload = json!({
-            "message": format!("ZCode needs your permission to use {tool}"),
-            "notification_type": "permission_prompt",
+            "message": message,
+            "notification_type": kind,
         });
         let hook = event(
             &self.meta,
             HookEventName::Notification,
             payload,
-            HookContext::default(),
+            HookContext {
+                ..HookContext::default()
+            },
         );
         let hooks = self.deps.hooks.clone();
         let cancel = CancellationToken::new();

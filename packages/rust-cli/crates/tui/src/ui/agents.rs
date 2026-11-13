@@ -418,6 +418,9 @@ impl App {
                 self.open_find(true);
                 None
             }
+            // ⇧⇥ 切换主会话的模式，切到完全访问同样先弹确认框（tui-panels.md §1.7）。修改原因（用户决定 2026-11-12）：
+            // 以前查看时这个键不生效。
+            KeyCode::BackTab => self.switch_mode(super::compose::next_mode(self.view.mode())),
             // 中断与退出照常（审批、运行状态仍属于主会话）。
             KeyCode::Char('c' | 'd') if ctrl => self.compose_key(key, now),
             _ => None,

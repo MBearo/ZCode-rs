@@ -87,7 +87,12 @@ impl App {
     /// 在回答的请求整理成 kit 的形状。
     pub fn head_kit_ask(&self) -> Option<Ask> {
         let (id, request, ui) = self.head_ask()?;
-        Some(ask_of(&self.view, id, request, ui.seed.as_deref()))
+        Some(ask_of(
+            &self.view,
+            id,
+            request,
+            (ui.seed.as_deref(), self.lang),
+        ))
     }
 
     /// 输入框里有字，且不是“不再询问”的前缀：⏎ 是 Deny / Keep planning，回答的说明跟着变。
@@ -108,7 +113,7 @@ impl App {
             .view
             .pending_all()
             .iter()
-            .map(|(id, request)| ask_of(&self.view, id, request, None))
+            .map(|(id, request)| ask_of(&self.view, id, request, (None, self.lang)))
             .filter(|a| {
                 asks::is_permission(a) && a.origin.is_none() && a.tool_name == head.tool_name
             })
@@ -205,7 +210,12 @@ impl App {
         };
         let lang = self.lang;
         let pair = |k: &str, v: &'static str| (k.to_owned(), words::slot(lang, v).to_owned());
-        let stop = pair("esc", "stop");
+        // MCP 的 elicitation：esc 只取消这一问（interaction_keys.rs）
+        let stop = if self.head_elicitation().is_some() {
+            pair("esc", "cancel")
+        } else {
+            pair("esc", "stop")
+        };
         let up_to = |n: usize| {
             if n <= 1 {
                 "1".to_owned()
@@ -235,8 +245,10 @@ impl App {
         }
         if asks::is_question(&ask) {
             let pages = asks::pages_of(&ask);
+            // MCP 表单的文本、数字页没有回答可选（在输入框里打）
             let mut keys: Vec<(String, String)> = pages
                 .get(ui.page)
+                .filter(|p| !p.options.is_empty())
                 .map(|p| {
                     if p.multi {
                         pair("space", "tick")
@@ -249,8 +261,12 @@ impl App {
             keys.push(if pages.len() > 1 {
                 pair("←→", "page")
             } else {
-                stop
+                stop.clone()
             });
+            // MCP 的 elicitation 翻页时也说 esc 取消（提问翻页时照旧不说）
+            if pages.len() > 1 && self.head_elicitation().is_some() {
+                keys.push(stop);
+            }
             return keys;
         }
         let answers = self.answers_of(&ask);

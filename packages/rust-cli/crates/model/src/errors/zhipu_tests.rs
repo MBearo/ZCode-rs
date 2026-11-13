@@ -64,7 +64,8 @@ const TABLE: [(&str, Class); 43] = [
     ("2056", Class::QuotaExhausted),
     ("20097", Class::QuotaExhausted),
     ("1005", Class::QuotaExhausted),
-    ("1006", Class::AuthRejected),
+    // 登录失效单列（主会话审定 2026-11-06）：能续期时续期一次，不能续期时不重试；以前归“凭据被拒”，按 401 重试到上限。
+    ("1006", Class::LoginExpired),
     ("2007", Class::ServerError),
     ("3001", Class::InvalidRequest),
     ("3002", Class::RateLimited),
@@ -116,6 +117,56 @@ fn other_endpoints_do_not_read_the_codes() {
             message: "已达到套餐用量上限".to_owned()
         }
     );
+}
+
+/// 拒绝的事实（model.md §5.2「拒绝访问之后问来源」）：判出的分类之外，原样带上 HTTP 状态与读到的业务码；流里的错误没有状态。
+#[test]
+fn a_verdict_carries_the_status_and_the_business_code() {
+    let body = json!({"error": {"code": "1311", "message": "denied"}});
+    let got = response(
+        Vendor::Zhipu,
+        WireProtocol::OpenAiChatCompletions,
+        403,
+        &body,
+    );
+    assert_eq!(
+        (got.class, got.status, got.code.as_deref()),
+        (Class::AccessDenied, Some(403), Some("1311"))
+    );
+    let streamed = stream(&body);
+    assert_eq!(
+        (streamed.status, streamed.code.as_deref()),
+        (None, Some("1311"))
+    );
+}
+
+/// 空回复（provider-errors.md §3.7）：智谱的 OpenAI Chat 端点上、请求带着一次性校验时，空回复是校验失效（照 Node 把它映射成
+/// 3007 的拒绝访问）；没带校验、别的协议、别的厂商照旧是空回复（Q20：重试一次）。
+#[test]
+fn an_empty_reply_to_a_single_use_check_is_an_access_denial() {
+    use crate::errors::empty_reply;
+    let denied = empty_reply(
+        Vendor::Zhipu,
+        WireProtocol::OpenAiChatCompletions,
+        true,
+        Verdict::empty(),
+    );
+    assert_eq!(
+        (denied.class, denied.status, denied.code.as_deref()),
+        (Class::AccessDenied, Some(200), Some("3007"))
+    );
+    for (vendor, protocol, single_use) in [
+        (Vendor::Zhipu, WireProtocol::OpenAiChatCompletions, false),
+        (Vendor::Zhipu, WireProtocol::AnthropicMessages, true),
+        (Vendor::Generic, WireProtocol::OpenAiChatCompletions, true),
+    ] {
+        let kept = empty_reply(vendor, protocol, single_use, Verdict::empty());
+        assert_eq!(
+            kept,
+            Verdict::empty(),
+            "{vendor:?} {protocol:?} {single_use}"
+        );
+    }
 }
 
 /// 表外的码有 HTTP 状态时交给协议层；不是纯数字的码不算业务码。
@@ -189,6 +240,26 @@ fn stream_errors_follow_the_table() {
     let protocol =
         stream(&json!({"type": "error", "error": {"type": "overloaded_error", "message": "x"}}));
     assert_eq!(protocol.class, Class::Overloaded);
+}
+
+/// 码是 `network_error` / `network_error_retryable`（不分大小写）的错误体：网络失败，重试（照 Node）。以前智谱只认数字码，
+/// 响应头之前按 HTTP 状态归类，流里交给协议层。
+#[test]
+fn network_error_codes_are_network_failures() {
+    for code in ["network_error", "NETWORK_ERROR_RETRYABLE"] {
+        let body = json!({"error": {"code": code, "message": "reset"}});
+        let head = response(Vendor::Zhipu, WireProtocol::AnthropicMessages, 400, &body);
+        assert_eq!(head.class, Class::Network, "{code}");
+        assert!(matches!(head.error, ModelError::Network { .. }));
+        assert_eq!(stream(&body).class, Class::Network, "{code}");
+    }
+    let generic = response(
+        Vendor::Generic,
+        WireProtocol::AnthropicMessages,
+        400,
+        &json!({"error": {"code": "network_error", "message": "reset"}}),
+    );
+    assert_eq!(generic.class, Class::InvalidRequest);
 }
 
 /// 不带事件名的块：`success: false` 或表里的码是错误；带非错误码的普通块不是。

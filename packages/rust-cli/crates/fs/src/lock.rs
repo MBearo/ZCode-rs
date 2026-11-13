@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use reclaim::{InstanceObserver, Removal, is_owner_entry, list_dir, remove_abandoned};
+use tokio_util::sync::CancellationToken;
 
 /// 与 Node `ZCODE_FILE_LOCK_TIMEOUT_ERROR_CODE` 对应，出现在超时错误的文本开头。
 pub const FILE_LOCK_TIMEOUT_CODE: &str = rust_cli_base::names::env::ZCODE_FILE_LOCK_TIMEOUT;
@@ -41,6 +42,9 @@ pub struct LockOptions {
     pub ownerless_grace: Duration,
     /// 最长等待；到了就报超时。
     pub max_wait: Duration,
+    /// 等待中途放弃（插件管理的取消，plugin-store.md §4）：两次尝试之间看它，触发后报 `Interrupted`。只在两次尝试之间
+    /// 看，不丢掉正在建锁的 future：丢在建目录与写 owner 之间会留下一把属于本进程（活着）的锁，进程退出前没人能回收。
+    pub cancel: Option<CancellationToken>,
 }
 
 impl Default for LockOptions {
@@ -52,6 +56,7 @@ impl Default for LockOptions {
                 .collect(),
             ownerless_grace: DEFAULT_OWNERLESS_GRACE,
             max_wait: DEFAULT_MAX_WAIT,
+            cancel: None,
         }
     }
 }
@@ -119,6 +124,16 @@ fn timeout_error(lock_dir: &Path, waited: Duration) -> io::Error {
         format!(
             "{FILE_LOCK_TIMEOUT_CODE}: Timed out after {}ms waiting for the ZCode file lock: {}",
             waited.as_millis(),
+            lock_dir.display()
+        ),
+    )
+}
+
+fn cancelled(lock_dir: &Path) -> io::Error {
+    io::Error::new(
+        ErrorKind::Interrupted,
+        format!(
+            "stopped waiting for the ZCode file lock: {}",
             lock_dir.display()
         ),
     )
@@ -209,7 +224,14 @@ pub async fn acquire_file_lock(file: &Path, options: &LockOptions) -> io::Result
         if remaining.is_zero() {
             return Err(give_up(&lock_dir, elapsed, last_removal_error));
         }
-        tokio::time::sleep((*delay).min(remaining)).await;
+        let wait = tokio::time::sleep((*delay).min(remaining));
+        match &options.cancel {
+            Some(cancel) => tokio::select! {
+                () = wait => {}
+                () = cancel.cancelled() => return Err(cancelled(&lock_dir)),
+            },
+            None => wait.await,
+        }
     }
     Err(timeout_error(&lock_dir, started.elapsed()))
 }

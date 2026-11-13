@@ -13,7 +13,7 @@ use crate::clock::Ids;
 pub use crate::env_command::{
     BackgroundReason, CommandEvent, CommandKind, OutputStream, StartCommand,
 };
-use crate::ids::{EnvironmentId, Generation, OperationId, OwnerEpoch, RunId, SessionId};
+use crate::ids::{EnvironmentId, Generation, OperationId, RunId, SessionId};
 
 /// 执行环境里的路径。与本机存储路径（`rust_cli_paths::StoragePath`）是不同的类型。
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -65,13 +65,12 @@ pub enum Origin {
 pub struct OperationContext {
     pub environment: EnvironmentId,
     pub generation: Generation,
-    pub owner_epoch: OwnerEpoch,
     pub operation: OperationId,
     pub origin: Origin,
 }
 
 impl OperationContext {
-    /// 本机 owner（[`OwnerEpoch::LOCAL`]）的一次操作；换 owner 的一侧用结构更新填 `owner_epoch`。
+    /// 一次有副作用的操作的上下文。
     pub fn new(
         environment: EnvironmentId,
         generation: Generation,
@@ -81,16 +80,15 @@ impl OperationContext {
         Self {
             environment,
             generation,
-            owner_epoch: OwnerEpoch::LOCAL,
             operation,
             origin,
         }
     }
 }
 
-/// 本机 owner 的操作上下文的工厂（工作线 F134，modularity.md §7 F131-3，审查 C9）：执行环境的当前实例（generation）
-/// 与操作 ID 的来源在一起。端口结构（主循环、压缩、hooks、会话 actor、agents）只带它，不再各自带一个 `generation`、
-/// 各自拼五个字段。
+/// 操作上下文的工厂（工作线 F134，modularity.md §7 F131-3，审查 C9）：执行环境的当前实例（generation）、操作 ID 的来源
+/// 在一起。端口结构（主循环、压缩、hooks、会话 actor、agents）只带它，不再各自带一个 `generation`、
+/// 各自拼四个字段。
 #[derive(Clone)]
 pub struct Operations {
     generation: Generation,

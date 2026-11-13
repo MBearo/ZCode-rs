@@ -15,6 +15,8 @@ use rust_cli_kernel_api::permission::PermissionMode;
 use rust_cli_kernel_api::testing::{FixedClock, SequentialIds, UnusedEnvironment};
 
 use super::has_ultrathink;
+use rust_cli_kernel_api::session_prompt::{FrontendTraits, SessionPrompt};
+
 use crate::{ContextConfig, ContextPorts, PromptAssembler, Surface};
 
 const ULTRATHINK_TEXT: &str = "The user included the keyword \"ultrathink\", requesting deeper reasoning on this turn. Reason as thoroughly as the task warrants.";
@@ -42,9 +44,15 @@ impl ListingSource for Skills {
     }
 }
 
-fn request(source: QuerySource, tools: &[&str]) -> ContextRequest {
+/// `typed_mentions`：前端说输入是人类键入的（TUI、App；`-p` 不是，context.md §15.5）。
+fn request(source: QuerySource, tools: &[&str], typed_mentions: bool) -> ContextRequest {
+    let traits = FrontendTraits {
+        typed_mentions,
+        ..FrontendTraits::default()
+    };
     ContextRequest {
         tool_names: tools.iter().map(|name| (*name).to_owned()).collect(),
+        prompt: Arc::new(SessionPrompt::new(None, None, traits)),
         ..ContextRequest::new(
             SessionId::new("s"),
             WorkspaceRef {
@@ -58,7 +66,7 @@ fn request(source: QuerySource, tools: &[&str]) -> ContextRequest {
     }
 }
 
-fn assembler(surface: Surface) -> PromptAssembler {
+fn assembler() -> PromptAssembler {
     let env = Arc::new(UnusedEnvironment);
     PromptAssembler::new(
         ContextPorts {
@@ -70,7 +78,7 @@ fn assembler(surface: Surface) -> PromptAssembler {
             ids: Arc::new(SequentialIds::default()),
             listings: Arc::new(Skills),
         },
-        ContextConfig::new(surface),
+        ContextConfig::new(Surface::Print),
     )
 }
 
@@ -89,13 +97,13 @@ fn typed(text: &str) -> Vec<Message> {
 }
 
 async fn turn(
-    surface: Surface,
+    typed_mentions: bool,
     source: QuerySource,
     tools: &[&str],
     history: &[Message],
 ) -> Vec<(String, String)> {
-    assembler(surface)
-        .turn_attachments(request(source, tools), history)
+    assembler()
+        .turn_attachments(request(source, tools, typed_mentions), history)
         .await
         .unwrap()
         .into_iter()
@@ -110,7 +118,7 @@ fn sources(items: &[(String, String)]) -> Vec<&str> {
 #[tokio::test]
 async fn ultrathink_follows_the_model_identity() {
     let items = turn(
-        Surface::Print,
+        false,
         QuerySource::MainThread,
         &[],
         &typed("Please UltraThink before the checks."),
@@ -176,11 +184,11 @@ async fn ultrathink_is_only_for_the_input_step() {
             assistant: MessageId::new("a"),
         },
     }));
-    let items = turn(Surface::Print, QuerySource::MainThread, &[], &history).await;
+    let items = turn(false, QuerySource::MainThread, &[], &history).await;
     assert!(!sources(&items).contains(&"ultrathink_effort"));
     // 子代理不发。
     let items = turn(
-        Surface::Print,
+        false,
         QuerySource::Subagent("general-purpose".to_owned()),
         &[],
         &typed("ultrathink please"),
@@ -205,20 +213,14 @@ async fn a_user_invoked_skill_is_checked_by_its_body() {
             },
         ),
     ];
-    let items = turn(Surface::Print, QuerySource::MainThread, &[], &history).await;
+    let items = turn(false, QuerySource::MainThread, &[], &history).await;
     assert!(sources(&items).contains(&"ultrathink_effort"));
 }
 
 #[tokio::test]
-async fn typed_skill_names_come_first_in_the_terminal() {
+async fn typed_skill_names_come_first_when_the_input_is_typed() {
     let input = typed("Please run /greet for Ada and mention /helper too.");
-    let items = turn(
-        Surface::Interactive,
-        QuerySource::MainThread,
-        &["Skill"],
-        &input,
-    )
-    .await;
+    let items = turn(true, QuerySource::MainThread, &["Skill"], &input).await;
     assert_eq!(
         sources(&items)[..3],
         ["skill_mention", "skill_mention", "model"]
@@ -234,10 +236,10 @@ async fn typed_skill_names_come_first_in_the_terminal() {
 async fn skill_mentions_need_a_typed_input_and_the_skill_tool() {
     let input = typed("Please run /greet for Ada.");
     // `-p` 的输入不算人类键入；没有 Skill 工具；子代理；斜杠命令开的回合。
-    let print = turn(Surface::Print, QuerySource::MainThread, &["Skill"], &input).await;
-    let no_tool = turn(Surface::Interactive, QuerySource::MainThread, &[], &input).await;
+    let print = turn(false, QuerySource::MainThread, &["Skill"], &input).await;
+    let no_tool = turn(true, QuerySource::MainThread, &[], &input).await;
     let subagent = turn(
-        Surface::Interactive,
+        true,
         QuerySource::Subagent("general-purpose".to_owned()),
         &["Skill"],
         &input,
@@ -246,13 +248,7 @@ async fn skill_mentions_need_a_typed_input_and_the_skill_tool() {
     let command = typed(
         "<command-message>greet</command-message>\n<command-name>/greet</command-name>\n<command-args>/helper</command-args>",
     );
-    let command = turn(
-        Surface::Interactive,
-        QuerySource::MainThread,
-        &["Skill"],
-        &command,
-    )
-    .await;
+    let command = turn(true, QuerySource::MainThread, &["Skill"], &command).await;
     for items in [print, no_tool, subagent, command] {
         assert!(!sources(&items).contains(&"skill_mention"), "{items:?}");
     }

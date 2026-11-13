@@ -9,6 +9,7 @@
 //! 存成本工程的记录（Node / App 看不到，不会把远端文件的内容写到本机的同名路径）。
 
 use rust_cli_base::js::iso_timestamp;
+use rust_cli_base::line_diff::common_ends;
 use rust_cli_kernel_api::store::ArtifactPurpose;
 use rust_cli_kernel_api::tool::ToolUseContext;
 use serde_json::{Value, json};
@@ -89,13 +90,7 @@ pub(crate) async fn record(context: &ToolUseContext, change: Change<'_>) -> Opti
 pub(crate) fn structured_patch(before: &str, after: &str) -> (Vec<Value>, usize, usize) {
     let old: Vec<&str> = lines(before);
     let new: Vec<&str> = lines(after);
-    let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
-    let suffix = old[prefix..]
-        .iter()
-        .rev()
-        .zip(new[prefix..].iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
+    let (prefix, suffix) = common_ends(&old, &new);
     let removed = &old[prefix..old.len() - suffix];
     let added = &new[prefix..new.len() - suffix];
     if removed.is_empty() && added.is_empty() {

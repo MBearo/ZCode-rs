@@ -31,18 +31,21 @@ pub(super) async fn write(dir: &str) -> Result<()> {
     let agent = ids().subagent().0.to_string();
     let child = SessionId::new(format!("sess_subagent_{agent}"));
     store
-        .create(SessionMeta {
-            id: child.clone(),
-            kind: SessionKind::Subagent,
-            parent: Some(parent.clone()),
-            workspace: WorkspaceRef {
-                environment: EnvironmentId::new(LOCAL_ENVIRONMENT),
-                root: EnvPath::new(WORKSPACE),
+        .create(
+            SessionMeta {
+                id: child.clone(),
+                kind: SessionKind::Subagent,
+                parent: Some(parent.clone()),
+                workspace: WorkspaceRef {
+                    environment: EnvironmentId::new(LOCAL_ENVIRONMENT),
+                    root: EnvPath::new(WORKSPACE),
+                },
+                title: "Read the file".into(),
+                trace: TraceId::new(parent.as_str()),
+                created_at_ms: now_ms(),
             },
-            title: "Read the file".into(),
-            trace: TraceId::new(parent.as_str()),
-            created_at_ms: now_ms(),
-        })
+            crate::empty(),
+        )
         .await?;
     // agents 写的 directive：固定段落之后是 `Your directive: <prompt>`（这里只要形状，段落取短的一段）。
     let directive = "<fork-boilerplate>\nYou are a worker fork.\n</fork-boilerplate>\n\nYour directive: Read a.txt and report its first line.";

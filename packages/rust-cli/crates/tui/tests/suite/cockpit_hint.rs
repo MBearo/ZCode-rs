@@ -2,6 +2,7 @@
 //! `CockpitPort` 的替身。
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crossterm::event::KeyCode;
 use futures_util::FutureExt;
@@ -140,6 +141,10 @@ async fn the_slot_counts_news_from_the_watch_while_the_cockpit_is_closed() {
             .await;
             ui.key(KeyCode::Backspace);
             ui.wait_for("← ✗ 1 failed  ? keys").await;
+            // 刚用退格删空了草稿：第一下 ← 只提示，再按一下才打开（tui-cockpit.md §3.5）；两下之间要超过连发的 150 ms。
+            ui.key(KeyCode::Left);
+            ui.wait_for("again for the agent cockpit").await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
             // 页开着：变化给页；关上时再读一次。
             ui.key(KeyCode::Left);
             ui.wait_for("Agent cockpit").await;

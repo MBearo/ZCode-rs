@@ -1,3 +1,4 @@
+use rust_cli_kernel_api::admission::Refusal;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -21,6 +22,13 @@ pub(crate) struct Writing;
 
 #[async_trait]
 impl Tool for Writing {
+    fn classifier_input(
+        &self,
+        _input: &serde_json::Value,
+    ) -> rust_cli_kernel_api::classifier::ClassifierInput {
+        rust_cli_kernel_api::classifier::ClassifierInput::Skip
+    }
+
     fn name(&self) -> &str {
         "Write"
     }
@@ -60,7 +68,7 @@ impl Tool for Writing {
             .put_file(&context.workspace, context.operation.clone(), put)
             .await?;
         let artifact = json!({"files": [{"path": path, "existedBefore": before.is_some(),
-            "beforeContent": before, "afterContent": after, "structuredPatch": []}]});
+            "beforeContent": before, "afterContent": after, "structuredPatch": []}], "toolName": "Write"});
         let reference = context
             .artifacts
             .put(
@@ -212,7 +220,7 @@ async fn a_conflicting_file_rejects_the_whole_rewind() {
     };
     let ack = built.session.send(envelope("r1", command)).await;
     assert!(
-        matches!(&ack, Ack::Rejected { reason }
+        matches!(&ack, Ack::Rejected { refusal: Refusal::Unavailable, reason }
         if reason == "Cannot restore code: /work/a.txt was changed after ZCode edited it"),
         "{ack:?}"
     );
@@ -233,4 +241,41 @@ async fn a_conflicting_file_rejects_the_whole_rewind() {
         Some("edited by hand\n")
     );
     assert!(built.session.view().await.unwrap().messages.is_empty());
+}
+
+/// 代码回退之后（§10.54）：撤销过的回合进视图的 `reverted`（同一次提交之后发 `FilesRestored`），冷读同值；这个回合的 diff 照样给（同 v4）。
+#[tokio::test]
+async fn a_code_rewind_marks_the_turn_reverted_and_keeps_its_diff() {
+    use rust_cli_kernel_api::store::SessionStore;
+
+    let (built, _env, prompt) = wrote().await;
+    let turn = built.session.view().await.unwrap().turns[0].turn.clone();
+    let before = built.session.turn_file_diffs(&turn).await.unwrap();
+    assert!(!before[0].hunks.is_empty());
+    let mut events = built.session.subscribe(None);
+    let rewind = Command::Rewind {
+        target: prompt.clone(),
+        scope: RewindScope::Code,
+    };
+    assert!(matches!(
+        built.session.send(envelope("r1", rewind)).await,
+        Ack::Accepted { .. }
+    ));
+    let seen = until(&mut events, |e| {
+        matches!(e, KernelEvent::FilesRestored { .. })
+    })
+    .await;
+    assert!(
+        matches!(seen.last(), Some(KernelEvent::FilesRestored { prompts }) if *prompts == [prompt.clone()])
+    );
+    let view = built.session.view().await.unwrap();
+    assert_eq!(view.reverted, std::slice::from_ref(&prompt));
+    assert_eq!(built.session.turn_file_diffs(&turn).await.unwrap(), before);
+    let loaded = built
+        .store
+        .load(&crate::test_support::meta().id)
+        .await
+        .unwrap();
+    assert!(loaded.checkpoints.is_empty());
+    assert_eq!(crate::reverted_prompts(&loaded.reverted), [prompt]);
 }

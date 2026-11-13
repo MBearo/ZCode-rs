@@ -48,6 +48,7 @@ fn setup(model: Arc<ScriptedModel>) -> LocalKernel {
             search_tools: false,
             task_tools: None,
             limits: Default::default(),
+            additional_directories: Vec::new(),
         },
     )
 }
@@ -106,6 +107,9 @@ async fn a_session_with_usage_measures_messages_from_the_anchor() {
             selection: carded(),
             mode: PermissionMode::Default,
             plan: false,
+            persistence: rust_cli_kernel_api::session_api::Persistence::Immediate,
+            additional_directories: Vec::new(),
+            preferences: Default::default(),
         })
         .await
         .unwrap();
@@ -116,8 +120,9 @@ async fn a_session_with_usage_measures_messages_from_the_anchor() {
             id: CommandId::new("submit"),
             command: Command::Submit {
                 text: "hello".to_owned(),
-                attachments: Vec::new(),
+                extras: Default::default(),
                 delivery: Delivery::Queue,
+                target: None,
             },
         })
         .await;
@@ -167,4 +172,23 @@ async fn a_session_with_usage_measures_messages_from_the_anchor() {
         kinds.contains(&"Your messages") && kinds.contains(&"Replies"),
         "{kinds:?}"
     );
+}
+
+/// system 段按内核给新会话钉的输入算（context.md §15.3）：`--append-system-prompt` 算进 `System prompt`。以前 custom 与追加在
+/// 内核级的上下文配置里，搬进会话钉住的输入之后 `/context` 要从内核拿这一份。
+#[tokio::test]
+async fn the_appended_prompt_counts_in_the_system_prompt() {
+    use rust_cli_kernel_api::session_prompt::{FrontendTraits, SessionPrompt};
+    let plain = setup(counting(Vec::new()));
+    let appended = setup(counting(Vec::new())).with_prompt(SessionPrompt::new(
+        None,
+        Some("Always end your reply with the word DONE. ".repeat(50)),
+        FrontendTraits::default(),
+    ));
+    let tokens = |usage: &rust_cli_kernel_api::context_usage::ContextUsage| {
+        find(&usage.categories, "System prompt").unwrap().tokens
+    };
+    let without = tokens(&plain.context_usage(query(None)).await.unwrap());
+    let with = tokens(&appended.context_usage(query(None)).await.unwrap());
+    assert!(with > without, "{with} <= {without}");
 }

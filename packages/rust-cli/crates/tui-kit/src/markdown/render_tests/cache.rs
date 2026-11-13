@@ -7,14 +7,12 @@ use crate::app::element::{Element, Memo};
 use crate::app::layout::Layout;
 use crate::markdown::ast::Block;
 use crate::markdown::document::Document;
-use crate::markdown::render::{
-    AnswerRenderCache, SETTLED, Tail, answer, answer_cached, render_blocks,
-};
+use crate::markdown::render::{AnswerRenderCache, SETTLED, Tail, render_blocks};
 use crate::render::{Span, Style, StyledLine};
 use crate::theme::ease;
 use crate::theme::theme::Theme;
 
-use super::rich_theme;
+use super::{answer, answer_cached, rich_theme};
 
 const SOURCE: &str = concat!(
     "# Title\n\nfirst paragraph with some text\n\n- item one\n- item two\n\n",

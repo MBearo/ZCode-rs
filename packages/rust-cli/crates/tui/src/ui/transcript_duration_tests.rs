@@ -40,11 +40,19 @@ fn turn(app: &mut App, seq: &mut u64, id: &str, waiting_agents: u32) {
             KernelEvent::TurnStarted {
                 turn: turn.clone(),
                 command: None,
+                origin: rust_cli_kernel_api::session_api::TurnOrigin::Input,
+                started_at: 0,
+                works: Vec::new(),
             },
             KernelEvent::TurnFinished {
                 turn: turn.clone(),
                 outcome: TurnOutcome::Success,
                 usage: None,
+                time: rust_cli_kernel_api::session_api::TurnTime {
+                    ended_at: 0,
+                    active_ms: 0,
+                },
+                files: Vec::new(),
             },
             KernelEvent::TurnDuration(TurnDuration {
                 turn,

@@ -1,6 +1,7 @@
 //! 行内节点 → 带样式的段：强调、行内代码（`Whole`）、链接（下划线颜色与 OSC 8 目标）、图片，以及流式时还没显示的词尾。
 //! 移植自 packages/tui/tui/src/zcode/tui/markdown/render/MarkdownRender.scala（feat/tui a2bf878b34）。
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use crate::markdown::ast::Inline;
 use crate::render::{Decor, Span, Style, attr, width};
@@ -16,7 +17,7 @@ pub(super) struct Run {
 }
 
 impl Run {
-    fn new(text: impl Into<Cow<'static, str>>, style: Style) -> Run {
+    pub(super) fn new(text: impl Into<Cow<'static, str>>, style: Style) -> Run {
         Run {
             text: text.into(),
             style,
@@ -84,21 +85,29 @@ impl Md {
                     self.go(c, st, decor, linked, out);
                 }
                 Inline::Code(v) => {
-                    // 链接里的代码随链接（brand 与下划线，反引号也一样）；否则冷灰的代码夹在半色调的反引号里。
-                    // 放得下时整段不折行：断在中间会在行末留下一个孤零零的反引号。
+                    // 不写反引号（用户要求 2026-11-12：主流的 Markdown 渲染不显示它；以前照 Puffin 留着半色调的反引号）。
+                    // 链接里的代码随链接（brand 与下划线）；否则是主题的行内代码：青色的字与同色调的底（tui-kit.md §3.5）。
+                    // 放得下时整段不折行：一段代码断在两行读起来像两段。
                     let whole = style.with_attr(attr::WHOLE);
-                    if linked {
-                        out.push(Run::decorated(format!("`{v}`"), whole, decor));
+                    let ink = if linked {
+                        whole
                     } else {
-                        let tick = Run::decorated("`", whole.merge(self.theme.tick), decor);
-                        out.push(tick.clone());
-                        out.push(Run::decorated(
-                            v.clone(),
-                            whole.merge(self.theme.code_ink),
-                            decor,
-                        ));
-                        out.push(tick);
-                    }
+                        whole.merge(self.theme.code_ink)
+                    };
+                    out.push(Run::decorated(v.clone(), ink, decor));
+                }
+                // 行内公式：正文的墨；放得下一行时不在公式中间折行（同行内代码）。复制时换成原文（用户决定 2026-11-12，
+                // tui-kit.md §3.5「复制」）：段带着原文。
+                Inline::Math { text, source } => {
+                    let copied = Decor {
+                        copy: Some(Arc::from(source.as_str())),
+                        ..decor.clone()
+                    };
+                    out.push(Run::decorated(
+                        text.clone(),
+                        style.with_attr(attr::WHOLE),
+                        &copied,
+                    ));
                 }
                 Inline::Link { content, dest, .. } => {
                     let d = self.link_decor(dest);
@@ -138,6 +147,7 @@ impl Md {
         Decor {
             underline: self.link_underline,
             link: target,
+            copy: None,
         }
     }
 }

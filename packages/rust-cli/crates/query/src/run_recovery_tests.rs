@@ -389,3 +389,42 @@ async fn a_full_context_window_is_resumed() {
     assert_eq!(requests.len(), 2);
     assert_eq!(meta_sources(&messages), ["max_output_tokens_recovery"]);
 }
+
+/// 请求带“会话已经完成过回合”（provider-errors.md §5.3.2，主会话审定 2026-11-06）：按这次运行开始时的历史里有没有 assistant
+/// 消息；这次运行自己的回复（工具轮之后）不算。模型适配器据此决定套餐的准入繁忙能不能短等重试。
+#[tokio::test]
+async fn requests_say_whether_the_session_has_earlier_turns() {
+    use rust_cli_kernel_api::ids::MessageId;
+    use rust_cli_kernel_api::message::AssistantMessage;
+    let tool = || tool_use_response("toolu_1", "Read", &json!({"file_path": "/work/a.txt"}));
+    let (_, _, first_turn) = run(
+        vec![tool(), text_response(&["done"])],
+        QuerySource::MainThread,
+    )
+    .await;
+    assert_eq!(
+        first_turn
+            .iter()
+            .map(|request| request.options.prior_turns)
+            .collect::<Vec<_>>(),
+        [false, false]
+    );
+
+    let model = Arc::new(ScriptedModel::new(vec![text_response(&["again"])]));
+    let mut request = request("go");
+    request.messages.insert(
+        0,
+        Message::Assistant(AssistantMessage {
+            id: MessageId::new("msg_earlier"),
+            content: vec![ContentBlock::Text {
+                text: "earlier".to_owned(),
+            }],
+            model: "scripted".to_owned(),
+            stop_reason: Some(StopReason::EndTurn),
+            usage: None,
+        }),
+    );
+    let (scope, _sink) = scope(parts(model.clone(), Vec::new()), &request, Abort::new());
+    super::run(scope, request).await.unwrap();
+    assert!(model.requests()[0].options.prior_turns);
+}

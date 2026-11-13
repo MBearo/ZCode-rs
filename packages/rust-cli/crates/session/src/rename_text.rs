@@ -117,7 +117,7 @@ fn is_format(c: char) -> bool {
 }
 
 /// 起名请求（titles.md §8.4）：身份句与起名提示、一条 user，没有工具与 thinking；输出上限与 effort 按模型
-/// 卡片（与主循环相同；借卡片形状的 GLM 的上限按目录 `configured_output`，工作线 F121），structured output 用起名的
+/// 卡片（与主循环相同；没有卡片的模型的上限按目录 `configured_output`，MO-3），structured output 用起名的
 /// JSON schema。`session`：发请求的会话（工作线 F52：`metadata.user_id` 的 `session_id`，model.md §3.3）。
 pub(crate) fn request(
     selection: &ModelSelection,
@@ -142,6 +142,8 @@ pub(crate) fn request(
             session: session.clone(),
             run: None,
             agent: None,
+            // `/rename` 只在顶层会话里
+            root: None,
         },
     );
     // 修 bug（F23）：没有卡片的模型以前也写选择的档位（`card_effort` 的注释）。

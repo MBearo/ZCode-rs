@@ -24,7 +24,7 @@ pub(crate) enum Part {
     Text(String),
     /// `data:<media_type>;base64,<data>`。
     Image(String),
-    /// PDF 文档（Read 整读的 document 块，model.md §10.6）：`data:application/pdf;base64,<data>`。
+    /// PDF 文档（Read 整读的 document 块与用户附上的 PDF，model.md §10.6）：`data:application/pdf;base64,<data>`。
     File(String),
 }
 
@@ -106,7 +106,9 @@ pub(crate) fn items(
                         ContentBlock::RedactedThinking { .. }
                         | ContentBlock::ServerToolUse { .. }
                         | ContentBlock::WebSearchToolResult { .. } => {}
-                        ContentBlock::Image { .. } | ContentBlock::ToolResult { .. } => {
+                        ContentBlock::Image { .. }
+                        | ContentBlock::Document { .. }
+                        | ContentBlock::ToolResult { .. } => {
                             return Err(invalid(
                                 "assistant messages carry only text and tool calls",
                             ));
@@ -136,7 +138,9 @@ fn user(
     for block in blocks {
         match block {
             ContentBlock::Text { text } => parts.push(Part::Text(text)),
-            ContentBlock::Image { source } => parts.push(Part::Image(data_url(source)?)),
+            ContentBlock::Image { source, .. } => parts.push(Part::Image(data_url(source)?)),
+            // 用户附上的 PDF（model.md §10.6）：就在这条 user 消息的片段里。
+            ContentBlock::Document { source, .. } => parts.push(Part::File(data_url(source)?)),
             ContentBlock::ToolResult {
                 tool_use_id,
                 content,

@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use rust_cli_base::models::{DEEPSEEK_V4_PRO, GLM_5_3, HAIKU_3_5_DATED};
+use rust_cli_base::models::{DEEPSEEK_V4_PRO, GLM_5_3, HAIKU_3_5_DATED, OPUS_5_5};
 use rust_cli_kernel_api::abort::Abort;
 use rust_cli_kernel_api::model::{ModelRequest, ModelSelection};
 use rust_cli_kernel_api::provider::ModelCapabilities;
@@ -35,6 +35,13 @@ fn named(name: &'static str) -> Arc<dyn Tool> {
 
 #[async_trait]
 impl Tool for Named {
+    fn classifier_input(
+        &self,
+        _input: &serde_json::Value,
+    ) -> rust_cli_kernel_api::classifier::ClassifierInput {
+        rust_cli_kernel_api::classifier::ClassifierInput::Skip
+    }
+
     fn name(&self) -> &str {
         self.name
     }
@@ -119,26 +126,35 @@ fn deepseek() -> ModelSelection {
 }
 
 /// 修 bug：没有卡片的模型以前把选择的档位写进 `output_config.effort`（GLM-5.1 的 `"effort":"enabled"`）；
-/// 推理字段只由配置的 option map 写（同 Node）。工作线 F121：GLM 借 opus 的卡片形状，带卡片字段；目录的档位
-/// `enabled` 不是 effort，用卡片的缺省。
+/// 推理字段只由配置的 option map 写（同 Node）。MO-1（model-options.md §4.2）：GLM 没有自己的卡片，走配置路，同样不带卡片
+/// 字段——F121 时借 opus 的卡片带 adaptive thinking、`context_management` 与 effort（`enabled` 写成缺省 `medium`）。
+/// 有自己卡片的模型（卡片路）照旧带。
 #[tokio::test]
 async fn a_model_without_a_card_gets_no_card_fields() {
     let request = first_request(deepseek(), None).await;
-    assert_eq!(request.options.effort, None);
-    assert_eq!(request.thinking, None);
-    assert!(request.options.context_edits.is_empty());
     assert_eq!(request.max_tokens, 32_000);
-    // 借形状的 GLM 带卡片字段。
-    let request = first_request(glm(), None).await;
-    assert_eq!(request.options.effort.as_deref(), Some("medium"));
-    assert!(request.thinking.is_some());
-    assert_eq!(request.options.context_edits.len(), 1);
-    let chosen = ModelSelection {
-        reasoning: Some("high".to_owned()),
+    let enabled = ModelSelection {
+        reasoning: Some("enabled".to_owned()),
         ..glm()
     };
-    let request = first_request(chosen, None).await;
+    for selection in [deepseek(), glm(), enabled] {
+        let request = first_request(selection.clone(), None).await;
+        assert_eq!(request.options.effort, None, "{}", selection.model);
+        assert_eq!(request.thinking, None, "{}", selection.model);
+        assert!(
+            request.options.context_edits.is_empty(),
+            "{}",
+            selection.model
+        );
+    }
+    let carded = ModelSelection {
+        reasoning: Some("high".to_owned()),
+        ..ModelSelection::new("anthropic".to_owned(), OPUS_5_5.to_owned())
+    };
+    let request = first_request(carded, None).await;
     assert_eq!(request.options.effort.as_deref(), Some("high"));
+    assert!(request.thinking.is_some());
+    assert_eq!(request.options.context_edits.len(), 1);
 }
 
 fn names(request: &ModelRequest) -> Vec<&str> {
@@ -171,9 +187,10 @@ async fn web_search_follows_the_native_web_search_capability() {
     );
 }
 
-/// 网关上的有卡片形状的模型（用户报的场景：anthropic 协议的网关，后面是 Bedrock；GLM 借 opus 的形状，F121）。
+/// 网关上的有卡片的模型（用户报的场景：anthropic 协议的网关，后面是 Bedrock）。MO-1 起 GLM 没有卡片的请求参数，这里用
+/// 有自己卡片的模型（F121 到 MO-1 之间用借卡片的 GLM）。
 fn gateway_carded() -> ModelSelection {
-    ModelSelection::new("gateway".to_owned(), GLM_5_3.to_owned())
+    ModelSelection::new("gateway".to_owned(), OPUS_5_5.to_owned())
 }
 
 /// Read、ToolSearch 与一个延迟工具（TaskStop）。
@@ -262,6 +279,28 @@ async fn the_request_names_the_session_that_sends_it() {
     assert_eq!(request.options.agent, None);
 }
 
+/// 请求带上它属于的顶层会话（platform.md §5.3）：子代理的运行（`root` 是启动它的会话）带；
+/// 主线程不带（None 是 `session_id` 自己，同 `QueryRequest::root` 的约定）。经 Host 取账号凭据的来源按它找会话与工作区。
+#[tokio::test]
+async fn a_subagent_request_names_its_root_session() {
+    let main = first_request(glm(), None).await;
+    assert_eq!(main.options.root, None);
+    let model = Arc::new(ScriptedModel::new(vec![text_response(&["ok"])]));
+    let mut child = request("hi");
+    child.selection = glm();
+    child.root = Some(rust_cli_kernel_api::ids::SessionId::new("sess_root"));
+    let (scope, _sink) = scope(
+        parts(model.clone(), vec![named("Read")]),
+        &child,
+        Abort::new(),
+    );
+    super::run(scope, child).await.unwrap();
+    assert_eq!(
+        model.requests().remove(0).options.root,
+        Some(rust_cli_kernel_api::ids::SessionId::new("sess_root"))
+    );
+}
+
 /// 工作线 F89（tools-more.md §3.2.1）：`ENABLE_TOOL_SEARCH` 为关时这一步不开，全部内联、没有 ToolSearch。
 #[tokio::test]
 async fn the_off_setting_sends_every_tool_inline() {
@@ -291,4 +330,46 @@ async fn the_auto_setting_waits_for_enough_deferred_tools() {
     assert_eq!(names(&request), ["Read", "ToolSearch"]);
     let request = first_request_set(gateway_carded(), window(1000), search_tools(), auto).await;
     assert_eq!(names(&request), ["Read", "TaskStop"]);
+}
+
+/// 卡片模型的第一个请求的选择：`reasoning` 是会话选的档位，`levels` 是模型端口答的档位。
+async fn carded_request(reasoning: Option<&str>, levels: Option<&[&str]>) -> ModelSelection {
+    let levels = levels.map(|levels| levels.iter().map(|level| (*level).to_owned()).collect());
+    let model = Arc::new(ScriptedModel::new(vec![text_response(&["ok"])]).levels(levels));
+    let mut request = request("hi");
+    request.selection = ModelSelection {
+        reasoning: reasoning.map(str::to_owned),
+        ..ModelSelection::new("anthropic".to_owned(), OPUS_5_5.to_owned())
+    };
+    let (scope, _sink) = scope(
+        parts(model.clone(), vec![named("Read")]),
+        &request,
+        Abort::new(),
+    );
+    super::run(scope, request).await.unwrap();
+    model.requests().remove(0).selection
+}
+
+/// MO-2（model-options.md 待确认 6，D4）：卡片模型的选择没有档位（TUI 的 `auto`）时，请求的选择写成卡片的缺省档位（provider
+/// 有这一档时），补丁按它求值，与卡片写的 effort 相同。会话选了档位、provider 没有这一档或答不出时不改。
+/// 修 bug：以前请求的选择没有档位，补丁按最后一档求值（卡片模型是 `max`），卡片写 `medium`，补丁优先。
+#[tokio::test]
+async fn a_card_model_without_a_level_requests_the_card_default() {
+    let five: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+    assert_eq!(
+        carded_request(None, Some(five)).await.reasoning.as_deref(),
+        Some("medium")
+    );
+    assert_eq!(
+        carded_request(Some("high"), Some(five))
+            .await
+            .reasoning
+            .as_deref(),
+        Some("high")
+    );
+    assert_eq!(
+        carded_request(None, Some(&["low", "high"])).await.reasoning,
+        None
+    );
+    assert_eq!(carded_request(None, None).await.reasoning, None);
 }

@@ -95,6 +95,66 @@
       "strip": 1,
       "into": "ugrep/brotli",
       "keep": ["c/common", "c/dec", "c/include", "LICENSE"]
+    },
+    {
+      "id": "openai-codex-mermaid",
+      "version": "c3d3b142d",
+      "url": "https://codeload.github.com/openai/codex/tar.gz/c3d3b142d10f4316b46e35aad7e5317e7e506cb7",
+      "sha256": "58777477a9906500f14c5ffc917a68d4d8b24904606cae35799023fdc4104b0a",
+      "license": "Apache-2.0",
+      "licenseFiles": ["LICENSE", "NOTICE"],
+      "strip": 1,
+      "into": "mermaid/upstream",
+      "keep": ["codex-rs/mermaid/src", "codex-rs/mermaid/README.md", "LICENSE", "NOTICE"]
+    },
+    {
+      "id": "openai-codex-texmath",
+      "version": "c3d3b142d",
+      "url": "https://codeload.github.com/openai/codex/tar.gz/c3d3b142d10f4316b46e35aad7e5317e7e506cb7",
+      "sha256": "58777477a9906500f14c5ffc917a68d4d8b24904606cae35799023fdc4104b0a",
+      "license": "Apache-2.0",
+      "licenseFiles": ["LICENSE", "NOTICE"],
+      "strip": 1,
+      "into": "texmath/upstream",
+      "keep": [
+        "codex-rs/tui/src/markdown_render/math/render.rs",
+        "codex-rs/tui/src/markdown_render/math/render",
+        "LICENSE",
+        "NOTICE"
+      ],
+      "edits": {
+        "codex-rs/tui/src/markdown_render/math/render.rs": [
+          {
+            "old": "mod structured;\n",
+            "new": "// rust-cli：本工程的 vendor/texmath/lib.rs 用 #[path] 引入这个文件，子模块从这个文件所在的目录找，所以写出路径。\n#[path = \"render/structured.rs\"]\nmod structured;\n"
+          }
+        ]
+      }
+    },
+    {
+      "id": "crossterm",
+      "version": "0.29.0",
+      "url": "https://static.crates.io/crates/crossterm/crossterm-0.29.0.crate",
+      "sha256": "d8b9f2e4c67f833b660cdb0a3523065869fb35570177239812ed4c905aeff87b",
+      "license": "MIT",
+      "licenseFiles": ["LICENSE"],
+      "strip": 1,
+      "into": "crossterm",
+      "keep": ["src", "examples", "Cargo.toml", "LICENSE", "README.md"],
+      "edits": {
+        "Cargo.toml": [
+          {
+            "old": "[package]\n",
+            "new": "# rust-cli：作为 [patch.crates-io] 的 path 依赖时 cargo 不再压低第三方代码的警告（registry 的依赖是 --cap-lints），\n# 这里照 registry 依赖的样子不报它们（docs/specs/rust-cli/tui-input.md §9.1）。\n[lints.rust]\nwarnings = \"allow\"\n\n[package]\n"
+          }
+        ],
+        "src/event/sys/windows/parse.rs": [
+          {
+            "old": "                let kind = if key_event.key_down {\r\n                    KeyEventKind::Press\r\n                } else {\r\n                    KeyEventKind::Release\r\n                };\r\n                let key_event = KeyEvent::new_with_kind(key_code, modifiers, kind);\r\n",
+            "new": "                // rust-cli：alt 码是一次输入，报成按下（上游报成松开，与上面的注释不符）。zcode 的界面丢掉所有松开，不再靠\r\n                // “没有配对的松开”推断 alt 码：输入法只放过来的松开会被当成输入（docs/specs/rust-cli/tui-input.md §9.1）。\r\n                let key_event = KeyEvent::new_with_kind(key_code, modifiers, KeyEventKind::Press);\r\n"
+          }
+        ]
+      }
     }
   ]
 }

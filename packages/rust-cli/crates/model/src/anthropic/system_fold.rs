@@ -127,6 +127,7 @@ mod tests {
             tools: Vec::new(),
             tool_choice: None,
             max_tokens: 1,
+            stop_sequences: Vec::new(),
             thinking: None,
             temperature: None,
             betas: Vec::new(),

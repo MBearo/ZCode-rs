@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use rust_cli_kernel_api::agents::TaskList;
+use rust_cli_kernel_api::classifier::ClassifierInput;
 use rust_cli_kernel_api::ids::SessionId;
 use rust_cli_kernel_api::permission::PermissionDecision;
 use rust_cli_kernel_api::tool::{
@@ -65,18 +65,20 @@ impl TaskTool {
     fn list_id(&self, context: &ToolUseContext) -> SessionId {
         self.core.live.root_of(&context.session)
     }
-
-    /// 写成功后把新清单交给顶层会话（`TasksChanged`）。
-    fn announce(&self, list: &SessionId, tasks: Option<TaskList>) {
-        if let Some(tasks) = tasks {
-            let value = serde_json::to_value(&tasks.tasks).unwrap_or(Value::Null);
-            self.core.hub.tasks_changed(list, value);
-        }
-    }
 }
 
 #[async_trait]
 impl Tool for TaskTool {
+    fn classifier_input(&self, input: &Value) -> ClassifierInput {
+        match self.kind {
+            Kind::Create => ClassifierInput::field(input, "subject"),
+            Kind::Get => ClassifierInput::field(input, "taskId"),
+            Kind::Update => crate::classifier_input::task_update(input),
+            // 没有要判的内容（同对照实现的缺省，auto-classifier.md §15.3）
+            Kind::List => ClassifierInput::Skip,
+        }
+    }
+
     fn name(&self) -> &str {
         self.kind.name()
     }
@@ -146,21 +148,17 @@ impl Tool for TaskTool {
         let text = match self.kind {
             Kind::Create => {
                 let input: CreateInput = parse(&value)?;
-                let (text, tasks) = board
+                board
                     .update(&list, Box::new(move |tasks| (create(tasks, input), true)))
                     .await
-                    .map_err(failed)?;
-                self.announce(&list, tasks);
-                text
+                    .map_err(failed)?
             }
             Kind::Update => {
                 let input: UpdateInput = parse(&value)?;
-                let (text, tasks) = board
+                board
                     .update(&list, Box::new(move |tasks| update(tasks, input)))
                     .await
-                    .map_err(failed)?;
-                self.announce(&list, tasks);
-                text
+                    .map_err(failed)?
             }
             Kind::Get => {
                 let input: GetInput = parse(&value)?;

@@ -161,6 +161,13 @@ fn blocked(request: &InteractionRequest, app: &App) -> Report {
             Report::root(State::Blocked(Kind::Permission), text)
         }
         InteractionRequest::Question { .. } => Report::root(State::Blocked(Kind::Question), text),
+        // MCP 服务器要一份输入：同提问（ext.md §3.13）；借用模型要人同意：同权限（§3.14）
+        InteractionRequest::McpElicitation { .. } => {
+            Report::root(State::Blocked(Kind::Question), text)
+        }
+        InteractionRequest::McpSampling { .. } => {
+            Report::root(State::Blocked(Kind::Permission), text)
+        }
     }
 }
 

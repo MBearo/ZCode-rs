@@ -86,7 +86,7 @@ pub(crate) fn command_line(editor: &str, path: &Path) -> String {
     if cfg!(windows) {
         format!("{editor} \"{path}\"")
     } else {
-        format!("{editor} {}", rust_cli_proc::shell::single_quote(&path))
+        format!("{editor} {}", rust_cli_base::shell::single_quote(&path))
     }
 }
 

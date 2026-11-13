@@ -1,6 +1,6 @@
 //! 会话库与存储根的位置（修复线 F2，docs/specs/rust-cli/config.md §2.3）：Node `createConfig` 的
-//! `storage.sessionDbPath` 与 `storage.dir`，按用户级 → 项目级 → 环境变量的顺序，后者覆盖前者（Node
-//! `ConfigStore.merge` 跳过空值）。环境变量取入口捕获的进程环境快照：`ZCODE_STORAGE_DIR`、
+//! `storage.sessionDbPath` 与 `storage.dir`，按用户级 → `--settings` → 环境变量的顺序，后者覆盖前者（Node
+//! `ConfigStore.merge` 跳过空值）。项目文件读进来时已经不带存储键（config.md §1.1）。环境变量取入口捕获的进程环境快照：`ZCODE_STORAGE_DIR`、
 //! `ZCODE_SESSION_DB_PATH` 与 `ZCODE_SESSION_DB`（两个都有时按环境里的先后，后出现的覆盖，Node `parseEnvConfig`
 //! 按 `Object.entries(process.env)` 的顺序）。以前入口不读这些值，库与产物目录总在缺省位置。
 
@@ -49,10 +49,17 @@ impl StorageLayers {
     }
 }
 
-/// 主 env 不在本机时能决定 controller 存储位置的层：只有用户级配置。其余的层（执行侧的项目配置、执行侧读来的
-/// `--settings`）里的存储键忽略并告警（deployment.md §21）。
+/// 不读 `--settings` 的存储键的原因：主 env 不在本机（`--settings` 在执行侧，deployment.md §21）。
+pub(crate) const REMOTE_PRIMARY: &str =
+    "the file is on the primary env, which cannot move this machine's storage";
+/// 不读 `--settings` 的存储键的原因：App 的共享进程服务所有本地工作区，只能有一个会话库（工作线 F145，config.md §2.6）。
+pub(crate) const SHARED_PROCESS: &str = "one app server hosts every local workspace";
+
+/// 只看用户级配置的存储键（主 env 不在本机，或 App 的共享进程）：其余的层（`--settings`；项目文件本来就不带存储键）里的
+/// 存储键忽略并告警，`reason` 是告警里的原因（[`REMOTE_PRIMARY`]、[`SHARED_PROCESS`]）。
 pub(crate) fn controller_layers<'a>(
     layers: &[Layer<'a>],
+    reason: &str,
     warnings: &mut Vec<String>,
 ) -> Vec<Layer<'a>> {
     let mut own = Vec::new();
@@ -67,7 +74,7 @@ pub(crate) fn controller_layers<'a>(
         for key in ["dir", "sessionDbPath"] {
             if storage.contains_key(key) {
                 warnings.push(format!(
-                    "{}: storage.{key} is ignored: the file is on the primary env, which cannot move this machine's storage",
+                    "{}: storage.{key} is ignored: {reason}",
                     layer.path
                 ));
             }

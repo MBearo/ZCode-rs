@@ -51,7 +51,13 @@ async fn session_start_runs_inside_every_compaction_before_post_compact() {
         let mut request = request(vec![human("u1", "hi"), reply("a1", "ok", None)], trigger);
         request.agent = Some(AgentId::new("agent_1"));
         let result = Engine { ports: &ports }
-            .run(&request, true, &CancellationToken::new(), None)
+            .run(
+                &request,
+                true,
+                &CancellationToken::new(),
+                None,
+                &crate::Unmetered,
+            )
             .await
             .unwrap();
         let seen = hooks.0.lock_unpoisoned().clone();
@@ -77,4 +83,39 @@ async fn session_start_runs_inside_every_compaction_before_post_compact() {
             Some("hook_ctx")
         );
     }
+}
+
+/// 子代理里的压缩（21 §14）：摘要请求与三个压缩 hook 都带请求的顶层会话，经宿主取账号凭据的来源按它找会话；以前摘要请求的 `root` 为空，
+/// hook 的上下文也没有它。
+#[tokio::test]
+async fn a_compaction_in_a_subagent_carries_the_root_session() {
+    let hooks = Arc::new(Recorded::default());
+    let runner = ScriptedRunner::new(vec![Reply::Text("<summary>S</summary>".to_owned())]);
+    let mut ports = ports(runner.clone(), no_tools());
+    ports.hooks = hooks.clone();
+    let mut request = request(
+        vec![human("u1", "hi"), reply("a1", "ok", None)],
+        CompactTrigger::Auto,
+    );
+    request.agent = Some(AgentId::new("agent_1"));
+    let root = rust_cli_kernel_api::ids::SessionId::new("sess_root");
+    request.root = Some(root.clone());
+    Engine { ports: &ports }
+        .run(
+            &request,
+            true,
+            &CancellationToken::new(),
+            None,
+            &crate::Unmetered,
+        )
+        .await
+        .unwrap();
+    assert_eq!(runner.requests()[0].root, Some(root.clone()));
+    let seen = hooks.0.lock_unpoisoned().clone();
+    assert_eq!(seen.len(), 3);
+    assert!(
+        seen.iter()
+            .all(|event| event.context.root == Some(root.clone())),
+        "{seen:?}"
+    );
 }

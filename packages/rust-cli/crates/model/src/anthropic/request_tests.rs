@@ -243,6 +243,7 @@ fn unmaterialized_image_artifacts_are_rejected() {
     };
     let error = body(request(vec![user(vec![plain(ContentBlock::Image {
         source: artifact,
+        origin: None,
     })])]))
     .unwrap_err();
     assert!(
@@ -400,4 +401,25 @@ fn server_tools_follow_the_tool_list_and_their_blocks_replay() {
     assert!(!body.contains("web_search_20250305"), "{body}");
     assert!(body.contains(r#"{"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{"query":"rust"}}"#));
     assert!(body.contains(r#"{"type":"web_search_tool_result","tool_use_id":"srvtoolu_1","content":[{"type":"web_search_result","title":"T","url":"https://example.com"}]}"#));
+}
+
+/// 停止序列（auto-classifier.md §15.6.3）：非空时写在 `max_tokens` 之后，空时不写。分类器第一阶段的形状同 B6：
+/// `stop_sequences` 与 `{type: "disabled"}` 的 thinking，没有 temperature。
+#[test]
+fn stop_sequences_follow_max_tokens_when_given() {
+    let mut request = request(vec![user(vec![plain(text_block("hello"))])]);
+    request.stop_sequences = vec!["</severity>".to_owned()];
+    request.thinking = Some(ThinkingConfig::Disabled);
+    let body = body(request).unwrap();
+    assert!(
+        body.contains(r#""max_tokens":32000,"stop_sequences":["</severity>"],"thinking":{"type":"disabled"},"stream":true}"#),
+        "{body}"
+    );
+    let plain_body = super::body(
+        super::tests::request(vec![user(vec![plain(text_block("hello"))])]),
+        false,
+        &[],
+    )
+    .unwrap();
+    assert!(!plain_body.contains("stop_sequences"), "{plain_body}");
 }

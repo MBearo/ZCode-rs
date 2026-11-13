@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use rust_cli_kernel_api::admission::Refusal;
 use rust_cli_kernel_api::env::Origin;
 use rust_cli_kernel_api::ids::{CommandId, MachineName, MessageId, OperationId};
 use rust_cli_kernel_api::machine::{Checkpoints, not_connected};
@@ -10,15 +11,20 @@ use rust_cli_kernel_api::session_api::{
     Ack, CommandResult, KernelEvent, RewindOption, RewindScope, RewoundFile,
 };
 use rust_cli_kernel_api::store::{ArtifactStore, Fact, RevertCursor, WorkspaceCheckpoint};
-use tokio::sync::oneshot;
 
 use crate::actor::{Actor, Job, JobDone, rejected};
 use crate::rewind_machines::{self, Group};
-use crate::rewind_plan::{self, Artifact};
+use crate::rewind_plan;
 
 /// 选择器的快照：可选的 user 消息与每一回合的 checkpoint（读 artifact 在调用方做）。
 pub(crate) struct Snapshot {
     options: Vec<(MessageId, Vec<WorkspaceCheckpoint>, bool)>,
+}
+
+/// 代码回退之后做什么：回执（`Rewind`），或接着开新输入的回合（`ReplaceInput`，spec §10.53）。
+pub(crate) enum Then {
+    Reply(crate::ledger::Reply),
+    Replace(Box<crate::replace::Replacement>),
 }
 
 /// 代码回退事务的结果，回到 actor 后提交。
@@ -26,7 +32,7 @@ pub(crate) struct Finished {
     command: CommandId,
     target: MessageId,
     scope: RewindScope,
-    reply: oneshot::Sender<Ack>,
+    then: Then,
     /// 每台机器的 token（提交之后释放）。
     tokens: Vec<(Arc<dyn Checkpoints>, OperationId)>,
     /// 撤销成功的 checkpoint（R3：跨机器时一台 apply 失败，成功的那几台也要记下）。
@@ -34,47 +40,15 @@ pub(crate) struct Finished {
     result: Result<Vec<RewoundFile>, String>,
 }
 
-async fn read(
-    store: &dyn ArtifactStore,
-    checkpoint: &WorkspaceCheckpoint,
-) -> Result<Artifact, String> {
-    let bytes = store
-        .get(&checkpoint.snapshot)
-        .await
-        .map_err(|error| error.to_string())?;
-    serde_json::from_slice(&bytes).map_err(|error| error.to_string())
-}
-
-/// 每条可选消息这一回合的改动（列表每行的摘要）；artifact 读不出的回合按没有改动显示。
-///
-/// 远端执行 F98（remote-exec.md §25.4.5，Docker 试用 L8）：改动按 checkpoint 的机器分开算（两台机器上的同名文件不合在
-/// 一起），远端的带机器名；再按路径排（只有本机时与原来相同）。
+/// 每条可选消息这一回合的改动（列表每行的摘要）：与回合记录里的文件改动同一个函数（`turn_files::read`）；artifact 读不出的回合按没有改动显示。
 pub(crate) async fn options(store: &dyn ArtifactStore, snapshot: Snapshot) -> Vec<RewindOption> {
     let mut out = Vec::new();
     for (message, turn, code) in snapshot.options {
-        let mut machines: Vec<(MachineName, Vec<Artifact>)> = Vec::new();
-        for checkpoint in &turn {
-            let Ok(artifact) = read(store, checkpoint).await else {
-                continue;
-            };
-            match machines.iter_mut().find(|(m, _)| *m == checkpoint.machine) {
-                Some((_, artifacts)) => artifacts.push(artifact),
-                None => machines.push((checkpoint.machine.clone(), vec![artifact])),
-            }
-        }
-        let mut files: Vec<_> = machines
+        let files = crate::turn_files::read(store, &turn)
+            .await
             .into_iter()
-            .flat_map(|(machine, artifacts)| {
-                rewind_plan::changes(&artifacts)
-                    .into_iter()
-                    .map(move |change| rust_cli_kernel_api::session_api::FileChange {
-                        machine: machine.clone(),
-                        ..change
-                    })
-            })
+            .map(|file| file.change)
             .collect();
-        // 同一路径主 env 在前、额外机器按名字（`remote()` 的 None 排在前面）。
-        files.sort_by(|a, b| (&a.path, a.machine.remote()).cmp(&(&b.path, b.machine.remote())));
         out.push(RewindOption {
             message,
             files,
@@ -82,6 +56,17 @@ pub(crate) async fn options(store: &dyn ArtifactStore, snapshot: Snapshot) -> Ve
         });
     }
     out
+}
+
+/// 撤销过的 checkpoint 的开回合输入（视图与冷快照的 `reverted`，§10.54）：按撤销的顺序、不重复。
+pub fn reverted_prompts(checkpoints: &[WorkspaceCheckpoint]) -> Vec<MessageId> {
+    let mut prompts: Vec<MessageId> = Vec::new();
+    for checkpoint in checkpoints {
+        if !prompts.contains(&checkpoint.prompt) {
+            prompts.push(checkpoint.prompt.clone());
+        }
+    }
+    prompts
 }
 
 /// 回执里恢复的文件：各台机器的，按分组的顺序（本机在前，R3）。
@@ -125,18 +110,20 @@ impl Actor {
         command: CommandId,
         target: MessageId,
         scope: RewindScope,
-        reply: oneshot::Sender<Ack>,
+        reply: crate::ledger::Reply,
     ) {
-        if self.busy() {
-            let _ = reply.send(rejected("a turn is running; rewind after it finishes"));
-            return;
-        }
         if !self
             .messages
             .iter()
             .any(|m| m.id() == &target && rewind_plan::selectable(m).is_some())
         {
-            let _ = reply.send(rejected(format!("{target} is not a message to rewind to")));
+            self.commands.settle(
+                reply,
+                rejected(
+                    Refusal::NotFound,
+                    format!("{target} is not a message to rewind to"),
+                ),
+            );
             return;
         }
         let undo: Vec<WorkspaceCheckpoint> =
@@ -156,20 +143,56 @@ impl Actor {
                         removed,
                     },
                 },
-                Err(reason) => rejected(reason),
+                Err(reason) => rejected(Refusal::Failed, reason),
             };
-            let _ = reply.send(ack);
+            self.commands.settle(reply, ack);
             return;
         }
         if undo.is_empty() {
-            let _ = reply.send(rejected("there are no code changes to restore"));
+            self.commands.settle(
+                reply,
+                rejected(Refusal::Unavailable, "there are no code changes to restore"),
+            );
             return;
         }
+        self.rewind_code(command, target, scope, undo, Then::Reply(reply));
+    }
+
+    /// 撤销的 checkpoint 已落库（`CheckpointsRestored`）：挪进 `reverted`（不能再回退，回合的 diff 照样从它们算），发 `FilesRestored`——
+    /// 这些回合的文件改动是「已撤销」（§10.54，同 v4 的 `fileChanges.state = reverted`）。
+    fn checkpoints_restored(&mut self, ids: &[String]) {
+        let (undone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.checkpoints)
+            .into_iter()
+            .partition(|c| ids.contains(&c.id));
+        self.checkpoints = kept;
+        let prompts = reverted_prompts(&undone);
+        self.reverted.extend(undone);
+        self.log.append(KernelEvent::FilesRestored { prompts });
+    }
+
+    /// 回执或接着开回合（[`Then`]）。
+    fn settle_then(&mut self, then: Then, ack: Ack) {
+        match then {
+            Then::Reply(reply) => self.commands.settle(reply, ack),
+            Then::Replace(replacement) => self.commands.settle(replacement.reply, ack),
+        }
+    }
+
+    /// 代码回退的事务（spec §5.2）：在后台工作里跑，结果回到 actor 后由 [`Self::finish_rewind`] 提交。
+    pub(crate) fn rewind_code(
+        &mut self,
+        command: CommandId,
+        target: MessageId,
+        scope: RewindScope,
+        undo: Vec<WorkspaceCheckpoint>,
+        then: Then,
+    ) {
         // 按机器分组（R3，remote-exec.md §20.7.5）：本机在前，远端按名字；远端没连上就整体拒绝。
         let groups = match self.rewind_groups(undo) {
             Ok(groups) => groups,
+            // 远端没连上（R3）。
             Err(reason) => {
-                let _ = reply.send(rejected(reason));
+                self.settle_then(then, rejected(Refusal::Unavailable, reason));
                 return;
             }
         };
@@ -184,7 +207,7 @@ impl Actor {
                 command,
                 target,
                 scope,
-                reply,
+                then,
                 tokens,
                 restored: outcome.restored,
                 result: outcome.result.map(|done| rewound_files(&done)),
@@ -193,33 +216,39 @@ impl Actor {
         self.job = Some(Job { task, cancel: None });
     }
 
-    /// 事务结束：先提交（撤销的 checkpoint、对话游标），再改内存、发事件、回复，最后释放 token。
+    /// 事务结束：先提交（撤销的 checkpoint、对话游标），再改内存、发事件、回复，最后释放 token。换掉输入时（[`Then::Replace`]）回复之前先开
+    /// 新输入的回合。
     pub(crate) async fn finish_rewind(&mut self, finished: Finished) {
         let Finished {
             command,
             target,
             scope,
-            reply,
+            then,
             tokens,
             restored: checkpoints,
             result,
         } = finished;
-        let ack = match result {
+        let outcome = match result {
             // 跨机器时一台 apply 失败：成功的那几台已经改回，记下它们（不动对话），再拒绝（R3）。
             Err(reason) if !checkpoints.is_empty() => {
                 let fact = Fact::CheckpointsRestored {
                     checkpoints: checkpoints.clone(),
                 };
                 if self.commit(Some(command), vec![fact]).await.is_ok() {
-                    self.checkpoints.retain(|c| !checkpoints.contains(&c.id));
+                    self.checkpoints_restored(&checkpoints);
                 }
-                rejected(reason)
+                Err(rejected(Refusal::Unavailable, reason))
             }
-            Err(reason) => rejected(reason),
+            // 代码改不回去（文件在本工程改过之后又被改了，或者执行环境报错）。
+            Err(reason) => Err(rejected(Refusal::Unavailable, reason)),
             Ok(restored) => {
                 let fact = Fact::CheckpointsRestored {
                     checkpoints: checkpoints.clone(),
                 };
+                // 编辑带文件（§10.55）：文件改回之后、截对话之前停被截掉的回合里起的后台工作（同一次处理）
+                if matches!(&then, Then::Replace(replacement) if replacement.stop_cut_works) {
+                    self.stop_cut_works(&target).await;
+                }
                 let committed = if scope == RewindScope::Both {
                     self.rewind_conversation(Some(command), &target, vec![fact])
                         .await
@@ -231,16 +260,28 @@ impl Actor {
                 };
                 match committed {
                     Ok(removed) => {
-                        self.checkpoints.retain(|c| !checkpoints.contains(&c.id));
-                        Ack::Accepted {
-                            result: CommandResult::Rewound { restored, removed },
-                        }
+                        self.checkpoints_restored(&checkpoints);
+                        Ok((restored, removed))
                     }
-                    Err(reason) => rejected(reason),
+                    Err(reason) => Err(rejected(Refusal::Failed, reason)),
                 }
             }
         };
-        let _ = reply.send(ack);
+        let replace = match (then, outcome) {
+            (Then::Replace(replacement), Ok((restored, removed))) => {
+                Some((replacement, restored, removed))
+            }
+            (then, outcome) => {
+                let ack = outcome.map_or_else(
+                    |refused| refused,
+                    |(restored, removed)| Ack::Accepted {
+                        result: CommandResult::Rewound { restored, removed },
+                    },
+                );
+                self.settle_then(then, ack);
+                None
+            }
+        };
         drop(self.deps.spawner.spawn("rewind-finish", async move {
             for (port, token) in tokens {
                 if let Err(error) = port.rewind_finish(&token).await {
@@ -248,28 +289,31 @@ impl Actor {
                 }
             }
         }));
-        self.start_next().await;
+        match replace {
+            Some((replacement, restored, removed)) => {
+                self.start_replacement(*replacement, restored, removed)
+                    .await;
+            }
+            None => self.start_next().await,
+        }
     }
 
     /// esc 撤回刚发的输入（`Command::RestoreCancelled`，修复线 F38，spec §5.5）。判断与回退在
     /// actor 的一次处理里：TUI 判断时内核可能已经开了排队的回合或通知的回合，这里看到的才是唯一的事实。回执带回
     /// 这条输入（前端放回输入框；`HistoryRewritten` 之后的视图里已经没有它）。
     pub(crate) async fn restore_cancelled(&mut self, command: CommandId) -> Ack {
-        if self.busy() {
-            return rejected("a turn is running");
-        }
         if self.inbox.has_inputs() {
-            return rejected("inputs are queued");
+            return rejected(Refusal::Unavailable, "inputs are queued");
         }
         let Some(index) = self
             .messages
             .iter()
             .rposition(|m| rewind_plan::selectable(m).is_some())
         else {
-            return rejected("there is no input to restore");
+            return rejected(Refusal::Unavailable, "there is no input to restore");
         };
         if rewind_plan::answered(&self.messages[index + 1..]) {
-            return rejected("the input was answered");
+            return rejected(Refusal::Unavailable, "the input was answered");
         }
         let message = self.messages[index].clone();
         match self
@@ -282,7 +326,7 @@ impl Actor {
                     removed,
                 },
             },
-            Err(reason) => rejected(reason),
+            Err(reason) => rejected(Refusal::Failed, reason),
         }
     }
 
@@ -333,7 +377,7 @@ impl Actor {
     }
 
     /// 历史截到 target 之前（`session.revert` 单游标）；`extra` 与游标在同一批提交。返回去掉的消息数。
-    async fn rewind_conversation(
+    pub(crate) async fn rewind_conversation(
         &mut self,
         command: Option<CommandId>,
         target: &MessageId,

@@ -15,8 +15,9 @@ use rust_cli_kernel_api::env::{
     WorkspaceRef,
 };
 use rust_cli_kernel_api::env_files::{
-    DirEntry, FileKind, FileStat, FileWritten, GlobMatches, GrepCount, GrepFileHit, GrepFileLines,
-    GrepLine, GrepLineKind, GrepOutcome, GrepSubmatch, PathFacts, PathStyle, TextRead, TextSlice,
+    DirEntry, FileKind, FileStat, FileTail, FileWritten, GlobMatches, GrepCount, GrepFileHit,
+    GrepFileLines, GrepLine, GrepLineKind, GrepOutcome, GrepSubmatch, PathFacts, PathStyle,
+    TextRead, TextSlice,
 };
 use rust_cli_kernel_api::env_git::{GitDiff, GitSnapshot, GitStatus};
 use rust_cli_kernel_api::env_pdf::PdfRender;
@@ -94,6 +95,13 @@ pub(crate) fn file_content(content: wf::FileContent, body: &Body) -> Result<File
     Ok(FileContent {
         bytes: bytes(body, &content.bytes)?,
         version: FileVersion::new(content.version),
+    })
+}
+
+pub(crate) fn file_tail(tail: wf::FileTail, body: &Body) -> Result<FileTail, EnvError> {
+    Ok(FileTail {
+        bytes: bytes(body, &tail.bytes)?,
+        total_bytes: tail.total_bytes,
     })
 }
 
@@ -367,6 +375,7 @@ pub(crate) fn shell_notice(notice: ws::ShellNotice) -> ShellNotice {
 pub(crate) fn mcp_event(event: wm::McpEvent) -> McpTransportEvent {
     match event {
         wm::McpEvent::Message { message } => McpTransportEvent::Message { message },
+        wm::McpEvent::ReplyLost { id, reason } => McpTransportEvent::ReplyLost { id, reason },
         wm::McpEvent::Closed {
             reason,
             session_expired,

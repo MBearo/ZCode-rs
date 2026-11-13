@@ -45,8 +45,6 @@ pub fn draw(
     app.note_dock();
     app.note_line(now);
     app.settle_tasks();
-    // 输入层的卡记下这一帧变了的数（cards.rs）。
-    app.cards_frame(now, now_ms);
     // 设置页（tui-kit.md §4.2「设置」；Puffin `frame_of` 里它在 transcript 之前）：整屏是它自己的。
     let settings = app.settings_frame(now, now_ms, usize::from(width), usize::from(height));
     let mut lines = if let Some(settings) = settings {
@@ -231,8 +229,12 @@ fn main_frame(
             super::selection::mark_line(line, from, to, &app.ink);
         }
     }
-    // 悬停在可以展开的块的文字上：整个块的 dim 文字变成正文的墨（rich 时 dim 是 `fg3` 的前景色，tui-kit.md §3.8）。
-    if let Some(key) = app.hovered_block() {
+    // 悬停在还没展开的块的文字上：整个块的 dim 文字变成正文的墨（rich 时 dim 是 `fg3` 的前景色，tui-kit.md §3.8）；块的悬停底
+    // 另由 `paint_hover` 铺（tui-select.md §9.1）。
+    if let Some(key) = app
+        .hovered_block()
+        .filter(|key| !app.port.expanded_cells.contains(key))
+    {
         for (index, line) in visible.iter_mut().enumerate() {
             if layout.owner(start + index).0 == key {
                 for span in &mut line.spans {
@@ -308,6 +310,13 @@ fn main_frame(
         .collect();
     app.pointer.hits.expandable = (start..start + open_rows)
         .filter_map(|l| layout.expandable(l))
+        .collect();
+    // 正文里看得见的链接（tui-select.md §10）：单击打开、悬停铺底。
+    app.pointer.hits.links = (start..start + open_rows)
+        .flat_map(|l| {
+            let y = (pin_rows + l - start) as u16;
+            mouse::links_of(layout.styled(l), y, layout.owner(l).0)
+        })
         .collect();
     // 置顶行：点击跳到这条消息（旧界面的能力）；分隔行：点击回到底部（同 ctrl+n）。
     if let Some((_, at)) = pinned {
@@ -424,13 +433,44 @@ fn page_frame(
         first: total - bottom.len(),
         top: rows - bottom.len(),
     };
+    let body_h = rows - bottom.len();
     let (mut screen, _) = skeleton::page(&app.ink.theme, body_lines, page.top, bottom, rows);
+    // 驾驶舱的行整行可点（打开那个会话），不另认网址（tui-select.md §10「页里的网址」）。
+    if !page.fit {
+        page_links(app, &screen[..body_h.min(screen.len())]);
+    }
     place(app, &mut screen, &tail, cursor, targets, composer, width);
     if let Some((from, to)) = app.composer.area.selection() {
         app.pointer.hits.selected = Some(app.composer.area.text()[from..to].to_owned());
     }
     mouse::paint_hover(&mut screen, app, width);
     screen
+}
+
+/// 页里看得见的链接（tui-select.md §10「页里的网址」）：同正文记进 `Hits.links`（软折行的几段同一个键，悬停时几段都铺）；能打开时
+/// 每一段另记一个可点击区域 `Target::Link`：页里没有选区，单击不经正文的选区路径，按下与松开在同一处时打开（同输入框上方
+/// 那一句）。修改原因（2026-11-12，用户：“页里也能点”）：以前页不记链接，页里的网址单击什么都不做。
+fn page_links(app: &mut App, rows: &[StyledLine]) {
+    let mut key = 0;
+    let links: Vec<mouse::Link> = rows
+        .iter()
+        .enumerate()
+        .flat_map(|(y, line)| {
+            if line.cont.is_none() {
+                key = y as u64;
+            }
+            mouse::links_of(line, y as u16, key)
+        })
+        .collect();
+    if app.links_open {
+        for link in &links {
+            app.pointer
+                .hits
+                .regions
+                .push((link.rect, Target::Link(link.url.clone())));
+        }
+    }
+    app.pointer.hits.links = links;
 }
 
 /// 悬停时“去 dim”的一段：`fg3` 的前景色换回正文（默认前景），去掉 `attr::DIM`。plain 主题里 `fg3` 就是 dim 位。

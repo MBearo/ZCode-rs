@@ -8,9 +8,10 @@ use crate::app::widgets::model_picker::{self, Model, Picker};
 use crate::app::widgets::modes::{self, Mode};
 use crate::app::widgets::resume_list::{self, Changes, Mark, Session};
 use crate::app::widgets::rewind_rows::{self, Point, PointFrom};
-use crate::app::widgets::stats::{self, Ended, Usage, Window};
+use crate::app::widgets::stats::{self, Usage, Window};
 use crate::app::widgets::status_bar::{self, Left};
 use crate::app::widgets::{export_list, lists, queue_stack, shelf, theme_list, when};
+use crate::render::width::string_width;
 use crate::render::{Span, Style};
 use crate::theme::rgb::Rgb;
 use crate::theme::theme::Theme;
@@ -262,30 +263,61 @@ fn the_slot_says_its_keys_and_the_sheet_lists_the_groups() {
     assert!(sheet.iter().any(|l| l.contains("new line")));
 }
 
+/// 状态栏总是一行（tui-display.md §2.6，2026-11-12）：项之间是 ` · `，右端是速度、缓存、上下文、模型与档位；窄时名次低的先走
+/// （机器、`⇧⇥`、速度、缓存、档位），不分成两行。
 #[test]
-fn the_status_bar_drops_the_lowest_ranks_first_when_narrow() {
+fn the_status_bar_is_one_line_and_drops_the_lowest_ranks_first_when_narrow() {
     let t = rich();
     let left = status_bar::left(
         &t,
         &Left {
             mode: Some((Mode::Build, false, 100)),
             goal: None,
-            model: Some(("glm-5", "high", 100)),
-            cwd: "~/project",
-            branch: Some(("main", 100)),
             machines: Some("@box"),
         },
     );
-    let wide = status_bar::rows(&left, &[], &[], 140, 40, t.line);
-    let w = text(&wide.concat());
-    assert!(w.contains("glm-5") && w.contains("~/project") && w.contains("main"));
-    assert!(w.contains("@box"));
-    let narrow = text(&status_bar::rows(&left, &[], &[], 30, 40, t.line).concat());
-    assert!(!narrow.contains("@box"));
+    let window = Window {
+        used: 20_000,
+        max: 1_000_000,
+        compact_at: None,
+        breakdown: Vec::new(),
+    };
+    let figures = stats::Figures {
+        speed: vec![Span::new("182 tok/s", t.fg2)],
+        cache: Some(0.853),
+        context: Some(&window),
+        context_age: 100,
+        cache_word: "cache",
+        context_word: "ctx",
+    };
+    let mut right = stats::parts(&t, &figures);
+    right.extend(status_bar::model_parts(&t, "glm-5", "high", 100));
+    let wide = text(&status_bar::line(&left, &right, &[], 140, t.line));
+    assert!(
+        wide.starts_with("   Ask before changes ⇧⇥ · @box"),
+        "{wide:?}"
+    );
+    assert!(
+        wide.ends_with("182 tok/s · cache 85.3% · ctx 2.0% · glm-5 · high "),
+        "{wide:?}"
+    );
+    // 窄：机器、`⇧⇥`、速度、缓存先走；上下文、模型留着。仍是一行。
+    let narrow = text(&status_bar::line(&left, &right, &[], 60, t.line));
+    assert!(
+        !narrow.contains("@box") && !narrow.contains("tok/s"),
+        "{narrow:?}"
+    );
+    assert!(
+        narrow.contains("ctx 2.0%") && narrow.contains("glm-5"),
+        "{narrow:?}"
+    );
+    assert!(string_width(&narrow) <= 60, "{narrow:?}");
 }
 
+/// 上下文的页在计数到达之前与模型没有窗口时画的 Context 一行（`stats::context_rows`）：条、用掉的数与窗口；没有窗口时说
+/// 模型不说它的窗口。
 #[test]
-fn the_stats_card_counts_the_session_and_the_context_meter_fills() {
+fn the_context_row_fills_its_bar_or_says_the_window_is_unknown() {
     let t = rich();
     let window = Window {
         used: 124_000,
@@ -293,27 +325,24 @@ fn the_stats_card_counts_the_session_and_the_context_meter_fills() {
         compact_at: None,
         breakdown: Vec::new(),
     };
-    let parts = stats::parts(&t, Some(&window), &|_| 100, Vec::new());
-    let shown: String = parts.iter().map(|p| text(&p.spans)).collect();
-    assert!(shown.contains("62%"), "{shown}");
-    let u = Usage {
+    let known = Usage {
         context: Some(window),
-        cache: None,
-        input: 1200,
-        output: 300,
-        last_speed: None,
-        speeds: Vec::new(),
         last_call_tokens: None,
-        turns: 3,
-        active_ms: 60_000,
-        complete: true,
     };
-    let ended = Ended {
-        count: 0,
-        tokens: 0.0,
-        work_ms: 0.0,
-        speeds: Vec::new(),
+    let rows = stats::context_rows(&t, &known, 100);
+    let first = text(&rows[0]);
+    assert!(first.starts_with("   Context"), "{first:?}");
+    assert!(
+        first.contains('█') && first.contains("124k of 200k"),
+        "{first:?}"
+    );
+    let unknown = Usage {
+        context: None,
+        last_call_tokens: Some(125_000),
     };
-    let got = lines(stats::card(&t, "This session", &u, &|_| 100, &ended), 100);
-    assert!(got.iter().any(|l| l.contains("This session")));
+    let row = text(&stats::context_rows(&t, &unknown, 100)[0]);
+    assert!(
+        row.contains("125k tokens   the model does not say its window"),
+        "{row:?}"
+    );
 }

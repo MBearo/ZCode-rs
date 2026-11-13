@@ -6,6 +6,7 @@
 //! （`Rename`）或 hook 改过标题后，候选标题丢弃（用量行照写）。
 
 use rust_cli_base::{Task, TaskError};
+use rust_cli_kernel_api::admission::Refusal;
 use rust_cli_kernel_api::ids::{CommandId, MessageId};
 use rust_cli_kernel_api::message::{ContentBlock, Message, UserOrigin};
 use rust_cli_kernel_api::session_api::{Ack, KernelEvent};
@@ -54,6 +55,11 @@ impl TitleState {
 
     pub(crate) fn renames(&self) -> u64 {
         self.renames
+    }
+
+    /// 标题任务在跑（会话空闲的判据之一，session-lifecycle.md §3.3.2：关掉会中止它）。
+    pub(crate) fn in_flight(&self) -> bool {
+        self.task.is_some()
     }
 }
 
@@ -219,7 +225,7 @@ impl Actor {
         });
         let appended = match self.append(Some(command), messages, vec![fact]).await {
             Ok(appended) => appended,
-            Err(reason) => return rejected(reason),
+            Err(reason) => return rejected(Refusal::Failed, reason),
         };
         self.titles.mark_custom();
         self.meta.title.clone_from(&title);

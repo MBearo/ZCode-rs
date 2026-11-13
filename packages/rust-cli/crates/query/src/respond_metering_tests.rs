@@ -176,6 +176,35 @@ fn the_first_content_is_text_reasoning_or_tool_input() {
     assert!(!content_starts(&ModelEvent::MessageStop));
 }
 
+/// 开工的事件带这次调用计量的开工时刻：同一次读时钟（session-lifecycle.md §10.37）。以前 `ToolStarted` 不带时刻，前端的工具行给不出开工的时刻。
+#[tokio::test]
+async fn the_tool_start_event_carries_the_metered_start() {
+    let model = Arc::new(ScriptedModel::new(vec![
+        tool_use_response("toolu_1", "Echo", &json!({})),
+        text_response(&["done"]),
+    ]));
+    let tool: Arc<dyn rust_cli_kernel_api::tool::Tool> =
+        Arc::new(FakeTool::new("Echo", true, "ok"));
+    let (stop, sink) = run(model, vec![tool]).await;
+    stop.unwrap();
+    let started: Vec<u64> = sink
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            rust_cli_kernel_api::orchestration::QueryEvent::ToolStarted { started_at, .. } => {
+                Some(started_at)
+            }
+            _ => None,
+        })
+        .collect();
+    let metered: Vec<u64> = tools(&sink)
+        .iter()
+        .map(|(_, call)| call.started_at_ms)
+        .collect();
+    assert_eq!(started, metered);
+    assert_eq!(started.len(), 1);
+}
+
 #[tokio::test]
 async fn an_unknown_tool_is_timed_as_an_error_without_running() {
     let model = Arc::new(ScriptedModel::new(vec![

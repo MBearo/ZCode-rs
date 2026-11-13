@@ -63,14 +63,15 @@ pub fn pinned_row(theme: &Theme, words: &str, width: usize) -> StyledLine {
     }
 }
 
-/// `↓ N more   ^N back to the end`，居中，在视图不在末尾时；放不下或 `short`（Puffin 挑选回退的点）时只有 `↓ N more`
-/// （docs/puffin-tui.md §4.4「分隔行」，Puffin `separator_row`；键是 ^N，tui-kit.md §4.0）。
+/// `↓ N more   esc back to the end`，居中，在视图不在末尾时；放不下或 `short`（Puffin 挑选回退的点）时只有 `↓ N more`
+/// （docs/puffin-tui.md §4.4「分隔行」，Puffin `separator_row`）。键写 esc（用户要求 2026-11-12，tui-kit.md §4.0）：上滚时 esc
+/// 先回到末尾，比 ^N 好记；^N 照旧能用。
 pub fn separator_row(theme: &Theme, below: usize, width: usize, short: bool) -> StyledLine {
     let more = Span::new(format!("↓ {below} more"), theme.fg3);
     let full = vec![
         more.clone(),
         Span::new("   ", Style::DEFAULT),
-        Span::new("^N", theme.fg2),
+        Span::new("esc", theme.fg2),
         Span::new(" back to the end", theme.fg3),
     ];
     let w = |spans: &[Span]| spans.iter().map(|sp| string_width(&sp.text)).sum::<usize>();

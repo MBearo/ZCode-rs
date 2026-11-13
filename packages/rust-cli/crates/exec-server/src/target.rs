@@ -112,6 +112,13 @@ impl Target {
             Request::ReadText { workspace, request } => {
                 port(call_with_body(files::read_text(m, workspace, request)))
             }
+            Request::ReadTail {
+                workspace,
+                path,
+                max_bytes,
+            } => port(call_with_body(files::read_tail(
+                m, workspace, path, max_bytes,
+            ))),
             Request::PutFile {
                 workspace,
                 context,
@@ -217,7 +224,11 @@ impl Target {
                 injected,
             }),
             Request::GitStatus { workspace, cwd } => port(call(git::status(m, workspace, cwd))),
-            Request::GitDiff { workspace, cwd } => port(call(git::diff(m, workspace, cwd))),
+            Request::GitDiff {
+                workspace,
+                cwd,
+                numstat_only,
+            } => port(call(git::diff(m, workspace, cwd, numstat_only))),
             Request::WorktreeCreate { context, request } => {
                 port(call(git::worktree_create(m, context, request)))
             }

@@ -30,7 +30,9 @@ use rust_cli_kernel_api::ids::{CommandId, EnvironmentId, SessionId};
 use rust_cli_kernel_api::message::{ContentBlock, Message};
 use rust_cli_kernel_api::model::{ModelPort, ModelSelection};
 use rust_cli_kernel_api::permission::PermissionMode;
-use rust_cli_kernel_api::provider::{Credential, ModelCapabilities, ModelEndpoint, WireProtocol};
+use rust_cli_kernel_api::provider::{
+    Credential, EndpointAccess, ModelCapabilities, ModelEndpoint, WireProtocol,
+};
 use rust_cli_kernel_api::session_api::{
     Ack, Command, CommandEnvelope, CreateSession, Delivery, Kernel, KernelEvent,
 };
@@ -121,6 +123,9 @@ fn endpoint(base_url: String) -> ModelEndpoint {
             ..ModelCapabilities::default()
         },
         renewable: false,
+        binding: None,
+        single_use: false,
+        access: EndpointAccess::default(),
     }
 }
 
@@ -185,6 +190,7 @@ impl Sandbox {
             search_tools: false,
             task_tools: None,
             limits: Default::default(),
+            additional_directories: Vec::new(),
         };
         LocalKernel::new(ports, defaults)
     }
@@ -201,6 +207,9 @@ impl Sandbox {
                 selection: selection(),
                 mode: PermissionMode::BypassPermissions,
                 plan: false,
+                persistence: rust_cli_kernel_api::session_api::Persistence::Immediate,
+                additional_directories: Vec::new(),
+                preferences: Default::default(),
             })
             .await
             .unwrap();
@@ -211,8 +220,9 @@ impl Sandbox {
                 id: CommandId::new("cmd_calls"),
                 command: Command::Submit {
                     text: "look at the notes".to_owned(),
-                    attachments: Vec::new(),
+                    extras: Default::default(),
                     delivery: Delivery::Queue,
+                    target: None,
                 },
             })
             .await;

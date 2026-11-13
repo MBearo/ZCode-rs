@@ -162,6 +162,32 @@ fn heat_inks(theme: &Theme) -> [Color; 5] {
     ]
 }
 
+/// 热力图的图例（tui-panels.md §4.6，`Less ░ ▒ ▓ █ More`）：fg3 的 `Less`、级别 1–4 的格子与 `More`，格子与
+/// [`heat_rows`] 同墨（rich 时 `■` 用级别的颜色，plain 时同 plain 的字形）。不带缩进：壳放进自己的行。
+pub fn heat_legend(theme: &Theme) -> Vec<Span> {
+    let cells: Vec<Span> = if theme.rich {
+        let inks = heat_inks(theme);
+        inks[1..]
+            .iter()
+            .map(|ink| Span::new("■", Style::fg(*ink)))
+            .collect()
+    } else {
+        vec![
+            Span::new("▪", theme.fg3),
+            Span::new("▪", Style::DEFAULT),
+            Span::new("■", Style::DEFAULT),
+            Span::new("■", Style::fg(theme.brand)),
+        ]
+    };
+    let mut out = vec![Span::new("Less", theme.fg3)];
+    for cell in cells {
+        out.push(Span::plain(" "));
+        out.push(cell);
+    }
+    out.push(Span::new(" More", theme.fg3));
+    out
+}
+
 pub fn activity(theme: &Theme, d: &PlanDetail, age: i64) -> Vec<Element> {
     let a = &d.activity;
     let mut pairs = Vec::new();

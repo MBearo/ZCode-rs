@@ -25,7 +25,7 @@ fn servers_parse_with_variables_expanded() {
     };
     assert_eq!(args, &["server.js", "${MISSING}"]);
     assert_eq!(env["KEY"], "secret");
-    let McpTransportConfig::Http { url, headers } = &servers[1].transport else {
+    let McpTransportConfig::Http { url, headers, .. } = &servers[1].transport else {
         panic!("web is http");
     };
     assert_eq!(url, "https://mcp.example.com/mcp");
@@ -96,4 +96,65 @@ fn local_beats_project_beats_user_and_enterprise_is_exclusive() {
     ]);
     assert_eq!(only.len(), 1);
     assert_eq!(only[0].name, "x");
+}
+
+/// MCP-OAUTH（ext.md §3.12.1）：`mcpServers` 写法的 http / sse 服务器缺省用 OAuth，认 `oauth.clientId`；配置了 Authorization 头时不用。
+#[test]
+fn mcp_servers_entries_use_oauth_and_read_the_client_id() {
+    let table = json!({
+        "pre": {"type": "http", "url": "https://a.example/mcp", "oauth": {"clientId": "cc-1", "callbackPort": 9000}},
+        "plain": {"type": "sse", "url": "https://b.example/sse"},
+        "static": {"type": "http", "url": "https://c.example/mcp", "headers": {"Authorization": "Bearer t"}}
+    });
+    let (servers, _) = parse_servers(&table, McpScope::Dynamic, &lookup);
+    let oauth = |name: &str| {
+        let server = servers.iter().find(|server| server.name == name).unwrap();
+        server
+            .transport
+            .auth_target(name)
+            .map(|target| target.oauth)
+    };
+    assert_eq!(
+        oauth("pre").and_then(|o| o.client_id).as_deref(),
+        Some("cc-1")
+    );
+    assert_eq!(
+        oauth("plain"),
+        Some(rust_cli_kernel_api::mcp::McpOAuth::default())
+    );
+    assert_eq!(oauth("static"), None);
+}
+
+/// MCP-OAUTH-2（ext.md §3.12.15）：`callbackPort`、`authServerMetadataUrl`、`scopes` 进 OAuth 配置；形状不对时整个服务器不合法。
+#[test]
+fn oauth_callback_port_metadata_url_and_scopes_are_read_and_checked() {
+    let table = json!({
+        "full": {"type": "http", "url": "https://a.example/mcp", "oauth": {
+            "clientId": "cc-1", "callbackPort": 9000,
+            "authServerMetadataUrl": "https://auth.example.com/.well-known/oauth-authorization-server",
+            "scopes": "read write"}},
+        "plain_http_metadata": {"type": "http", "url": "https://b.example/mcp",
+            "oauth": {"authServerMetadataUrl": "http://auth.example.com/meta"}},
+        "zero_port": {"type": "http", "url": "https://c.example/mcp", "oauth": {"callbackPort": 0}},
+        "huge_port": {"type": "http", "url": "https://d.example/mcp", "oauth": {"callbackPort": 70000}},
+        "empty_scopes": {"type": "http", "url": "https://e.example/mcp", "oauth": {"scopes": ""}}
+    });
+    let (servers, warnings) = parse_servers(&table, McpScope::Dynamic, &lookup);
+    let names: Vec<&str> = servers.iter().map(|server| server.name.as_str()).collect();
+    assert_eq!(names, ["full"]);
+    let oauth = servers[0].transport.auth_target("full").unwrap().oauth;
+    assert_eq!(oauth.client_id.as_deref(), Some("cc-1"));
+    assert_eq!(oauth.callback_port, Some(9000));
+    assert_eq!(
+        oauth.metadata_url.as_deref(),
+        Some("https://auth.example.com/.well-known/oauth-authorization-server")
+    );
+    assert_eq!(oauth.scope.as_deref(), Some("read write"));
+    assert_eq!(warnings.len(), 4, "{warnings:?}");
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("authServerMetadataUrl must use https://")),
+        "{warnings:?}"
+    );
 }

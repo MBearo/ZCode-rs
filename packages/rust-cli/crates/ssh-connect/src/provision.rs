@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use rust_cli_base::names::UNIX_EXECUTABLE;
+use rust_cli_base::shell::single_quote;
 use rust_cli_machines::{ProvisionError, ProvisionStep, Provisioned, Provisioner};
 
 use crate::artifact::{Platform, locate, sha256};
@@ -18,7 +19,7 @@ use crate::choose::{Plan, Wanted, choose};
 use crate::probe::{Libc, Probe, Report, script};
 use crate::remote::{self, Output};
 use crate::source::{ArtifactSource, DownloadError};
-use crate::target::{SshTarget, quote};
+use crate::target::SshTarget;
 
 /// 探测的存活上限：远端一般一两秒就答完（这是存活探测，不用来同步状态）。
 const PROBE_LIMIT: Duration = Duration::from_secs(60);
@@ -152,9 +153,9 @@ impl SshProvisioner {
             .to_owned();
         let mut command = format!(
             "sh -c {} sh {} {}",
-            quote(&upload_script()),
-            quote(&dir),
-            quote(&digest)
+            single_quote(&upload_script()),
+            single_quote(&dir),
+            single_quote(&digest)
         );
         match trial {
             Trial::Skip => {}

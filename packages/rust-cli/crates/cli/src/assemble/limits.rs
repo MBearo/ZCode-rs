@@ -4,7 +4,9 @@
 
 use rust_cli_base::secret::EnvSnapshot;
 use rust_cli_prompts::models::ToolSearchSetting;
-use rust_cli_runtime::{BashTimeouts, Limits, RequestLimits, ThinkingTokens};
+use rust_cli_runtime::{
+    BashTimeouts, Limits, RequestLimits, StopHookCap, SubagentLaunch, ThinkingTokens,
+};
 
 use crate::consts;
 
@@ -159,6 +161,19 @@ pub(crate) fn tool_search(env: &EnvSnapshot) -> ToolSearchSetting {
     }
 }
 
+/// `ZCODE_STOP_HOOK_BLOCK_CAP`（query.md §3 的 Stop hooks，工作线 HOOKS）：按 JS 风格的整数读（`js_int`）。没设、空或读不出数
+/// 是缺省上限；`<= 0` 不封顶；`> 0` 是上限（超过 u32 的取 u32::MAX）。
+pub(crate) fn stop_hook_cap(env: &EnvSnapshot) -> StopHookCap {
+    match env
+        .raw(rust_cli_base::names::env::ZCODE_STOP_HOOK_BLOCK_CAP)
+        .and_then(js_int)
+    {
+        None => StopHookCap::default(),
+        Some(value) if value <= 0.0 => StopHookCap::Unlimited,
+        Some(value) => StopHookCap::Capped(u32::try_from(value as u64).unwrap_or(u32::MAX)),
+    }
+}
+
 /// `BASH_DEFAULT_TIMEOUT_MS` / `BASH_MAX_TIMEOUT_MS`：`js_int` 大于 0 才算设了。
 pub(crate) fn bash(env: &EnvSnapshot) -> BashTimeouts {
     let millis = |name: &str| positive(env.raw(name).and_then(js_int));
@@ -176,16 +191,37 @@ pub(crate) fn limits(env: &EnvSnapshot, max_output_tokens: Option<u32>) -> Limit
             max_output_tokens,
             thinking: thinking(env),
             tool_search: tool_search(env),
+            stop_hook_cap: stop_hook_cap(env),
         },
         bash: bash(env),
         fork_subagent: fork_subagent(env),
+        subagent_launch: subagent_launch(env),
+        // 停止或失败之后扣住排队的输入（session-lifecycle.md §10.6）：TUI、`-p` 与 v4 的 App 都不扣住；v5 前端在它的组装里
+        // 打开（`WorkspaceKernels::holding_queue`，protocol-v5.md §15.5）。
+        hold_queue: false,
+        // 主线程请求接着已定前缀组装（request-prefix.md §2）：入口的模型端口都是 model 的实现，认前缀计划。
+        request_prefix: true,
     }
 }
 
-/// `ZCODE_FORK_SUBAGENT`（修复线 L-A，agents.md §8.1.1；真假值的写法同对照实现）：真值打开，假值关掉，
-/// 别的值与没设都按形态。
+/// `ZCODE_FORK_SUBAGENT`（修复线 L-A，agents.md §8.1.1）：真值打开，假值关掉，别的值与没设都按形态。
 pub(crate) fn fork_subagent(env: &EnvSnapshot) -> Option<bool> {
-    let value = env.raw(rust_cli_base::names::env::ZCODE_FORK_SUBAGENT)?;
+    switch(env, rust_cli_base::names::env::ZCODE_FORK_SUBAGENT)
+}
+
+/// `ZCODE_SUBAGENT_BACKGROUND`（重做线 SUBAGENT-MODE，agents.md §8.2.2）：假值时子代理缺省在前台；没设、真值与别的值
+/// 缺省在后台。
+pub(crate) fn subagent_launch(env: &EnvSnapshot) -> SubagentLaunch {
+    match switch(env, rust_cli_base::names::env::ZCODE_SUBAGENT_BACKGROUND) {
+        Some(false) => SubagentLaunch::Foreground,
+        Some(true) | None => SubagentLaunch::Background,
+    }
+}
+
+/// 开关变量（真假值的写法同对照实现）：`1` / `true` / `yes` / `on` 为真，`0` / `false` / `no` / `off` 为假（去首尾空白、
+/// 不分大小写），别的值与没设是 None。
+fn switch(env: &EnvSnapshot, name: &str) -> Option<bool> {
+    let value = env.raw(name)?;
     match rust_cli_base::js::string::trim(value)
         .to_lowercase()
         .as_str()

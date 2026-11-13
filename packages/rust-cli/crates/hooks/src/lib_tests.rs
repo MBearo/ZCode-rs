@@ -206,3 +206,36 @@ async fn http_and_agent_hooks() {
     let body: Value = serde_json::from_str(&request.body).unwrap();
     assert_eq!(body["hook_event_name"], "Stop");
 }
+
+/// 子代理里的 prompt hook 的请求带事件上下文的顶层会话（docs/specs/rust-cli/platform.md §5.3）：经宿主取账号凭据的来源按它找会话；
+/// 以前请求只带子会话，子代理里取不到凭据。
+#[tokio::test]
+async fn a_prompt_hook_in_a_subagent_names_the_root_session() {
+    let env = Arc::new(ScriptedEnv::with(&[]));
+    let model = Arc::new(rust_cli_kernel_api::testing::ScriptedModel::new(vec![
+        rust_cli_kernel_api::testing::text_response(&["{\"ok\": true}"]),
+    ]));
+    let settings = json!({"hooks": {"PreToolUse": [{"matcher": "Read", "hooks": [{"type": "prompt", "prompt": "Fine?"}]}]}});
+    let engine = HookEngine::with_config(
+        HookPorts {
+            model: Some(model.clone()),
+            ..ports(env)
+        },
+        config(&settings),
+    );
+    let mut pre = event(
+        HookEventName::PreToolUse,
+        json!({"tool_name": "Read", "tool_input": {}, "tool_use_id": "toolu_1"}),
+    );
+    pre.context = HookContext {
+        agent: Some(rust_cli_kernel_api::ids::AgentId::new("agent_1")),
+        root: Some(rust_cli_kernel_api::ids::SessionId::new("sess_root")),
+        selection: Some(rust_cli_kernel_api::testing::selection()),
+        ..HookContext::default()
+    };
+    engine.run(pre, CancellationToken::new()).await;
+    assert_eq!(
+        model.requests()[0].options.root,
+        Some(rust_cli_kernel_api::ids::SessionId::new("sess_root"))
+    );
+}

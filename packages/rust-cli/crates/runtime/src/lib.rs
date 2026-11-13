@@ -10,13 +10,16 @@ mod agents;
 mod assemble;
 mod catalog;
 mod config;
+mod deletion;
 mod directory;
+mod dirs;
 mod export;
 mod ext;
 mod kernel;
 mod late;
 mod listings;
 mod permissions;
+mod plugin_references;
 mod projects;
 mod table;
 mod usage;
@@ -25,7 +28,7 @@ mod workspace_sessions;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use rust_cli_agents::{AgentCatalog, MemoryTaskLists};
+use rust_cli_agents::AgentCatalog;
 use rust_cli_base::TaskScope;
 use rust_cli_ext::Ext;
 use rust_cli_hooks::HookEngine;
@@ -34,10 +37,10 @@ use rust_cli_kernel_api::clock::{Clock, Ids};
 use rust_cli_kernel_api::default_model::DefaultModel;
 use rust_cli_kernel_api::env::Operations;
 use rust_cli_kernel_api::env_registry::EnvironmentRegistry;
-use rust_cli_kernel_api::ids::{OwnerEpoch, SessionId, TraceId};
+use rust_cli_kernel_api::ids::{SessionId, TraceId};
 use rust_cli_kernel_api::machine::MachineEnv;
 use rust_cli_kernel_api::model::ModelPort;
-use rust_cli_kernel_api::orchestration::{Compactor, QueryRunner};
+use rust_cli_kernel_api::orchestration::{Compactor, QueryRunner, ToolRegistry};
 use rust_cli_kernel_api::permission::PermissionMode;
 use rust_cli_kernel_api::session_api::{
     CreateSession, Kernel, KernelError, SessionHandle, StartSource,
@@ -54,11 +57,16 @@ use table::{Closer, OpenSessions};
 use crate::assemble::SurfaceTraits;
 
 pub use ext::{ExtConfig, Extensions};
+pub use plugin_references::PluginReference;
+/// 内存里的任务清单：不接本地存储的入口（测试、库形态的云宿主）交给 [`LocalKernel::with_extensions`]。
+pub use rust_cli_agents::MemoryTaskLists;
+pub use rust_cli_agents::SubagentLaunch;
 pub use rust_cli_compact::{AutoCompactAt, CompactConfig, Thresholds as CompactThresholds};
-pub use rust_cli_context::{Attribution, ContextConfig, OutputStyle, Surface};
+pub use rust_cli_context::{Attribution, ContextConfig, Surface};
+pub use rust_cli_ext::PluginEntry;
 // hooks 快照（`LocalKernel::replace_hooks` 的参数）：前端的测试组装它不必依赖 hooks crate（修复线 F37 的 TUI 测试）。
 pub use rust_cli_hooks::{HookSource, HooksConfig, HooksSettings};
-pub use rust_cli_query::{RequestLimits, ThinkingTokens};
+pub use rust_cli_query::{RequestLimits, StopHookCap, ThinkingTokens};
 pub use rust_cli_session::{PeerDeps, TitleModel};
 pub use rust_cli_tools::BashTimeouts;
 
@@ -92,6 +100,9 @@ pub struct Defaults {
     pub task_tools: Option<bool>,
     /// 入口按环境变量给的上限（cli-args.md §9，修复线 F42）。
     pub limits: Limits,
+    /// 新开的会话起始带的附加工作目录（入口检查过的 `--add-dir`，docs/specs/rust-cli/session-dirs.md §3.4）：建会话与冷打开时
+    /// 复制进会话，之后只读会话的那一份。App 的共享进程不读命令行参数，是空的。
+    pub additional_directories: Vec<rust_cli_kernel_api::env::EnvPath>,
 }
 
 /// 入口按环境变量给的开关（cli-args.md §9.1–§9.3，修复线 F42）：主循环的输出上限与 thinking、Bash 的超时；工作线 F89 加
@@ -104,8 +115,17 @@ pub struct Limits {
     /// Bash 工具（模型的调用与 bash 模式）的缺省与最大超时。
     pub bash: BashTimeouts,
     /// `ZCODE_FORK_SUBAGENT`（对照实现有同义的开关，修复线 L-A，agents.md §8.1.1）：Some(true) 打开 fork
-    /// 子代理（`-p` 也开），Some(false) 关掉，None 按形态（交互会话开，`-p` 关）。
+    /// 子代理（`-p` 也开），Some(false) 关掉，None 按形态（交互会话开，`-p` 关）。App 的组装没设变量时给 Some(false)
+    /// （agents.md §8.2.1）。
     pub fork_subagent: Option<bool>,
+    /// `ZCODE_SUBAGENT_BACKGROUND`（agents.md §8.2.2）：模型没给 `run_in_background` 时子代理在后台还是前台。
+    pub subagent_launch: SubagentLaunch,
+    /// 回合被停止或失败之后扣住排队的输入（session-lifecycle.md §10.6，02 §11 C2：App 照 Node）：v5 前端打开；TUI 与
+    /// `-p` 关着，停止之后照旧自动开下一条。
+    pub hold_queue: bool,
+    /// 主线程请求接着已定前缀组装（request-prefix.md §2）：产品的入口打开（模型端口是 model 的 `ProviderModel`，它认前缀计划）；
+    /// 缺省关，内核的单测与测试替身看到的仍是整段消息。
+    pub request_prefix: bool,
 }
 
 pub struct LocalKernel {
@@ -113,6 +133,8 @@ pub struct LocalKernel {
     ports: Ports,
     defaults: Defaults,
     runner: Arc<dyn QueryRunner>,
+    /// 主线程的工具注册表（agents 的那一份）：会话 actor 的斜杠命令、`@` 提及与 bash 模式的工具上下文用它（tools-more.md §3.5）。
+    tools: Arc<dyn ToolRegistry>,
     /// 子代理的信号来源（后台子代理的通知、任务清单变化），交给每个会话 actor。
     agents: Arc<dyn AgentSignals>,
     /// 定时任务的唤醒与到期任务（tools-more.md §10.4）；`-p` 不触发，是 `NoCron`。
@@ -142,6 +164,17 @@ pub struct LocalKernel {
     peers: rust_cli_session::PeerDeps,
     /// 父会话关闭之后旧会话的询问入口（进程级，agents.md §4.1.2，工作线 F72）：每个会话 actor 共用这一份。
     detached: Arc<rust_cli_session::DetachedAsks>,
+    /// 输入账本（入口注入，`Extensions::journal`）：会话 actor 的接纳与取消、冷加载的待处理输入、输入的回执都经它。
+    journal: Arc<dyn rust_cli_kernel_api::input_journal::InputJournal>,
+    /// 会话的策略（入口注入，`Extensions::policy`）。
+    policy: rust_cli_kernel_api::session_policy::SessionPolicy,
+    /// fork 出的会话继承的附加目录（session-dirs.md §12.5）：会话 actor 在 fork 时记下，冷加载子会话时取走。
+    forks: Arc<rust_cli_session::ForkDirectories>,
+    /// 新会话现在会钉的模型可见输入（docs/specs/rust-cli/context.md §15.3）：入口经 [`Self::with_prompt`] 给（命令行的
+    /// `--system-prompt` / `--append-system-prompt` 与前端能力）；缺省是空的那一份。建会话、冷打开与压缩后的重钉按它。
+    prompt: Arc<rust_cli_kernel_api::session_prompt::SessionPrompt>,
+    /// 前端层（入口注入，`Extensions::frontend_prompt`）：context 与每个会话 actor 共用这一份。
+    frontend_prompt: Option<Arc<dyn rust_cli_kernel_api::frontend_prompt::FrontendPrompt>>,
 }
 
 impl LocalKernel {
@@ -208,27 +241,38 @@ impl LocalKernel {
         let operations = Operations::new(ports.ids.generation(), ports.ids.clone());
         // 各能力拿会话主 env 的端口：规则文件、记忆、插件、skills 与 git 都跟着主 env（deployment.md §8、§10）。
         let machine = ports.environments.primary_machine();
-        let hooks = assemble::hooks(&ports, &operations);
+        // 插件在入口层组装的第二段已经加载好（ext.md §4.0）：agent 文件与 hooks 在这里一次交给各自的目录与引擎。
+        let (plugin_agents, plugin_hooks) = ext::plugin_parts(&extensions.config.plugins);
+        let hooks = assemble::hooks(&ports, &operations, plugin_hooks);
         let traits = SurfaceTraits::new(
             matches!(context.surface, Surface::Print),
             extensions.streaming_input,
         );
         let late = Arc::new(late::LateCompactor::default());
-        let gate = assemble::gate(&ports);
+        let gate = assemble::gate(&ports, &defaults, extensions.policy.session_rules);
         let base = assemble::base_tools(&ports, &defaults, &extensions, (traits, &gate));
         let ext = assemble::ext(
             &ports,
-            (&gate, scope.spawner()),
+            (&gate, scope.spawner(), &hooks),
             base.registry.clone(),
-            (extensions.config.clone(), traits),
+            (&extensions, traits, &defaults),
         );
         // agent 清单（context）与 Agent 工具共用一个目录：插件 agent 设置一次，两处同时看到（L12）。
-        let agent_catalog = Arc::new(AgentCatalog::new(
-            machine.info().clone(),
-            machine.files().clone(),
-        ));
-        let assembler = assemble::context(&ports, context, (&agent_catalog, &base, &ext));
+        let agent_catalog = Arc::new(
+            AgentCatalog::new(machine.info().clone(), machine.files().clone())
+                .with_plugins(plugin_agents),
+        );
+        let assembler = assemble::context(
+            &ports,
+            (context, extensions.frontend_prompt.clone()),
+            (&agent_catalog, &base, &ext),
+        );
         let sessions = OpenSessions::default();
+        // 主线程请求的已定前缀（request-prefix.md §2、§3）：入口打开时才有，按会话一条，会话关闭时释放。
+        let prefixes = defaults
+            .limits
+            .request_prefix
+            .then(|| Arc::new(rust_cli_query::RequestPrefixes::default()));
         let closer = Arc::new(Closer {
             sessions: Arc::downgrade(&sessions),
             scoped: table::SessionScoped {
@@ -236,13 +280,14 @@ impl LocalKernel {
                 read_files: base.read_files.clone(),
                 worktrees: base.worktrees.clone(),
                 gate: gate.clone(),
-                mcp: ext.mcp().clone(),
+                ext: ext.clone(),
+                prefixes: prefixes.clone(),
             },
         });
         let parts = assemble::query_parts(
             &ports,
             (&assembler, &ext, &gate, &hooks),
-            (&late, operations),
+            (&late, operations, prefixes),
             (&defaults, traits),
         );
         let agents = assemble::agents(
@@ -251,7 +296,7 @@ impl LocalKernel {
             (&late, scope.spawner(), &extensions.peers),
             (&defaults, traits),
         );
-        // 两处晚绑定（late.rs）：ToolSearch 的目录看 agents 的注册表；任务提醒读 agents 的清单（agents 要用上下文）。
+        // 两处晚绑定（late.rs）：延迟工具清单的目录看 agents 的注册表；任务提醒读 agents 的清单（agents 要用上下文）。
         let tools = agents.registry();
         base.catalog.bind(&tools);
         assembler.bind_tasks(agents.task_reader());
@@ -272,9 +317,12 @@ impl LocalKernel {
             compact,
         );
         // 第三处晚绑定：主循环与子循环拿到的压缩器句柄。
-        late.bind(compactor.clone());
+        late.bind(&compactor);
         let operations = parts.operations.clone();
-        let parts = QueryParts { tools, ..parts };
+        let parts = QueryParts {
+            tools: tools.clone(),
+            ..parts
+        };
         let runner = agents.track(Arc::new(QueryLoop::new(parts)));
         let detached = Arc::new(rust_cli_session::DetachedAsks::new(
             ports.store.clone(),
@@ -284,6 +332,7 @@ impl LocalKernel {
             ports,
             defaults,
             runner,
+            tools,
             agents: agents.signals(),
             cron: if traits.interactive {
                 base.cron.signals()
@@ -304,16 +353,24 @@ impl LocalKernel {
             closer,
             peers: extensions.peers,
             detached,
+            journal: extensions.journal,
+            policy: extensions.policy,
+            forks: Arc::default(),
+            prompt: Arc::default(),
+            frontend_prompt: extensions.frontend_prompt,
         }
     }
 
-    /// 加载插件、开始连接 MCP 服务器（不等待连接完成，ext.md §3.3）。插件的 agent 文件交给 agent
-    /// 目录、hooks 登记到 hooks 引擎（ext.md §4，L12）；返回时两者都已生效，之后才开会话。
-    pub async fn start_extensions(&self) {
-        let plugins = self.ext.start().await;
-        let (agents, hooks) = ext::plugin_parts(&plugins);
-        self.agent_catalog.set_plugins(agents);
-        self.hooks.register_plugins(hooks);
+    /// 开始连接 MCP 服务器（不等待连接完成，ext.md §3.3）。插件在内核构造之前已加载好，agent 文件与 hooks 在构造时
+    /// 交给了 agent 目录与 hooks 引擎（ext.md §4.0）。
+    pub fn start_extensions(&self) {
+        self.ext.start();
+    }
+
+    /// 本进程刚写下一个工作区声明的信任（App 形态，docs/specs/rust-cli/ext.md §3.1 与 18-mcp-trust.md §12.4 的补连）：内核级的同名服务器没准入
+    /// 时重启它的连接任务一次；会话级的不重放，下一个会话打开时按新记录连。
+    pub async fn readmit_mcp(&self, server: &str) {
+        self.ext.mcp().readmit(server).await;
     }
 
     /// `-p` 在第一个请求前的 MCP 等待（ext.md §3.3.1，修复线 F36）：alwaysLoad 的服务器与 prewait，到期就开跑，
@@ -343,3 +400,15 @@ mod metering_tests;
 #[cfg(test)]
 #[path = "closing_tests.rs"]
 mod closing_tests;
+
+#[cfg(test)]
+#[path = "draft_tests.rs"]
+mod draft_tests;
+
+#[cfg(test)]
+#[path = "delete_tests.rs"]
+mod delete_tests;
+
+#[cfg(test)]
+#[path = "create_tests.rs"]
+mod create_tests;

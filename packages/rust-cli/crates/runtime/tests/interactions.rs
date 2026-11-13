@@ -143,6 +143,7 @@ mod interactions {
                 search_tools: false,
                 task_tools: None,
                 limits: Default::default(),
+                additional_directories: Vec::new(),
             },
         )
     }
@@ -155,6 +156,9 @@ mod interactions {
                 selection: selection(),
                 mode: PermissionMode::Default,
                 plan: false,
+                persistence: rust_cli_kernel_api::session_api::Persistence::Immediate,
+                additional_directories: Vec::new(),
+                preferences: Default::default(),
             })
             .await
             .unwrap();
@@ -166,8 +170,9 @@ mod interactions {
             id: CommandId::new(id),
             command: Command::Submit {
                 text: text.to_owned(),
-                attachments: Vec::new(),
+                extras: Default::default(),
                 delivery: Delivery::Queue,
+                target: None,
             },
         }
     }
@@ -238,7 +243,7 @@ mod interactions {
         session
             .send(CommandEnvelope {
                 id: CommandId::new("i1"),
-                command: Command::Interrupt,
+                command: Command::Interrupt { target: None },
             })
             .await;
         // 中断时被拒绝的调用直接交付拒绝结果（没有 ToolDone）：等它的结果消息。
@@ -266,10 +271,13 @@ mod interactions {
                 command: Command::ResolveInteraction {
                     interaction,
                     answer: rust_cli_kernel_api::orchestration::PermissionAnswer::Allow {
-                        remember: vec![rust_cli_kernel_api::permission::PermissionRule {
-                            tool: "Read".to_owned(),
-                            content: Some("//etc/**".to_owned()),
-                        }],
+                        remember:
+                            rust_cli_kernel_api::permission_updates::PermissionUpdate::always_allow(
+                                vec![rust_cli_kernel_api::permission::PermissionRule {
+                                    tool: "Read".to_owned(),
+                                    content: Some("//etc/**".to_owned()),
+                                }],
+                            ),
                     }
                     .into(),
                 },
@@ -328,10 +336,13 @@ mod interactions {
                 command: Command::ResolveInteraction {
                     interaction,
                     answer: rust_cli_kernel_api::orchestration::PermissionAnswer::Allow {
-                        remember: vec![rust_cli_kernel_api::permission::PermissionRule {
-                            tool: "Read".to_owned(),
-                            content: Some("//etc/**".to_owned()),
-                        }],
+                        remember:
+                            rust_cli_kernel_api::permission_updates::PermissionUpdate::always_allow(
+                                vec![rust_cli_kernel_api::permission::PermissionRule {
+                                    tool: "Read".to_owned(),
+                                    content: Some("//etc/**".to_owned()),
+                                }],
+                            ),
                     }
                     .into(),
                 },

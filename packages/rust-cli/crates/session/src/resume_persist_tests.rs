@@ -2,7 +2,7 @@
 //! 提交写进存储，排在这一批最前面；只打开不续写时不写。会话里切过去时（`Command::StoreResumeSentinel`）马上单独写一批。
 use std::sync::Arc;
 
-use rust_cli_kernel_api::ids::{MessageId, OwnerEpoch, SessionId};
+use rust_cli_kernel_api::ids::{MessageId, SessionId};
 use rust_cli_kernel_api::message::{
     AssistantMessage, ContentBlock, Message, StopReason, UserMessage, UserOrigin,
 };
@@ -38,9 +38,11 @@ fn answer(id: &str, text: &str) -> Message {
 /// 存储里放好 `history`，会话从存储打开。
 async fn opened(history: Vec<Message>) -> crate::test_support::Built {
     let store = Arc::new(MemoryStore::default());
-    store.create(meta()).await.unwrap();
+    store
+        .create(meta(), rust_cli_kernel_api::testing::no_facts())
+        .await
+        .unwrap();
     let batch = FactBatch {
-        owner_epoch: OwnerEpoch::LOCAL,
         command: None,
         facts: history
             .iter()

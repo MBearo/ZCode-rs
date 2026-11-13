@@ -170,4 +170,16 @@ async fn a_user_interrupt_rejects_running_tools_and_appends_the_interruption() {
             text: "[Request interrupted by user for tool use]".to_owned()
         }]
     );
+    // 被停止的调用告诉会话它是取消，不是工具自己的失败（session-lifecycle.md §10.17）。
+    let finished: Vec<bool> = sink
+        .events()
+        .iter()
+        .filter_map(|event| match event {
+            rust_cli_kernel_api::orchestration::QueryEvent::ToolFinished { cancelled, .. } => {
+                Some(*cancelled)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(finished, [true]);
 }

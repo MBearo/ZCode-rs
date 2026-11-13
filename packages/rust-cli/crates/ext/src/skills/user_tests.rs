@@ -7,7 +7,7 @@ use rust_cli_kernel_api::permission::PermissionMode;
 use rust_cli_kernel_api::testing::{MemoryEnvironment, SequentialIds};
 use rust_cli_kernel_api::user_command::{
     ExpandedKind, ExpandedMessage, Expansion, LOCAL_COMMAND_CAVEAT_SOURCE, LOCAL_COMMAND_SOURCE,
-    UserCommands,
+    UserCommandKind, UserCommands,
 };
 
 use super::*;
@@ -193,7 +193,7 @@ async fn a_denied_inline_command_is_reported_without_a_query() {
 async fn completion_lists_user_invocable_skills_in_catalog_order() {
     let env = env();
     let listed = commands(env)
-        .commands(&crate::test_support::workspace())
+        .commands(&crate::test_support::workspace(), &[])
         .await;
     let names: Vec<&str> = listed
         .iter()
@@ -221,6 +221,24 @@ async fn completion_lists_user_invocable_skills_in_catalog_order() {
     );
     assert_eq!(listed[1].description, "Greet someone by name");
     assert_eq!(listed[1].argument_hint.as_deref(), Some("<name>"));
+    // 来源（ext.md §2.7）：文件 skill 是 skill，内置的三条归命令（App 的 `/` 面板照 v4 分区）
+    let kinds: Vec<(&str, UserCommandKind)> = listed
+        .iter()
+        .filter(|command| !command.hidden)
+        .map(|command| (command.name.as_str(), command.kind))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("denied", UserCommandKind::Skill),
+            ("greet", UserCommandKind::Skill),
+            ("helper", UserCommandKind::Skill),
+            ("plain", UserCommandKind::Skill),
+            ("loop", UserCommandKind::Command),
+            ("init", UserCommandKind::Command),
+            ("security-review", UserCommandKind::Command),
+        ]
+    );
 }
 
 #[test]

@@ -168,7 +168,7 @@ fn find<'a>(nodes: &'a [Node], parts: &[&str]) -> &'a Node {
 /// 顶层是卡的五个组：次序与档同卡的图例（大的在前），数是组里用掉的类别之和；延迟的类别不算进组。
 #[test]
 fn the_top_rows_are_the_card_groups_largest_first() {
-    let nodes = outline(&sample(), &Places::default());
+    let nodes = outline(crate::ui::i18n::Lang::En, &sample(), &Places::default());
     let top: Vec<_> = nodes
         .iter()
         .map(|n| (n.name.as_str(), n.tokens, n.rank))
@@ -204,7 +204,7 @@ fn the_top_rows_are_the_card_groups_largest_first() {
 /// 每一层大的在前，按需加载的行在最后（不算进合计）；明细的和等于它的那一行。
 #[test]
 fn each_level_is_largest_first_with_quiet_rows_last() {
-    let nodes = outline(&sample(), &Places::default());
+    let nodes = outline(crate::ui::i18n::Lang::En, &sample(), &Places::default());
     let messages = find(&nodes, &["messages"]);
     let kinds: Vec<_> = messages.kids.iter().map(|n| n.name.as_str()).collect();
     assert_eq!(
@@ -267,7 +267,7 @@ fn memory_files_show_short_paths() {
         root: "/Users/dev/project",
         home: Some("/Users/dev"),
     };
-    let nodes = outline(&usage, &places);
+    let nodes = outline(crate::ui::i18n::Lang::En, &usage, &places);
     let memory = find(&nodes, &["system", "Memory files"]);
     let shown: Vec<_> = memory
         .kids
@@ -292,7 +292,7 @@ fn rows_without_detail_cannot_open() {
     usage.tool_results.clear();
     usage.prompt_sections.clear();
     usage.system_tools.clear();
-    let nodes = outline(&usage, &Places::default());
+    let nodes = outline(crate::ui::i18n::Lang::En, &usage, &Places::default());
     assert!(find(&nodes, &["messages"]).kids.is_empty());
     assert_eq!(find(&nodes, &["messages"]).note, "");
     assert!(find(&nodes, &["system", "System prompt"]).kids.is_empty());
@@ -303,7 +303,7 @@ fn rows_without_detail_cannot_open() {
 /// 按键：↓ 移动，⏎/→ 打开，← 在开着的行上合上、在合着的行或叶子上去上一层；合上时下面开着的一起忘掉。
 #[test]
 fn keys_open_close_and_walk_by_path() {
-    let nodes = outline(&sample(), &Places::default());
+    let nodes = outline(crate::ui::i18n::Lang::En, &sample(), &Places::default());
     let mut open = BTreeSet::new();
     let mut chosen = Path::new();
     step(&nodes, &mut open, &mut chosen, Move::Toggle);
@@ -337,7 +337,7 @@ fn keys_open_close_and_walk_by_path() {
 /// 选中的路径不在了（刷新后那一行没了、或上一层合上了）：选它还在的最近的上一层，都不在时第一行。
 #[test]
 fn a_missing_choice_falls_back_to_its_nearest_ancestor() {
-    let nodes = outline(&sample(), &Places::default());
+    let nodes = outline(crate::ui::i18n::Lang::En, &sample(), &Places::default());
     let open = BTreeSet::from([path(&["messages"])]);
     let rows = visible(&nodes, &open);
     let gone = path(&["messages", "Tool results", "Read"]);

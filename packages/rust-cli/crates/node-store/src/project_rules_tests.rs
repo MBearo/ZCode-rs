@@ -32,7 +32,10 @@ async fn always_allow_rules_follow_the_node_ruleset() {
     let test = TestStore::new();
     let session = SessionId::new("sess_rules");
     test.store
-        .create(meta("sess_rules", ROOT, ""))
+        .create(
+            meta("sess_rules", ROOT, ""),
+            crate::tests::batch(None, vec![]),
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -88,7 +91,10 @@ async fn the_legacy_permission_table_is_read_and_keys_keep_their_order() {
     let test = TestStore::new();
     let session = SessionId::new("sess_legacy");
     test.store
-        .create(meta("sess_legacy", ROOT, ""))
+        .create(
+            meta("sess_legacy", ROOT, ""),
+            crate::tests::batch(None, vec![]),
+        )
         .await
         .unwrap();
     test.connection()
@@ -122,7 +128,13 @@ async fn the_legacy_permission_table_is_read_and_keys_keep_their_order() {
 async fn an_unreadable_ruleset_is_not_overwritten() {
     let test = TestStore::new();
     let session = SessionId::new("sess_bad");
-    test.store.create(meta("sess_bad", ROOT, "")).await.unwrap();
+    test.store
+        .create(
+            meta("sess_bad", ROOT, ""),
+            crate::tests::batch(None, vec![]),
+        )
+        .await
+        .unwrap();
     test.connection()
         .execute(
             "insert into local_setting values ('project', 'proj_users-dev-repo', 'permission', 'ruleset', '[1]', 1, 1, 1)",
@@ -225,5 +237,121 @@ async fn permissions_changes_add_and_remove_in_one_transaction() {
             )
             .await
             .is_err()
+    );
+}
+
+/// hook 的 `replaceRules` / `removeRules` 落在本机（permission-updates.md §2.3）：只动那一类，其余键与键序不变，去重同 Node。
+#[tokio::test]
+async fn hook_updates_replace_and_remove_one_kind_of_rules() {
+    let test = TestStore::new();
+    let session = SessionId::new("sess_edit");
+    test.store
+        .create(
+            meta("sess_edit", ROOT, ""),
+            crate::tests::batch(None, vec![]),
+        )
+        .await
+        .unwrap();
+    test.connection()
+        .execute(
+            "insert into local_setting values ('project', 'proj_users-dev-repo', 'permission', 'ruleset', ?, 1, 1, 1)",
+            [r#"{"allow":[{"toolName":"Read"},{"toolName":"Glob"}],"extra":true,"deny":[{"toolName":"Write"}]}"#],
+        )
+        .unwrap();
+    let facts = vec![
+        Fact::PermissionRulesReplaced {
+            behavior: RuleBehavior::Allow,
+            rules: vec![rule("Bash", Some("ls *")), rule("Bash", Some("ls *"))],
+        },
+        Fact::PermissionRulesRemoved {
+            behavior: RuleBehavior::Deny,
+            rules: vec![rule("Write", None), rule("Edit", None)],
+        },
+    ];
+    test.store
+        .commit(&session, batch(None, facts))
+        .await
+        .unwrap();
+    assert_eq!(
+        setting(&test)[0][4],
+        r#"{"allow":[{"toolName":"Bash","ruleContent":"ls *"}],"extra":true,"deny":[],"version":1}"#
+    );
+    let read = test.store.project_rules(&workspace()).await.unwrap();
+    assert_eq!(read.allow, [rule("Bash", Some("ls *"))]);
+    assert!(read.deny.is_empty());
+}
+
+/// 记住的附加工作目录（permission-updates.md §2.3、§6）：`additionalDirectories` 追加去重、可以去掉，读回成内核缺省用的值；
+/// 规则与不认识的键原样。
+#[tokio::test]
+async fn remembered_directories_live_in_the_ruleset() {
+    let test = TestStore::new();
+    let session = SessionId::new("sess_dirs");
+    test.store
+        .create(
+            meta("sess_dirs", ROOT, ""),
+            crate::tests::batch(None, vec![]),
+        )
+        .await
+        .unwrap();
+    test.connection()
+        .execute(
+            "insert into local_setting values ('project', 'proj_users-dev-repo', 'permission', 'ruleset', ?, 1, 1, 1)",
+            [r#"{"version":1,"allow":[{"toolName":"Read"}],"extra":true}"#],
+        )
+        .unwrap();
+    let dir = |path: &str| EnvPath::new(path);
+    let remembered = Fact::DirectoriesRemembered {
+        directories: vec![
+            dir("/Users/dev/a"),
+            dir("/Users/dev/b"),
+            dir("/Users/dev/a"),
+        ],
+    };
+    test.store
+        .commit(&session, batch(None, vec![remembered]))
+        .await
+        .unwrap();
+    assert_eq!(
+        setting(&test)[0][4],
+        r#"{"version":1,"allow":[{"toolName":"Read"}],"extra":true,"additionalDirectories":["/Users/dev/a","/Users/dev/b"]}"#
+    );
+    let forgotten = Fact::DirectoriesForgotten {
+        directories: vec![dir("/Users/dev/a")],
+    };
+    test.store
+        .commit(&session, batch(None, vec![forgotten]))
+        .await
+        .unwrap();
+    let read = test.store.project_rules(&workspace()).await.unwrap();
+    assert_eq!(read.additional_directories, [dir("/Users/dev/b")]);
+    assert_eq!(read.allow, [rule("Read", None)]);
+    // 没有会话时（`/add-dir` 的草稿）经 `LocalSettings::remember_directories`：同一种写法。
+    test.store
+        .remember_directories(&workspace(), vec![dir("/Users/dev/c"), dir("/Users/dev/b")])
+        .await
+        .unwrap();
+    assert_eq!(
+        test.store
+            .project_rules(&workspace())
+            .await
+            .unwrap()
+            .additional_directories,
+        [dir("/Users/dev/b"), dir("/Users/dev/c")]
+    );
+    // 值不是字符串的项读成没有（Node 写的值只会是字符串，读法不因一项坏值丢掉别的）。
+    test.connection()
+        .execute(
+            "update local_setting set value = ? where key = 'ruleset'",
+            [r#"{"additionalDirectories":["/Users/dev/d",3]}"#],
+        )
+        .unwrap();
+    assert_eq!(
+        test.store
+            .project_rules(&workspace())
+            .await
+            .unwrap()
+            .additional_directories,
+        [dir("/Users/dev/d")]
     );
 }

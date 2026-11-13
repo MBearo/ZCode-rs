@@ -141,3 +141,12 @@ impl Account for PlatformAccount {
         .boxed()
     }
 }
+
+/// 单击回答里的链接时打开它（tui-select.md §10）：同登录的打开浏览器（`login::open_browser`），启动成功即算打开。
+pub(super) struct BrowserOpener;
+
+impl rust_cli_tui::services::Opener for BrowserOpener {
+    fn open(&self, url: &str) -> Result<(), String> {
+        crate::commands::login::open_browser(url)
+    }
+}

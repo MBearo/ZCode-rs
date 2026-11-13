@@ -1,5 +1,5 @@
 //! `zcode update` 的真实进程（docs/specs/rust-cli/update.md §8、§9，工作线 F48）：临时 HOME、临时 PATH 里放假的包管理器
-//! （把参数写进文件），不运行真的 npm、不联网。工作线 F66 起三平台都编译：假的包管理器是 sh 脚本，起包管理器的两项只在
+//! （把参数写进文件），最新版本来自本地的假注册表（`_ZCODE_ASSUME_NPM_REGISTRY`），不运行真的 npm、不联网。工作线 F66 起三平台都编译：假的包管理器是 sh 脚本，起包管理器的两项只在
 //! Unix 上跑（Windows 上不在本进程执行，见 `windows_process.rs`）；其余不起包管理器的三平台相同。
 #![allow(
     clippy::disallowed_methods,
@@ -10,6 +10,7 @@
     reason = "集成测试：辅助函数不在 #[test] 里，clippy 的测试豁免覆盖不到"
 )]
 
+mod npm_registry;
 mod system_env;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
@@ -51,6 +52,7 @@ fn zcode(home: &Path, args: &[&str], vars: &[(&str, &str)]) -> Output {
         )
         .env("FAKE_LOG", home.join("calls.log"))
         .env("ZCODE_DATA_BASE_DIR", home)
+        .env("_ZCODE_ASSUME_NPM_REGISTRY", npm_registry::url())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -100,14 +102,14 @@ fn without_a_marker_the_update_command_asks_for_a_manual_update() {
     assert_eq!(names, ["bin"]);
 }
 
-/// 有标记：不检查版本，直接按安装方式执行，stdio 继承，打印 update.md §8 的文字。
+/// 有标记：先查最新版本，按安装方式装这个版本，stdio 继承，打印 update.md §8 的文字（前后两个版本）。
 #[cfg(unix)]
 #[test]
 fn the_update_command_runs_the_package_manager_of_the_launcher() {
     for (marker, expected) in [
-        ("ZCODE_MANAGED_BY_NPM", "npm install -g @scope/zcode"),
-        ("ZCODE_MANAGED_BY_PNPM", "pnpm add -g @scope/zcode"),
-        ("ZCODE_MANAGED_BY_BUN", "bun install -g @scope/zcode"),
+        ("ZCODE_MANAGED_BY_NPM", "npm install -g @scope/zcode@0.1.55"),
+        ("ZCODE_MANAGED_BY_PNPM", "pnpm add -g @scope/zcode@0.1.55"),
+        ("ZCODE_MANAGED_BY_BUN", "bun install -g @scope/zcode@0.1.55"),
     ] {
         let home = tempfile::tempdir().unwrap();
         fake_managers(&home.path().join("bin"));
@@ -122,7 +124,7 @@ fn the_update_command_runs_the_package_manager_of_the_launcher() {
         assert_eq!(
             text(&output.stdout),
             format!(
-                "\nUpdating ZCode via `{expected}`...\nfake {program} output\n\n🎉 Update ran successfully! Please restart ZCode.\n"
+                "\nUpdating ZCode 0.1.0 → 0.1.55 via `{expected}`...\nfake {program} output\n\n🎉 Updated ZCode from 0.1.0 to 0.1.55. Please restart ZCode.\n"
             )
         );
         assert!(output.stderr.is_empty(), "{output:?}");
@@ -140,11 +142,11 @@ fn a_failed_update_reports_the_status_and_exits_with_one() {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert_eq!(
         text(&output.stderr),
-        "Error: `npm install -g @scope/zcode` failed with status exit status: 7\n"
+        "Error: `npm install -g @scope/zcode@0.1.55` failed with status exit status: 7\n"
     );
     assert_eq!(
         text(&output.stdout),
-        "\nUpdating ZCode via `npm install -g @scope/zcode`...\nfake npm output\n"
+        "\nUpdating ZCode 0.1.0 → 0.1.55 via `npm install -g @scope/zcode@0.1.55`...\nfake npm output\n"
     );
 }
 
@@ -180,10 +182,10 @@ fn the_update_command_has_commander_help_and_errors() {
     );
 }
 
-/// Windows 的交接（update.md §8.1，工作线 F66）：有交接变量时 `zcode update` 只写交接文件（目标是 `latest`），不打印、
+/// Windows 的交接（update.md §8.1，工作线 F66）：有交接变量时 `zcode update` 只写交接文件（目标是查到的最新版本），不打印、
 /// 以 0 退出、不起包管理器；启动器在它退出后执行。二进制只看变量，不看平台，所以在 macOS 上也能测。
 #[test]
-fn with_a_handoff_the_update_command_writes_latest_and_runs_nothing() {
+fn with_a_handoff_the_update_command_writes_the_latest_version_and_runs_nothing() {
     let home = tempfile::tempdir().unwrap();
     fake_managers(&home.path().join("bin"));
     let handoff = home.path().join("zcode-update-handoff.json");
@@ -197,7 +199,7 @@ fn with_a_handoff_the_update_command_writes_latest_and_runs_nothing() {
     assert_eq!(calls(home.path()), "");
     assert_eq!(
         std::fs::read_to_string(&handoff).unwrap(),
-        "{\"version\":\"latest\"}\n"
+        "{\"version\":\"0.1.55\"}\n"
     );
     // 没有标记（未知安装）时交接变量不起作用：照旧报错，不写文件。
     std::fs::remove_file(&handoff).unwrap();

@@ -39,8 +39,10 @@ pub(crate) fn rough(text: &str, per: u64) -> u64 {
 pub(crate) fn block(block: &ContentBlock, per: u64) -> u64 {
     match block {
         ContentBlock::Text { text } => rough(text, per),
-        // 每张图的估计与压缩共用（2000，F55）。
-        ContentBlock::Image { .. } => rust_cli_compact::IMAGE_TOKENS,
+        // 每张图的估计与压缩共用（2000，F55）；用户附上的 PDF 同图片（model.md §10.6）。
+        ContentBlock::Image { .. } | ContentBlock::Document { .. } => {
+            rust_cli_compact::IMAGE_TOKENS
+        }
         other => rough(&serde_json::to_string(other).unwrap_or_default(), per),
     }
 }

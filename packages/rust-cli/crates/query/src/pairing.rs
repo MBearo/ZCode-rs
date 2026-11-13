@@ -53,11 +53,28 @@ fn missing(id: &ToolUseId) -> ApiContent {
     })
 }
 
+/// 出现过的 tool_use id。记切点时（`added` 有值）另记下切点之后新见到的，结束时减掉就是切点处的集合（request-prefix.md §4）。
+struct Seen {
+    ids: HashSet<ToolUseId>,
+    added: Option<Vec<ToolUseId>>,
+}
+
+impl Seen {
+    /// 第一次见到时为真。
+    fn insert(&mut self, id: &ToolUseId) -> bool {
+        let new = self.ids.insert(id.clone());
+        if new && let Some(added) = &mut self.added {
+            added.push(id.clone());
+        }
+        new
+    }
+}
+
 /// assistant 的块：去掉已出现过的 tool_use、没有结果引用的服务端调用与放错地方的 tool_result；去掉的块前后都是
 /// thinking 时换成说明文字，一个块都不剩时放一个说明块。返回新的块与这条回复里接受的调用。
 fn repair_assistant(
     content: Vec<ApiContent>,
-    seen: &mut HashSet<ToolUseId>,
+    seen: &mut Seen,
 ) -> (Vec<ApiContent>, Vec<ToolUseId>) {
     let referenced: HashSet<&str> = content
         .iter()
@@ -71,7 +88,7 @@ fn repair_assistant(
     for (index, item) in content.iter().enumerate() {
         let remove = match &item.block {
             ContentBlock::ToolUse { id, .. } => {
-                let repeated = !seen.insert(id.clone());
+                let repeated = !seen.insert(id);
                 if !repeated {
                     accepted.push(id.clone());
                 }
@@ -144,11 +161,25 @@ fn paired(next: &ApiMessage, accepted: &[ToolUseId]) -> bool {
     observed.len() == accepted.len() && accepted.iter().all(|id| observed.contains(&id))
 }
 
-pub(crate) fn ensure_pairing(messages: Vec<ApiMessage>) -> Vec<ApiMessage> {
+/// 配对。`seen` 是接着配对时之前见过的 tool_use；`split` 给出时另返回处理第 `split` 条之前的输出条数与那时见过的
+/// tool_use（切点，request-prefix.md §4；第 `split` 条是一条 assistant，不会被前一条回复当成它的结果取走）。
+pub(crate) fn ensure_pairing_from(
+    messages: Vec<ApiMessage>,
+    seen: HashSet<ToolUseId>,
+    split: Option<usize>,
+) -> (Vec<ApiMessage>, Option<(usize, HashSet<ToolUseId>)>) {
     let mut out: Vec<ApiMessage> = Vec::with_capacity(messages.len());
-    let mut seen: HashSet<ToolUseId> = HashSet::new();
-    let mut rest = messages.into_iter().peekable();
-    while let Some(mut message) = rest.next() {
+    let mut seen = Seen {
+        ids: seen,
+        added: None,
+    };
+    let mut at_split = None;
+    let mut rest = messages.into_iter().enumerate().peekable();
+    while let Some((index, mut message)) = rest.next() {
+        if split == Some(index) {
+            at_split = Some(out.len());
+            seen.added = Some(Vec::new());
+        }
         if message.role != ApiRole::Assistant {
             let after_reply = out
                 .last()
@@ -183,9 +214,9 @@ pub(crate) fn ensure_pairing(messages: Vec<ApiMessage>) -> Vec<ApiMessage> {
         let (content, accepted) = repair_assistant(std::mem::take(&mut message.content), &mut seen);
         out.push(ApiMessage { content, ..message });
         match rest.peek() {
-            Some(next) if next.role == ApiRole::User => {
+            Some((_, next)) if next.role == ApiRole::User => {
                 if !paired(next, &accepted)
-                    && let Some(next) = rest.next()
+                    && let Some((_, next)) = rest.next()
                 {
                     out.push(repair_results(next, &accepted));
                 }
@@ -194,5 +225,12 @@ pub(crate) fn ensure_pairing(messages: Vec<ApiMessage>) -> Vec<ApiMessage> {
             _ => {}
         }
     }
-    out
+    let Seen { mut ids, added } = seen;
+    let at_split = at_split.map(|settled| {
+        for id in added.unwrap_or_default() {
+            ids.remove(&id);
+        }
+        (settled, ids)
+    });
+    (out, at_split)
 }

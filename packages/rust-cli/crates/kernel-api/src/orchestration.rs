@@ -14,9 +14,9 @@ use tokio::sync::mpsc;
 
 use crate::abort::Abort;
 use crate::env::WorkspaceRef;
-use crate::ids::{AgentId, RunId, SessionId, ToolUseId};
+use crate::ids::{AgentId, MessageId, RunId, SessionId, ToolUseId};
 use crate::mcp_state::{McpConnections, McpView};
-use crate::message::{AttachmentMessage, CompactTrigger, Message};
+use crate::message::{AttachmentMessage, CompactTrigger, ContentBlock, Message};
 use crate::model::{BlockDelta, ModelError, ModelSelection, QuerySource, SystemBlock};
 use crate::permission::{PermissionDecision, PermissionMode};
 use crate::plan::PlanModeFlags;
@@ -24,7 +24,8 @@ use crate::store::StoreError;
 use crate::tool::{Tool, ToolOutput, ToolProgress, ToolUseContext};
 
 pub use crate::compaction::{
-    AutoCompactOutcome, CompactProgress, CompactRequest, CompactResult, CompactTracking, Compactor,
+    AutoCompactOutcome, CompactMeter, CompactProgress, CompactRequest, CompactResult,
+    CompactTracking, Compactor,
 };
 pub use crate::hooks::{Absorbed, AbsorbedNotice};
 pub use crate::hooks::{HookContext, HookEvent, HookEventName, HookOutcome, HookRunner, Steered};
@@ -54,9 +55,41 @@ pub struct QueryRequest {
     /// UserPromptSubmit，docs/specs/rust-cli/query.md §1.1）。其他运行为空（修复线 F10 新增）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prompt_hook_messages: Vec<Message>,
+    /// 这次运行所属的顶层会话（按会话拥有的资源——会话级的 MCP 连接——按它取，工作线 F145，
+    /// docs/specs/rust-cli/shared-workspaces.md §5）：子代理派生时是派生它的顶层会话；None 是 `session` 自己。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<SessionId>,
+    /// 这次运行不许用的工具（docs/specs/rust-cli/session-lifecycle.md §10.15，K-C2）：工具名。主线程是开这一轮的输入带的名单，
+    /// 子代理是派生它的运行的名单；名单里的工具不在这次运行的清单里，调用时找不到。serde 缺省为空。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disallowed_tools: Vec<String>,
+    /// 这次运行的附加工作目录（docs/specs/rust-cli/session-dirs.md §3.3）：主线程是开回合时会话的，子代理是派生时复制的；
+    /// 主循环每一步优先读输出端的 [`RunView`]，输出端不持有会话时用这一份。serde 缺省为空。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_directories: Vec<crate::env::EnvPath>,
+    /// 这次运行的会话偏好（docs/specs/rust-cli/app-prefs.md §4.2）：主线程是会话的，子代理是派生它的运行的，摘要请求是压缩请求的。
+    /// 主循环按它定这次运行的禁用名单（ToolSearch）与上下文的记忆。serde 缺省不关。
+    #[serde(
+        default,
+        skip_serializing_if = "crate::session_preferences::SessionPreferences::is_default"
+    )]
+    pub preferences: crate::session_preferences::SessionPreferences,
+    /// 这次运行的执行覆盖（session-lifecycle.md §10.39）：主线程是开这一轮的输入带的，子代理是派生时跟随的（agents.md §4.1）；
+    /// None 时请求用 `selection`。`selection` 是会话的模型，也是退回目标。只在内存，不序列化。
+    #[serde(skip)]
+    pub execution: Option<crate::turn_execution::RunExecution>,
+    /// 发起这次运行那一刻会话钉住的模型可见输入（docs/specs/rust-cli/context.md §15.3）：输出端不持有会话（压缩的摘要请求）时
+    /// 每一步用它；持有会话的每一步读 `RunView.prompt`（压缩之后重钉的那一份）。fork 子代理是派生它的运行的。只在内存。
+    #[serde(skip)]
+    pub prompt: Arc<crate::session_prompt::SessionPrompt>,
 }
 
 impl QueryRequest {
+    /// 这次运行所属的顶层会话（[`Self::root`]，没有时是 `session`）。
+    pub fn root(&self) -> &SessionId {
+        self.root.as_ref().unwrap_or(&self.session)
+    }
+
     /// 一次运行的输入：不是子代理、没有轮数上限、缺省机器是主 env、没有待提交的 UserPromptSubmit 消息（各自的调用方用
     /// 结构更新填上）。
     pub fn new(
@@ -80,6 +113,12 @@ impl QueryRequest {
             max_turns: None,
             default_machine: crate::ids::MachineName::primary(),
             prompt_hook_messages: Vec::new(),
+            root: None,
+            disallowed_tools: Vec::new(),
+            additional_directories: Vec::new(),
+            preferences: Default::default(),
+            execution: None,
+            prompt: Default::default(),
         }
     }
 }
@@ -89,16 +128,31 @@ impl QueryRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum QueryEvent {
-    /// 模型流的增量；`message` 是正在生成的 assistant 消息的位置序号（本次运行内）。
-    Delta {
+    /// 模型流里一个块开始了（模型的 [`crate::model::ModelEvent::BlockStart`] 原样转出，早于这个块的增量）：tool_use 的
+    /// ID 与名字在这里（工作线 F147，docs/specs/rust-cli/headless.md §3.7）。`message` 同 [`Self::Delta`]。
+    BlockStart {
         message: usize,
         index: usize,
+        block: ContentBlock,
+    },
+    /// 模型流的增量；`message` 是正在生成的 assistant 消息的位置序号（本次运行内）。`id` 是这条 assistant 消息的 id
+    /// （流开始之前就定了，落库的就是它）；`tool_use` 是工具输入的增量属于哪个调用（别的增量为 None）。前端按这两个
+    /// 把增量对到它最后落成的行（docs/specs/rust-cli/session-lifecycle.md §10.13，K-I3）。
+    Delta {
+        message: usize,
+        id: MessageId,
+        index: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_use: Option<ToolUseId>,
         delta: BlockDelta,
     },
     ToolStarted {
         tool_use: ToolUseId,
         name: String,
         input: Value,
+        /// 执行器开工时读的时钟（Unix 毫秒）：与这次调用的计量（`ToolCall.started_at_ms`）是同一次读
+        /// （docs/specs/rust-cli/session-lifecycle.md §10.37）。
+        started_at: u64,
     },
     ToolProgress {
         tool_use: ToolUseId,
@@ -107,9 +161,24 @@ pub enum QueryEvent {
     ToolFinished {
         tool_use: ToolUseId,
         output: ToolOutput,
+        /// 因停止而结束（用户中断、退出，或提交新输入时可取消的工具）：结果是拒绝的文字，不是工具自己的失败
+        /// （docs/specs/rust-cli/session-lifecycle.md §10.17）。serde 缺省 false。
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cancelled: bool,
     },
     /// 模型端口的通知（重试、停顿、恢复），只供显示（docs/specs/rust-cli/stall-visibility.md §1）。
     ModelNotice { notice: crate::model::ModelNotice },
+    /// 这一轮的执行覆盖退回了（docs/specs/rust-cli/session-lifecycle.md §10.48）：主循环换成会话的模型的那一刻发，`reason` 是命中的规则的原因。
+    /// 会话 actor 把它记进回合记录、换成 `KernelEvent::ExecutionFellBack`。只有带退回规则的运行会发（TUI 与 `-p` 没有）。
+    ExecutionFellBack { reason: String },
+    /// 只给前端显示的提示：不进模型请求、不落库（Stop hook 连续阻塞到上限的警告，docs/specs/rust-cli/query.md §3 的 Stop hooks）。
+    /// 会话 actor 换成 `KernelEvent::SystemNotice`（种类原样带过去）。
+    Notice {
+        level: crate::session_api::NoticeLevel,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<crate::session_api::NoticeKind>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -124,7 +193,8 @@ pub enum QueryStop {
     /// Stop hook（子代理里 SubagentStop）阻止继续（`prevent_continuation`）：结束说明已提交，不再请求模型（终止原因
     /// `stop_hook_prevented`，docs/specs/rust-cli/query.md §3 的 Stop hooks，工作线 F134）。
     StopHookPrevented,
-    /// Stop hook 阻止了结束且次数用尽等由主循环判定的终止。
+    /// UserPromptSubmit 拦下了开回合的输入（只由会话的人类输入回合给出，输入没有提交）；会话记为
+    /// [`crate::session_api::TurnOutcome::PromptBlocked`]。
     Blocked {
         message: String,
     },
@@ -157,6 +227,13 @@ pub enum QueryError {
 /// `testing::SinkOverride`（全委托给一个内层输出端，只覆盖关心的方法）。
 #[async_trait]
 pub trait RunSink: Interactions + SessionOps {
+    /// 输入消息与输入账本的提升同事务（pg-store.md §4）；没有持久输入账本的输出端按 [`Self::commit_message`] 提交。
+    async fn commit_input(
+        &self,
+        message: Message,
+        commands: Vec<crate::ids::CommandId>,
+    ) -> Result<(), StoreError>;
+
     /// 一条完整的消息（assistant、tool_result、attachment、system）：提交、进入会话历史、通知前端。
     async fn commit_message(&self, message: Message) -> Result<(), StoreError>;
 
@@ -237,9 +314,32 @@ pub struct ContextRequest {
     /// （[`QueryRequest::default_machine`]）；主 env 不写出。机器清单提醒按它写“不写 `machine` 时在哪台机器上”。
     #[serde(default, skip_serializing_if = "crate::ids::MachineName::is_primary")]
     pub default_machine: crate::ids::MachineName,
+    /// 这次运行所属的顶层会话（[`QueryRequest::root`]，工作线 F145）：延迟工具清单与 MCP instructions 按它的工具视图
+    /// （[`ToolRegistry::view`]）；None 是 `session` 自己。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<SessionId>,
+    /// 这一步会话的附加工作目录（docs/specs/rust-cli/session-dirs.md §3.3）：环境段、nested memory 与 skill / agent 清单按它，
+    /// 与 `mode`、`workspace` 出自同一个 [`RunView`]。serde 缺省为空。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_directories: Vec<crate::env::EnvPath>,
+    /// 这次运行的会话偏好（[`QueryRequest::preferences`]）：关了自动记忆时没有记忆段与 MEMORY.md（app-prefs.md §4.3）。serde 缺省不关。
+    #[serde(
+        default,
+        skip_serializing_if = "crate::session_preferences::SessionPreferences::is_default"
+    )]
+    pub preferences: crate::session_preferences::SessionPreferences,
+    /// 这一步会话钉住的模型可见输入（docs/specs/rust-cli/context.md §15.3）：system 段读 `system`，前端上下文与 skill 提及读
+    /// `live`；与 `mode`、`workspace` 出自同一个 [`RunView`]。只在内存。
+    #[serde(skip)]
+    pub prompt: Arc<crate::session_prompt::SessionPrompt>,
 }
 
 impl ContextRequest {
+    /// 这次运行所属的顶层会话（[`Self::root`]，没有时是 `session`）。
+    pub fn root(&self) -> &SessionId {
+        self.root.as_ref().unwrap_or(&self.session)
+    }
+
     /// 一步请求的上下文输入：没有子代理、工具名、计划模式标志、能力、MCP 状态与缺省机器（主循环按这一步的快照
     /// 用结构更新填上）。
     pub fn new(
@@ -261,6 +361,10 @@ impl ContextRequest {
             capabilities: None,
             mcp: None,
             default_machine: crate::ids::MachineName::default(),
+            root: None,
+            additional_directories: Vec::new(),
+            preferences: Default::default(),
+            prompt: Default::default(),
         }
     }
 }
@@ -379,6 +483,11 @@ pub trait ToolRegistry: Send + Sync {
 
     /// MCP 连接（ToolSearch、WaitForMcpServers 与直接调用连接中服务器的工具时等待，ext.md §3.8，修复线 F36）。
     fn mcp(&self) -> Option<Arc<dyn McpConnections>>;
+
+    /// 这个注册表在顶层会话 `root` 的运行里的样子（工作线 F145，docs/specs/rust-cli/shared-workspaces.md §5）：按会话
+    /// 拥有的工具（会话级的 MCP 连接）只出现在视图里。主循环在运行开始时取一次（`QueryRequest::root`），之后的快照、
+    /// 查找与 MCP 等待都在视图上。没有按会话部分的注册表给出与自己等价的视图；装饰层取内层的视图再包一层。
+    fn view(self: Arc<Self>, root: &SessionId) -> Arc<dyn ToolRegistry>;
 }
 
 /// [`ToolRegistry::snapshot`] 的结果。
@@ -402,6 +511,10 @@ pub struct ToolExecution {
     /// hook 要求这批工具结束后停止本轮（`continue: false`）。
     #[serde(default)]
     pub prevent_continuation: bool,
+    /// PermissionRequest hook 的拒绝要求中止整个回合（`interrupt: true`，docs/specs/rust-cli/hooks.md §6.2）：执行器中止回合，
+    /// 同用户的停止（这次调用也按被中止交付）。
+    #[serde(default)]
+    pub interrupt: bool,
 }
 
 impl ToolExecution {
@@ -411,6 +524,7 @@ impl ToolExecution {
             before: Vec::new(),
             after: Vec::new(),
             prevent_continuation: false,
+            interrupt: false,
         }
     }
 }
@@ -447,6 +561,14 @@ pub trait PermissionGate: Send + Sync {
     /// 看到它（共享的权限上下文）。
     async fn local_rules_committed(&self, workspace: &crate::env::WorkspaceRef);
 
+    /// “总是允许”写进会话自己的规则集（群会话，或云端的共享规则集）之后：按会话读回（policy 的会话规则来源）；没有会话
+    /// 来源时同 [`Self::local_rules_committed`]。
+    async fn session_rules_committed(
+        &self,
+        session: &SessionId,
+        workspace: &crate::env::WorkspaceRef,
+    );
+
     /// hook 放行或要求询问时仍然生效的检查：
     /// deny / ask 规则、工具自身检查的拒绝、规则与安全路径的询问。没有命中时为 None
     /// （docs/specs/rust-cli/hooks.md §6）。
@@ -477,6 +599,25 @@ pub trait RuleSnapshots: Send + Sync {
     fn current_rules(&self) -> Arc<crate::permission::PermissionRules>;
 }
 
+/// 发起询问的子代理（docs/specs/rust-cli/agents.md §4.1.1）：最里层的子代理写入，外层转发时不改；主线程的询问没有它。
+/// 界面据此标出询问的来源（TUI 用类型，App 的前端用全部）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskedBy {
+    pub agent: AgentId,
+    /// agent 类型（定义的名字，例如 `general-purpose`、`Explore`）。
+    pub agent_type: String,
+    /// 子代理自己的会话。
+    pub session: SessionId,
+    /// 启动它的会话。
+    pub parent: SessionId,
+    /// 启动它的 Agent 调用的 `description`。
+    pub description: String,
+    /// 这次运行属于的调用：派生时是 Agent 调用，SendMessage 续跑之后是那次 SendMessage 调用；SendMessage 留下的消息续跑之后没有
+    /// （docs/specs/rust-cli/agents.md §6）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_use: Option<ToolUseId>,
+}
+
 /// 需要用户回答的交互。会话 actor 实现：登记待回答（只在内存，工作线 F130），通知前端，回答后唤醒等待方。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -493,31 +634,79 @@ pub enum InteractionRequest {
         /// 管线按判决链的同一套命令分析算出；前端只显示、编辑（F133，审查 U14：以前 TUI 经 runtime 调 policy 自己算）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rule_seed: Option<String>,
-        /// 发起询问的子代理的名字（agent 类型）；主线程的询问为 None。界面在标题后标出它（docs/specs/rust-cli/
-        /// agents.md §4.1.1）。最里层的子代理写入，外层转发时不改。
+        /// 发起询问的子代理（[`AskedBy`]）；主线程的询问为 None。装箱：主线程的询问占多数，事件枚举不因它变大。
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        asked_by: Option<String>,
+        asked_by: Option<Box<AskedBy>>,
         /// 调用在哪台机器上执行（R3，remote-exec.md §20.8）；主 env 不写出。界面的标记在 R4。
         #[serde(default, skip_serializing_if = "crate::ids::MachineName::is_primary")]
         machine: crate::ids::MachineName,
+        /// 只批准这一次（guarded 的危险命令，判决的 `PermissionDecision::Ask.once`，shell-permissions.md §4.6.1）：没有建议规则；
+        /// App 的前端据此不给「完全访问」（docs/specs/rust-cli/session-lifecycle.md §10.22）。TUI 不读它。serde 缺省 false、为 false 时不写出。
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        once: bool,
     },
     Question {
         tool_use: ToolUseId,
         questions: Value,
+        /// 同 `Permission.asked_by`（子代理的提问也标来源）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asked_by: Option<Box<AskedBy>>,
     },
     PlanApproval {
         tool_use: ToolUseId,
         plan: String,
+        /// 同 `Permission.asked_by`。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asked_by: Option<Box<AskedBy>>,
+    },
+    /// MCP 服务器要一份输入（`elicitation/create`，docs/specs/rust-cli/ext.md §3.13）。`tool_use` 是服务器请求到达时这条连接上
+    /// 在途的调用（询问挂在它上面：停下回合时随它撤回）。装箱：表单比别的询问大。
+    McpElicitation {
+        tool_use: ToolUseId,
+        elicitation: Box<crate::mcp_ask::Elicitation>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asked_by: Option<Box<AskedBy>>,
+    },
+    /// MCP 服务器要借用模型（`sampling/createMessage`，ext.md §3.14）：先问人。`tool_use` 同 `McpElicitation`。
+    McpSampling {
+        tool_use: ToolUseId,
+        sampling: Box<crate::mcp_ask::Sampling>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asked_by: Option<Box<AskedBy>>,
     },
 }
 
 impl InteractionRequest {
-    /// 发起询问的工具调用（三种询问都带它；同一个调用同时只有一个询问）。
+    /// 发起询问的工具调用（每种询问都带它；同一个调用同时只有一个询问）。
     pub fn tool_use(&self) -> &ToolUseId {
         match self {
             Self::Permission { tool_use, .. }
             | Self::Question { tool_use, .. }
-            | Self::PlanApproval { tool_use, .. } => tool_use,
+            | Self::PlanApproval { tool_use, .. }
+            | Self::McpElicitation { tool_use, .. }
+            | Self::McpSampling { tool_use, .. } => tool_use,
+        }
+    }
+
+    /// 发起询问的子代理（每种询问都可能有）。
+    pub fn asked_by(&self) -> Option<&AskedBy> {
+        match self {
+            Self::Permission { asked_by, .. }
+            | Self::Question { asked_by, .. }
+            | Self::PlanApproval { asked_by, .. }
+            | Self::McpElicitation { asked_by, .. }
+            | Self::McpSampling { asked_by, .. } => asked_by.as_deref(),
+        }
+    }
+
+    /// 转发询问的一层写入来源用（agents 的 `ChildSink`）。
+    pub fn asked_by_mut(&mut self) -> &mut Option<Box<AskedBy>> {
+        match self {
+            Self::Permission { asked_by, .. }
+            | Self::Question { asked_by, .. }
+            | Self::PlanApproval { asked_by, .. }
+            | Self::McpElicitation { asked_by, .. }
+            | Self::McpSampling { asked_by, .. } => asked_by,
         }
     }
 }
@@ -545,6 +734,20 @@ pub trait Interactions: Send + Sync {
     /// 清掉它并通知前端关闭对话框，之后到达的回答被拒绝。取消是一条消息，不靠丢弃 `ask` 的 future（README §6
     /// 规则 5）。没有这个询问时什么都不做；不持有交互的实现什么都不做。
     async fn cancel_ask(&self, tool_use: &ToolUseId);
+
+    /// 替用户回答 `tool_use` 还没回答的询问（PermissionRequest hook 先给出了结论，docs/specs/rust-cli/hooks.md §6.1）。交互的
+    /// owner 按到达先后裁决，与用户的回答是同一个询问：询问还在时按 `answer` 解决（同用户的回答：通知前端关闭对话框，等着的
+    /// `ask` 得到这个回答），返回 true；已经回答、撤回或没有这个询问时什么都不改，返回 false（已回答）。调用方在 `ask` 发出之后
+    /// 才调它，两者走同一条通道，所以询问总是先到。不持有交互的实现返回 false。
+    async fn answer_ask(&self, tool_use: &ToolUseId, answer: Answer) -> bool;
+
+    /// 没有人能回答、用了 PermissionRequest hook 的结论时，请交互的 owner 落 hook 带的权限更新（docs/specs/rust-cli/
+    /// permission-updates.md §5，不能询问时也写）：询问已经有了“没有人能回答”的结局，这里不再碰询问。去处与询问相同：
+    /// 会话 actor 一批提交、成功后改内存；`-p` 里没有入口的后台子代理只提交落在本机的那部分。落不了时是错误（调用方记日志）。
+    async fn apply_permission_updates(
+        &self,
+        updates: Vec<crate::permission_updates::PermissionUpdate>,
+    ) -> Result<(), OrchestrationError>;
 
     /// 不随当前回合结束的询问入口（docs/specs/rust-cli/agents.md §4.1.1）：后台工作（交互界面里的后台子代理）
     /// 在父回合结束之后仍经它询问会话的用户。会话 actor 的回合通道给出会话级的入口，它的询问不随回合结束取消、

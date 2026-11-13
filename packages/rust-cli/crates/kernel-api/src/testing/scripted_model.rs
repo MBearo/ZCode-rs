@@ -33,6 +33,7 @@ pub struct ScriptedModel {
     gates: BTreeMap<usize, Arc<Notify>>,
     routes: Vec<Route>,
     capabilities: Option<ModelCapabilities>,
+    levels: Option<Vec<String>>,
 }
 
 impl ScriptedModel {
@@ -72,6 +73,13 @@ impl ScriptedModel {
     #[must_use]
     pub fn capabilities(mut self, capabilities: Option<ModelCapabilities>) -> Self {
         self.capabilities = capabilities;
+        self
+    }
+
+    /// `reasoning_levels()` 回答 `levels`（None 是答不出，同缺省）。
+    #[must_use]
+    pub fn levels(mut self, levels: Option<Vec<String>>) -> Self {
+        self.levels = levels;
         self
     }
 
@@ -128,5 +136,13 @@ impl ModelPort for ScriptedModel {
     ) -> BoxFuture<'static, Option<ModelCapabilities>> {
         let capabilities = self.capabilities;
         Box::pin(async move { capabilities })
+    }
+
+    fn reasoning_levels(
+        &self,
+        _selection: &ModelSelection,
+    ) -> BoxFuture<'static, Option<Vec<String>>> {
+        let levels = self.levels.clone();
+        Box::pin(async move { levels })
     }
 }

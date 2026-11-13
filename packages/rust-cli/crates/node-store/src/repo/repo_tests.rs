@@ -190,7 +190,12 @@ fn repositories_read_like_node() {
         }
         apply(&conn, o, clock);
     }
-    let read = messages::messages(&conn, "sess_a").unwrap();
+    // 原文读出再整份解码（`Rows::messages` 的缺省做法，node-store.md §5.4）
+    let read: Vec<_> = messages::messages_raw(&conn, "sess_a")
+        .unwrap()
+        .into_iter()
+        .map(|record| record.decode().unwrap())
+        .collect();
     let expected = fixture["read"]["messages"].as_array().unwrap();
     // 最后一条（msg_u2）由输入账本提升写入，本 crate 没有该操作。
     assert_eq!(read.len(), expected.len() - 1);

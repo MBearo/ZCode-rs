@@ -46,8 +46,9 @@ use rust_cli_kernel_api::env::{
 };
 use rust_cli_kernel_api::env_command::EnvOverrides;
 use rust_cli_kernel_api::env_files::{
-    DirEntry, EnsureDir, FileStat, FileWritten, GlobFiles, GlobMatches, GrepOutcome, GrepSearch,
-    ListDir, PathFacts, PathStyle, PutFile, ReadText, StatFile, TextRead,
+    DirEntry, EnsureDir, FileStat, FileTail, FileWritten, GlobFiles, GlobMatches, GrepOutcome,
+    GrepSearch, ListDir, PathFacts, PathStyle, PutFile, ReadTail, ReadText, StatFile, StatMany,
+    TextRead,
 };
 use rust_cli_kernel_api::env_git::{GitStatus, GitStatusRequest};
 use rust_cli_kernel_api::env_rewind::{RewindPlan, RewindPrepare, RewindStatus};
@@ -175,6 +176,16 @@ impl Files for LocalEnvironment {
         run(on_path(&request.path, files::stat)).await
     }
 
+    /// 一批路径在同一个阻塞线程上逐个 stat（ext.md §2.1 末条：skill 发现每一步一批）。缺省实现每个路径各上一次阻塞线程。
+    async fn stat_many(
+        &self,
+        _workspace: &WorkspaceRef,
+        request: StatMany,
+    ) -> Result<Vec<Result<Option<FileStat>, EnvError>>, EnvError> {
+        let paths: Vec<_> = request.paths.iter().map(path).collect();
+        run(move || Ok(paths.iter().map(|path| files::stat(path)).collect())).await
+    }
+
     async fn list_dir(
         &self,
         _workspace: &WorkspaceRef,
@@ -190,6 +201,15 @@ impl Files for LocalEnvironment {
     ) -> Result<TextRead, EnvError> {
         let target = path(&request.path);
         run(move || files::read_text(&target, &request)).await
+    }
+
+    async fn read_tail(
+        &self,
+        _workspace: &WorkspaceRef,
+        request: ReadTail,
+    ) -> Result<FileTail, EnvError> {
+        let target = path(&request.path);
+        run(move || files::read_tail(&target, request.max_bytes)).await
     }
 
     async fn put_file(
@@ -441,7 +461,7 @@ impl Git for LocalEnvironment {
         _workspace: &WorkspaceRef,
         request: rust_cli_kernel_api::env_git::GitDiffRequest,
     ) -> Result<rust_cli_kernel_api::env_git::GitDiff, EnvError> {
-        git::diff(&path(&request.cwd), self.git_env()).await
+        git::diff(&path(&request.cwd), request.numstat_only, self.git_env()).await
     }
 
     async fn worktree_create(

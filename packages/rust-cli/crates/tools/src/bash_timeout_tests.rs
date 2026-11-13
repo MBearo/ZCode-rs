@@ -145,3 +145,26 @@ async fn the_deadline_follows_the_background_deadline() {
         Some(1_800_000)
     );
 }
+
+/// K-W1（session-lifecycle.md §10.28）：转到后台的前台命令同样是一项后台工作，说明取命令原文（没有 description 时）。
+#[tokio::test]
+async fn a_moved_command_reports_its_launch_in_the_display() {
+    let output = call_with(
+        BashTool::default(),
+        moving(),
+        json!({"command": "npm test", "timeout": 1000}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rust_cli_kernel_api::background::BackgroundChange::of(&output),
+        Some(
+            rust_cli_kernel_api::background::BackgroundChange::Launched {
+                id: task(),
+                kind: rust_cli_kernel_api::manage::BackgroundKind::Shell,
+                description: "npm test".to_owned(),
+                child: None,
+            }
+        )
+    );
+}

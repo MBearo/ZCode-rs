@@ -54,6 +54,11 @@ pub(crate) async fn read_text(path: &Path) -> Option<String> {
         .map(|bytes| String::from_utf8(bytes).unwrap())
 }
 
+/// 内存里的系统凭据库（每次一份新的；受管密钥的测试不会用到它）。
+pub(crate) fn memory_keys() -> Arc<dyn crate::SystemKeyStore> {
+    Arc::new(crate::testing::MemoryKeyStore::default())
+}
+
 /// 不连任何服务的账号服务（地址指向不可达的本地端口）。
 pub(crate) async fn offline_services() -> AccountServices {
     let origin = "http://127.0.0.1:9".to_owned();
@@ -68,6 +73,7 @@ pub(crate) async fn offline_services() -> AccountServices {
             client_version: "0.0.0-test".to_owned(),
             usage_quota_url: None,
         },
+        keys: memory_keys(),
     }
 }
 

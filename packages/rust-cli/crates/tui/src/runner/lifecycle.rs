@@ -322,7 +322,7 @@ impl Loop<'_> {
         let restore = (scope != RewindScope::Code && !text.is_empty()).then_some(text);
         let command = Command::Rewind { target, scope };
         if self.app.running() {
-            self.send(Sent::Interrupt, Command::Interrupt);
+            self.send(Sent::Interrupt, Command::Interrupt { target: None });
             self.outbox.defer(Sent::Rewind(restore), command);
             return;
         }
@@ -354,7 +354,10 @@ impl Loop<'_> {
         self.pending.push(
             async move {
                 let _ = session.send(shutdown).await;
-                let running = session.view().await.is_ok_and(|view| view.running);
+                let running = session
+                    .view()
+                    .await
+                    .is_ok_and(|view| view.running.is_some());
                 Done::Stopping { running }
             }
             .boxed(),

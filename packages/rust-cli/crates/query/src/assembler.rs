@@ -1,5 +1,6 @@
 //! 把模型流事件组装成一条 assistant 消息（在 `content_block_stop` 时产出完整块）。
 
+use rust_cli_kernel_api::ids::ToolUseId;
 use rust_cli_kernel_api::message::{ContentBlock, StopReason, Usage};
 use rust_cli_kernel_api::model::{BlockDelta, ModelError, ModelEvent};
 use rust_cli_kernel_api::unparsed_input;
@@ -171,6 +172,29 @@ impl Assembler {
 }
 
 impl Assembler {
+    /// 序号 `index` 上正在生成的 tool_use 的 id（工具输入的增量属于哪个调用，session-lifecycle.md §10.13）；那里不是
+    /// 没结束的 tool_use 时为 None。
+    pub(crate) fn tool_use_at(&self, index: usize) -> Option<ToolUseId> {
+        match self.blocks.get(index)? {
+            Some(Partial::ToolUse {
+                block: ContentBlock::ToolUse { id, .. },
+                ..
+            }) => Some(id.clone()),
+            _ => None,
+        }
+    }
+
+    /// 流正常结束、一个块都没开始、结束原因是窗口用满（provider-errors.md §3.7）：主循环把它当成上下文超限，压缩后重发。
+    /// 有块时照输出上限续写（D7）。
+    pub(crate) fn window_full_without_output(&self) -> Option<ModelError> {
+        (self.stopped
+            && self.blocks.iter().all(Option::is_none)
+            && self.stop_reason == Some(StopReason::ModelContextWindowExceeded))
+        .then(|| ModelError::PromptTooLong {
+            message: crate::texts::CONTEXT_WINDOW_FULL_WITHOUT_OUTPUT.to_owned(),
+        })
+    }
+
     /// 开始过的块全是 thinking（结束了或没结束），没有 text、tool_use 等别的块（docs/specs/rust-cli/provider-errors.md
     /// §3.3 的 P2t，修复线 F113）：这时流内失败由主循环丢掉这次回复、重发。一个块都没开始时为假。
     pub(crate) fn thinking_only(&self) -> bool {

@@ -13,10 +13,16 @@ workspace = true
 [lib]
 doctest = false
 
+[features]
+# 对拍测试读行（pg-store.md §12.3）。
+testing = []
+
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
 rusqlite.workspace = true
+sea-query-rusqlite.workspace = true
+sea-orm = { package = "sea-orm-sync", version = "=2.0.4", default-features = false, features = ["sync", "macros", "proxy", "sqlite-use-returning-for-3_35", "with-json", "with-chrono", "postgres-array"] }
 rust-cli-base.workspace = true
 rust-cli-fs.workspace = true
 rust-cli-kernel-api.workspace = true
@@ -29,6 +35,8 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+# 事实变化的流（session-facts.md §3）的测试取项。
+futures-util.workspace = true
 # 共用的测试时钟（kernel-api 的 testing，F126）。
 rust-cli-kernel-api = { workspace = true, features = ["testing"] }
 tempfile.workspace = true

@@ -2,11 +2,10 @@
 //! （context 的子代理分支），system 段换成子代理自己的（docs/specs/rust-cli/agents.md §4.3）。
 //! 以及 agent 清单（`ListingSource`，交给主线程的 `agent_listing_delta`）。
 
-use rust_cli_base::sync::RwLockUnpoisoned;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use async_trait::async_trait;
-use rust_cli_kernel_api::env::WorkspaceRef;
+use rust_cli_kernel_api::env::{EnvPath, WorkspaceRef};
 use rust_cli_kernel_api::listing::{ListingEntry, ListingSource, Listings};
 use rust_cli_kernel_api::machine::{EnvInfo, Files};
 use rust_cli_kernel_api::message::{AttachmentMessage, Message};
@@ -65,8 +64,8 @@ pub struct AgentCatalog {
     /// agent 定义是本机的文件（用户级与项目级目录、插件），经本机的端口读。
     info: Arc<dyn EnvInfo>,
     files: Arc<dyn Files>,
-    /// 插件 agent 文件；只由 runtime 在插件加载后设置（agents.md §3）。
-    plugins: RwLock<Vec<PluginAgentFile>>,
+    /// 插件 agent 文件：内核构造时一次给（agents.md §3、ext.md §4.0），之后不变。
+    plugins: Vec<PluginAgentFile>,
 }
 
 impl AgentCatalog {
@@ -74,24 +73,29 @@ impl AgentCatalog {
         Self {
             info,
             files,
-            plugins: RwLock::default(),
+            plugins: Vec::new(),
         }
     }
 
-    /// 换上插件加载得到的 agent 文件（`LocalKernel::start_extensions`）。
-    pub fn set_plugins(&self, files: Vec<PluginAgentFile>) {
-        *self.plugins.write_unpoisoned() = files;
+    /// 带上插件的 agent 文件（runtime 构造内核时，插件在组装时已加载好）。
+    pub fn with_plugins(self, plugins: Vec<PluginAgentFile>) -> Self {
+        Self { plugins, ..self }
     }
 
-    /// 当前可用的 agent 类型（`/context` 的自定义 agent 也用它，context-usage.md §3）。
-    pub async fn definitions(&self, workspace: &WorkspaceRef) -> Vec<AgentDefinition> {
-        let files = self.plugins.read_unpoisoned().clone();
+    /// 当前可用的 agent 类型（`/context` 的自定义 agent 也用它，context-usage.md §3）。`additional` 是会话的附加工作目录
+    /// （session-dirs.md §3.3）。
+    pub async fn definitions(
+        &self,
+        workspace: &WorkspaceRef,
+        additional: &[EnvPath],
+    ) -> Vec<AgentDefinition> {
         let mut layers = vec![
             builtins(),
-            plugin::load(self.files.as_ref(), workspace, &files).await,
+            plugin::load(self.files.as_ref(), workspace, &self.plugins).await,
         ];
         match self.info.facts(workspace).await {
-            Ok(facts) => layers.extend(custom::load(self.files.as_ref(), workspace, &facts).await),
+            Ok(facts) => layers
+                .extend(custom::load(self.files.as_ref(), workspace, &facts, additional).await),
             Err(error) => tracing::debug!(%error, "custom agents are not available"),
         }
         merge(layers)
@@ -102,7 +106,7 @@ impl AgentCatalog {
 impl ListingSource for AgentCatalog {
     async fn listings(&self, request: &ContextRequest) -> Result<Listings, OrchestrationError> {
         let agents = self
-            .definitions(&request.workspace)
+            .definitions(&request.workspace, &request.additional_directories)
             .await
             .iter()
             .map(|definition| ListingEntry {

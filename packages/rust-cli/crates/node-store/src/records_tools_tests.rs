@@ -136,7 +136,13 @@ async fn replay(t: &TestStore) -> Vec<Message> {
         }
     };
     t.source.at(1000);
-    t.store.create(meta(SESSION, "/w/repo", "")).await.unwrap();
+    t.store
+        .create(
+            meta(SESSION, "/w/repo", ""),
+            crate::tests::batch(None, vec![]),
+        )
+        .await
+        .unwrap();
     let selected = Fact::ModelSelected {
         selection: selection(),
     };

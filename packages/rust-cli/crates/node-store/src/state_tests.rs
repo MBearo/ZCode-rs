@@ -3,8 +3,8 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 
 use super::current_user;
-use crate::repo::messages::CURRENT_USER_QUERIES;
 use crate::repo::{messages, open, sessions};
+use crate::state::CURRENT_USER_QUERIES;
 
 const SESSION: &str = "ses_state";
 
@@ -51,7 +51,7 @@ fn save(conn: &Connection, id: &str, role: &str, origin: Option<&str>, created: 
 }
 
 fn found(conn: &Connection) -> Option<(String, Option<String>)> {
-    current_user(conn, SESSION).unwrap()
+    current_user(&crate::rows::Sqlite(conn), SESSION).unwrap()
 }
 
 #[test]

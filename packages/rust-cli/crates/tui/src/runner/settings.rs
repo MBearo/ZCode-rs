@@ -50,6 +50,8 @@ struct Sources {
     ui: UiConfig,
     models: Option<Arc<dyn rust_cli_kernel_api::provider::ModelDirectory>>,
     workspace: rust_cli_kernel_api::env::WorkspaceRef,
+    /// 会话的附加工作目录（skill 与命令的清单按它，session-dirs.md §5.4）。
+    additional: Vec<rust_cli_kernel_api::env::EnvPath>,
     session: Option<rust_cli_kernel_api::ids::SessionId>,
     selection: ModelSelection,
     locale: String,
@@ -64,10 +66,12 @@ fn mcp_of(server: McpServerInfo) -> data::McpServer {
             McpServerState::Connected => data::McpState::Connected,
             McpServerState::Failed => data::McpState::Failed,
             McpServerState::Disabled => data::McpState::Disabled,
+            McpServerState::NeedsAuth => data::McpState::NeedsAuth,
         },
         tools: server.tools,
         error: server.reason.unwrap_or_default(),
         machine: server.machine.remote().map(str::to_owned),
+        auth: server.auth,
         ..data::McpServer::default()
     }
 }
@@ -106,7 +110,7 @@ impl Sources {
             ),
             Section::Skills => SectionData::Skills(
                 kernel
-                    .user_commands(&self.workspace)
+                    .user_commands(&self.workspace, &self.additional)
                     .await
                     .into_iter()
                     .filter(|command| !command.hidden)
@@ -124,7 +128,7 @@ impl Sources {
             ),
             Section::Commands => SectionData::Commands(
                 kernel
-                    .user_commands(&self.workspace)
+                    .user_commands(&self.workspace, &self.additional)
                     .await
                     .into_iter()
                     .map(|command| data::CommandItem {
@@ -324,6 +328,14 @@ impl Sources {
                 let reload = self.kernel.mcp_control(control).await;
                 Ok(reload.err().map(|error| error.to_string()))
             }
+            // Sign out（tui-manage.md §6.5）：内核删掉令牌并重连；删不掉时报错。
+            Change::McpSignOut { name } => {
+                self.kernel
+                    .mcp_sign_out(name)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                Ok(None)
+            }
             Change::McpReconnect { name } => {
                 let control = McpControl {
                     action: McpAction::Reconnect,
@@ -390,6 +402,7 @@ impl Loop<'_> {
             ui: self.options.ui.clone(),
             models: self.options.models.clone(),
             workspace: self.app.view.workspace().clone(),
+            additional: self.app.view.additional_directories().to_vec(),
             session: self.outbox.session().map(|session| session.id().clone()),
             selection: self.app.view.selection().clone(),
             locale: self
@@ -509,7 +522,10 @@ impl Loop<'_> {
                 self.app.settings_edited(&path, result)
             }
             SettingsDone::Looked(result) => {
-                self.app.settings_looked(result);
+                if let Err(reason) = result {
+                    self.app
+                        .preference_unsaved(crate::ui::preferences::Pref::Theme, &reason);
+                }
                 None
             }
             SettingsDone::Tested { key, result } => {

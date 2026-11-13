@@ -2,6 +2,7 @@
 //! `markdown/render_tests.rs`。
 
 use super::*;
+use crate::ui::i18n::Lang;
 use crate::ui::probe::ColorLevel;
 
 fn plain_ink() -> Ink {
@@ -17,14 +18,15 @@ fn rich_ink() -> Ink {
 }
 
 /// 覆盖各种块：标题（含 setext）、段落、强调与行内代码、链接、围栏与缩进代码（含没闭合的）、紧凑与松散列表、
-/// 嵌套列表、任务列表、引用、表格、HTML 块、分隔线、硬换行。
-const DOCS: [&str; 6] = [
+/// 嵌套列表、任务列表、引用、表格、HTML 块、分隔线、硬换行、行内与独立的公式、mermaid 图（tui-kit.md §3.5）。
+const DOCS: [&str; 7] = [
     "## Section 1\n\nSome **bold** text and `code` with a [link](https://example.com/1). Lorem ipsum dolor sit amet, consectetur adipiscing elit.\n\n```rust\nfn main() {\n    let x = vec![1, 2, 3];\n    for i in x { println!(\"{}\", i); }\n}\n```\n\n- item one\n- item two\n- item three\n\n## Section 2\n\nMore text.\n",
     "Title\n=====\n\nA paragraph\nthat continues\nlazily.\n\nSub\n---\n\n1. first\n2. second\n\n   still second\n3. third\n\n> quoted *text*\n> more\n>\n> - inside\n\n---\n\nend  \nhard break\n",
     "| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\nafter table\n\n<div>\nraw html\n</div>\n\ntext after html\n\n    indented code\n    more\n\n- [ ] task\n  - [x] done\n  - child\n- tail\n",
     "Intro with a [ref] link.\n\nMore.\n\n[ref]: https://example.com/ref\n\nAfter the definition.\n",
     "```python\nprint('open fence never closed')\nfor i in range(3):\n    print(i)\n",
     "- a\n- b\n\n- c\n\npara\n\n* x\n+ y\n\n~~gone~~ and _em_ and ***both***\n\n<!-- comment -->\nline\n",
+    "Roots $x^2$ and \\(\\alpha\\), money $5.\n$$\nx=\\frac{-b}{2a}\n$$\n\n$$\\beta$$ and\n\n```mermaid\nflowchart LR\n    A[Ask] --> B[Reply]\n```\n\n- $$\n  y\n  $$\n\necho $$ done\n",
 ];
 
 /// 增量排版与整篇重排逐字符相同（含样式）：每篇文档按每个前缀依次排一遍（流式中只在末尾追加）。
@@ -37,8 +39,8 @@ fn every_prefix_renders_like_a_full_render() {
                 let cuts = (0..=doc.len()).filter(|at| doc.is_char_boundary(*at));
                 for at in cuts {
                     let text = &doc[..at];
-                    let got = memo.answer(text, None, width, &ink);
-                    assert_eq!(got, answer(text, width, &ink), "{width} {text:?}");
+                    let got = memo.answer(text, None, width, &ink, Lang::En);
+                    assert_eq!(got, answer(text, width, &ink, Lang::En), "{width} {text:?}");
                 }
             }
         }
@@ -62,8 +64,8 @@ fn other_texts_widths_and_themes_do_not_reuse_stale_blocks() {
         (DOCS[2], 30, &rich),
     ];
     for (text, width, ink) in steps {
-        let got = memo.answer(text, None, width, ink);
-        assert_eq!(got, answer(text, width, ink), "{width} {text:?}");
+        let got = memo.answer(text, None, width, ink, Lang::En);
+        assert_eq!(got, answer(text, width, ink, Lang::En), "{width} {text:?}");
     }
 }
 
@@ -71,18 +73,18 @@ fn other_texts_widths_and_themes_do_not_reuse_stale_blocks() {
 #[test]
 fn appending_keeps_every_finished_block() {
     let memo = Memo::default();
-    memo.answer(DOCS[0], None, 40, &plain_ink());
+    memo.answer(DOCS[0], None, 40, &plain_ink(), Lang::En);
     // DOCS[0] 有 6 个顶层块（标题、段落、代码、列表、标题、段落）；末块后面还没有下一块，仍开着。
     assert_eq!(memo.finalized(), 5);
     let longer = format!("{}\nOne more paragraph.\n", DOCS[0]);
-    memo.answer(&longer, None, 40, &plain_ink());
+    memo.answer(&longer, None, 40, &plain_ink(), Lang::En);
     assert_eq!(memo.finalized(), 6);
 }
 
 /// 回答从第 3 列起，折行宽度是 `min(宽 − 2, 99)`（Puffin `entries::answer`，tui-kit.md §4.2）。
 #[test]
 fn answers_start_at_column_three_within_the_measure() {
-    let lines = answer("one two three four five", 16, &plain_ink());
+    let lines = answer("one two three four five", 16, &plain_ink(), Lang::En);
     let shown: Vec<String> = lines
         .iter()
         .map(|l| l.plain().trim_end().to_owned())
@@ -98,6 +100,11 @@ fn the_playhead_lays_out_whole_words() {
     assert_eq!(laid_text("hello world", 2), (format!("he{HIDDEN}llo"), 5));
     assert_eq!(laid_text("hello world", 5), ("hello".to_owned(), 5));
     assert_eq!(laid_text("- item", 1), ("-".to_owned(), 1));
+    // 公式块的开头整个显示（tui-kit.md §3.5「流式」）：`$`、HIDDEN、`$` 是段落的字，会接在上一段的末尾。
+    assert_eq!(laid_text("$$\nx", 1), ("$$".to_owned(), 2));
+    assert_eq!(laid_text("\\[\nx", 1), ("\\[".to_owned(), 2));
+    assert!(is_marker("$$x^2"));
+    assert!(!is_marker("$x$"));
 }
 
 // 回归：末字是多字节字符的词不让块标记的判断 panic（原来按字节切下最后一个字符）。
@@ -125,7 +132,7 @@ fn still_pen(ink: &Ink, age: i64) -> Pen {
     Pen {
         theme: ink.theme,
         frame: 0,
-        still: Some(pen::Still { age, turn_ms: 0.0 }),
+        still: Some(pen::Still { age }),
         held: false,
     }
 }
@@ -144,6 +151,7 @@ fn tail_of(text: &str, moved: i64, pen: &Pen, ink: &Ink) -> (String, usize, bool
         false,
         60,
         ink,
+        Lang::En,
     );
     let last = lines.last().map(StyledLine::plain).unwrap_or_default();
     (last.trim_end().to_owned(), lines.len(), rode)
@@ -191,6 +199,7 @@ fn the_lattice_needs_no_second_space_after_a_space() {
         false,
         60,
         &ink,
+        Lang::En,
     );
     let last = lines.last().unwrap().plain();
     assert!(last.starts_with("   Now the ⋮⋮⋮"), "{last}");
@@ -207,4 +216,74 @@ fn an_arriving_table_waits_behind_the_lattice() {
     let (line, _, rode) = tail_of("| a | b |", 90, &still_pen(&ink, 60), &ink);
     assert_eq!(line, "   ⋮⋮⋮");
     assert!(rode);
+}
+
+/// 还在到达的公式块与 mermaid 围栏先流式显示原文（tui-kit.md §3.5「流式」，用户决定 2026-11-12）：点阵跟在原文后面；
+/// 闭合后换成公式，笔不再骑它。修改前原文不显示，位置上只有点阵。
+#[test]
+fn an_arriving_formula_or_diagram_streams_its_source_then_becomes_the_picture() {
+    let ink = rich_ink();
+    let (line, _, rode) = tail_of("$$\nx=\\frac{1}{2", 90, &still_pen(&ink, 60), &ink);
+    assert_eq!(line, "   x=\\frac{1}{2 ⋮⋮⋮");
+    assert!(rode);
+    let (line, _, rode) = tail_of(
+        "```mermaid\nflowchart LR\n    A --> B",
+        90,
+        &still_pen(&ink, 60),
+        &ink,
+    );
+    assert!(line.contains("A --> B ⋮⋮⋮"), "{line}");
+    assert!(rode);
+    let (line, rows, rode) = tail_of("$$\nx=\\frac{1}{2}\n$$", 90, &still_pen(&ink, 60), &ink);
+    assert_eq!((line.as_str(), rows), ("     2", 3));
+    assert!(
+        !rode,
+        "the formula draws no sign of its own: the caller puts it after"
+    );
+}
+
+/// 紧跟在段落后面的 `$$`：第一帧就是公式块的开头（tui-kit.md §3.5「流式」）。`laid_text` 不把 `$$` 整个显示时，第一帧
+/// 的 `$` 是段落的懒续行、接在 `intro` 后面，下一帧 `$$` 打断段落、跳到新的一行。
+#[test]
+fn a_display_opener_after_a_paragraph_is_on_its_own_line_from_the_first_frame() {
+    let ink = plain_ink();
+    let mut head = Playhead::start("intro\n$".len());
+    head.moved = 100;
+    let (lines, _) = streaming(
+        &Memo::default(),
+        "intro\n$$\nx",
+        &head,
+        100,
+        None,
+        false,
+        false,
+        60,
+        &ink,
+        Lang::En,
+    );
+    let plain: Vec<String> = lines
+        .iter()
+        .map(|l| l.plain().trim_end().to_owned())
+        .collect();
+    assert_eq!(plain, ["   intro", "", "   $$"]);
+}
+
+/// 画不出的 Mermaid 图上面的原因按界面语言（tui-kit.md §3.5「Mermaid」，用户决定 2026-11-12）。修改前只有代码块。
+#[test]
+fn the_reason_a_diagram_cannot_be_drawn_is_in_the_interface_language() {
+    let text = "```mermaid\npie\n\"Cats\": 2\n```";
+    let first = |lang| answer(text, 80, &plain_ink(), lang)[0].plain();
+    assert_eq!(
+        first(Lang::Zh).trim(),
+        "这张 Mermaid 图用到了终端里画不了的语法。"
+    );
+    assert!(first(Lang::En).contains("Mermaid diagram uses features"));
+    let memo = Memo::default();
+    let zh = memo.answer(text, None, 80, &plain_ink(), Lang::Zh);
+    let en = memo.answer(text, None, 80, &plain_ink(), Lang::En);
+    assert_ne!(
+        zh[0].plain(),
+        en[0].plain(),
+        "the cache does not keep the other language"
+    );
 }

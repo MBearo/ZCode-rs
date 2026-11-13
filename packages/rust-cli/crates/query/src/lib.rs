@@ -14,16 +14,23 @@ mod assembler;
 mod compaction;
 mod defaults;
 mod deferred;
+#[cfg(test)]
+mod disallowed_tests;
+mod execution;
 mod executor;
 mod goal;
 mod limits;
 mod machines;
+mod materialize;
+#[cfg(test)]
+mod materialize_tests;
 #[cfg(test)]
 mod mcp_support_tests;
 mod mcp_wait;
 mod normalize;
 mod output_budget;
 mod pairing;
+mod prefix;
 mod recovery;
 mod request;
 mod respond;
@@ -33,7 +40,8 @@ mod stop_hooks;
 mod texts;
 
 pub use deferred::step_tool_search;
-pub use limits::{RequestLimits, ThinkingTokens};
+pub use limits::{RequestLimits, STOP_HOOK_BLOCK_CAP, StopHookCap, ThinkingTokens};
+pub use prefix::RequestPrefixes;
 
 /// `/context` 的消息估算（docs/specs/rust-cli/context-usage.md §3 i）：与主循环相同的规范化（对话中间的
 /// system 消息按生效配置保留或降级，`configured` 答不出时按模型卡片，model.md §11），不带每轮 effort。
@@ -69,6 +77,7 @@ use rust_cli_kernel_api::orchestration::{
     RunSink, RunView, ToolExecutor, ToolRegistry,
 };
 use rust_cli_kernel_api::permission::PermissionMode;
+use rust_cli_kernel_api::run_tools::RunTools;
 use rust_cli_kernel_api::store::ArtifactStore;
 
 /// 主循环用到的能力，由 runtime 注入。
@@ -94,6 +103,9 @@ pub struct QueryParts {
     pub non_interactive: bool,
     /// 入口按环境变量给的输出上限与 thinking 开关（query.md §1.5，修复线 F42）。
     pub limits: RequestLimits,
+    /// 主线程请求的已定前缀（docs/specs/rust-cli/request-prefix.md §2）：组装根打开时给出（产品的入口），每一步只规范化切点
+    /// 之后的消息；None 时每一步整段（内核的单测、子循环）。
+    pub prefixes: Option<Arc<RequestPrefixes>>,
 }
 
 /// 一次运行内不变的上下文。
@@ -110,6 +122,17 @@ pub(crate) struct RunScope {
     pub(crate) parts: QueryParts,
     /// 本次运行里等满过预算的 MCP 服务器（直接调用连接中服务器的工具，ext.md §3.8）。
     pub(crate) exhausted: mcp_wait::Exhausted,
+    /// 这次运行所属的顶层会话（`QueryRequest::root`，工作线 F145）：`parts.tools` 是它的视图。
+    pub(crate) root: SessionId,
+    /// 这次运行看到的工具（kernel-api `RunTools`，tools-more.md §3.5）：`parts.tools` 就是它（同一个对象，按注册表用）；
+    /// 执行器把它放进每个调用的上下文，ToolSearch 与 Agent 工具从那里取。
+    pub(crate) tools: Arc<RunTools>,
+    /// 输出端不持有会话时的附加工作目录（`QueryRequest::additional_directories`，session-dirs.md §3.3）。
+    pub(crate) additional_directories: Vec<rust_cli_kernel_api::env::EnvPath>,
+    /// 这次运行的会话偏好（`QueryRequest::preferences`，app-prefs.md §4.2）：上下文请求与压缩请求带着它。
+    pub(crate) preferences: rust_cli_kernel_api::session_preferences::SessionPreferences,
+    /// 输出端不持有会话时（压缩的摘要请求）每一步用的钉住的输入（`QueryRequest::prompt`，context.md §15.3）。
+    pub(crate) prompt: Arc<rust_cli_kernel_api::session_prompt::SessionPrompt>,
 }
 
 impl RunScope {
@@ -120,6 +143,18 @@ impl RunScope {
         parts: QueryParts,
         abort: Abort,
     ) -> Self {
+        // 工具注册表在运行开始时取一次顶层会话的视图（会话级的 MCP 连接只在视图里，工作线 F145），去掉这次运行不许用的
+        // 工具（session-lifecycle.md §10.15）：之后的清单、快照、查找、MCP 等待与调用上下文里的工具都是这一个。会话偏好关掉的工具
+        // （ToolSearch，app-prefs.md §4.3）并进这份名单，子代理经名单继承。
+        let root = request.root().clone();
+        let tools = Arc::new(RunTools::new(
+            parts.tools.clone().view(&root),
+            &request.preferences.disallowed(&request.disallowed_tools),
+        ));
+        let parts = QueryParts {
+            tools: tools.clone(),
+            ..parts
+        };
         Self {
             session: request.session.clone(),
             run: request.run.clone(),
@@ -131,17 +166,29 @@ impl RunScope {
             sink,
             parts,
             exhausted: Default::default(),
+            root,
+            tools,
+            additional_directories: request.additional_directories.clone(),
+            preferences: request.preferences,
+            prompt: request.prompt.clone(),
         }
+    }
+
+    /// 带给请求、工具上下文、hook 与压缩的顶层会话（kernel-api 里 `root` 字段的约定：None 是会话自己）：子代理的运行才与 `session` 不同
+    /// （platform.md §5.3），经宿主取账号凭据的来源按它找会话。
+    pub(crate) fn nested_root(&self) -> Option<SessionId> {
+        (self.root != self.session).then(|| self.root.clone())
     }
 
     /// 会话现在的状态：输出端的一次读取（同一时刻的值，工作线 F134）。会话 actor 是唯一 owner，工具改过的模式与工作目录
     /// 在同一回合里立即生效（docs/specs/rust-cli/tools-more.md §2.3、§11.4）；输出端不持有会话的状态时用请求里的模式与
     /// 工作区、缺省的计划模式标志，没有主模型与目标（context.md §13.4）。
     pub(crate) async fn view(&self) -> RunView {
-        self.sink
-            .view()
-            .await
-            .unwrap_or_else(|| RunView::new(self.mode, self.workspace.clone()))
+        self.sink.view().await.unwrap_or_else(|| RunView {
+            additional_directories: self.additional_directories.clone(),
+            prompt: self.prompt.clone(),
+            ..RunView::new(self.mode, self.workspace.clone())
+        })
     }
 }
 

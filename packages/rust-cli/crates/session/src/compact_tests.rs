@@ -69,14 +69,18 @@ impl Compactor for FakeCompactor {
             used_tokens: history.len() as u64,
             max_tokens: window,
             compact_at: None,
+            window: None,
         })
     }
 
-    async fn compact(
+    /// 每次先交一次摘要请求的计量（手动 `/compact` 的用量行，usage.md §2.1.3），失败也交（同压缩阶梯里失败的请求）。
+    async fn compact_metered(
         &self,
         request: CompactRequest,
         _cancel: CancellationToken,
+        meter: &dyn rust_cli_kernel_api::compaction::CompactMeter,
     ) -> Result<CompactResult, OrchestrationError> {
+        meter.metered(summary_call()).await;
         if let Some(message) = &self.fail {
             return Err(OrchestrationError::Failed {
                 message: message.clone(),
@@ -107,6 +111,17 @@ impl Compactor for FakeCompactor {
     }
 }
 
+fn summary_call() -> rust_cli_kernel_api::metering::ModelCall {
+    rust_cli_kernel_api::metering::ModelCall::new(
+        MessageId::new("msg_summary_call"),
+        rust_cli_kernel_api::model::QuerySource::Compact,
+        selection(),
+        0,
+        400,
+        rust_cli_kernel_api::metering::CallStatus::Completed,
+    )
+}
+
 fn meta() -> SessionMeta {
     SessionMeta {
         id: SessionId::new("sess_1"),
@@ -125,7 +140,10 @@ fn meta() -> SessionMeta {
 async fn session(fail: Option<&str>) -> (TaskScope, Arc<MemoryStore>, Session) {
     let scope = TaskScope::root("test", |_| {});
     let store = Arc::new(MemoryStore::default());
-    store.create(meta()).await.unwrap();
+    store
+        .create(meta(), rust_cli_kernel_api::testing::no_facts())
+        .await
+        .unwrap();
     let env = Arc::new(UnusedEnvironment);
     let ids: Arc<dyn rust_cli_kernel_api::clock::Ids> = Arc::new(SequentialIds::default());
     let runner = Arc::new(rust_cli_query::QueryLoop::new(rust_cli_query::QueryParts {
@@ -145,6 +163,7 @@ async fn session(fail: Option<&str>) -> (TaskScope, Arc<MemoryStore>, Session) {
         ),
         non_interactive: false,
         limits: rust_cli_query::RequestLimits::default(),
+        prefixes: None,
     }));
     let history = vec![Message::User(UserMessage {
         id: MessageId::new("msg_u"),
@@ -156,6 +175,8 @@ async fn session(fail: Option<&str>) -> (TaskScope, Arc<MemoryStore>, Session) {
     let env = Arc::new(UnusedEnvironment);
     let session = Session::spawn(
         SessionDeps {
+            journal: Arc::new(rust_cli_kernel_api::input_journal::NoJournal),
+            policy: rust_cli_kernel_api::session_policy::SessionPolicy::default(),
             agents: Arc::new(rust_cli_kernel_api::agents::NoAgentSignals),
             cron: Arc::new(rust_cli_kernel_api::cron::NoCron),
             store: store.clone(),
@@ -165,6 +186,7 @@ async fn session(fail: Option<&str>) -> (TaskScope, Arc<MemoryStore>, Session) {
                 fail: fail.map(str::to_owned),
             }),
             machines: rust_cli_kernel_api::testing::environments(env),
+            tools: Arc::new(rust_cli_kernel_api::testing::NoTools),
             max_turns: None,
             hooks: Arc::new(rust_cli_kernel_api::testing::NoHooks),
             commands: Arc::new(rust_cli_kernel_api::user_command::NoUserCommands),
@@ -183,17 +205,33 @@ async fn session(fail: Option<&str>) -> (TaskScope, Arc<MemoryStore>, Session) {
             directory_rules: Arc::new(rust_cli_kernel_api::orchestration::NoDirectoryRules),
             peers: crate::PeerDeps::off(),
             detached: None,
+            hold_queue: false,
+            forks: Arc::default(),
+            frontend_prompt: None,
         },
         SessionState {
+            pending_inputs: Vec::new(),
             meta: meta(),
             messages: history,
             earlier: Vec::new(),
             selection: selection(),
             mode: PermissionMode::Default.into(),
             checkpoints: Vec::new(),
+            reverted: Vec::new(),
             start: rust_cli_kernel_api::session_api::StartSource::Startup,
             turn: None,
             last_turn_failed: false,
+            turns: Vec::new(),
+            inputs: Vec::new(),
+            sources: Vec::new(),
+            output_heads: Vec::new(),
+            tool_times: Vec::new(),
+            plans: Vec::new(),
+            draft: None,
+            additional_directories: Vec::new(),
+            preferences: Default::default(),
+            session_rules: Vec::new(),
+            prompt: crate::PromptPin::created(Default::default()),
         },
         Opened::Loaded,
     );
@@ -248,6 +286,8 @@ async fn compact_runs_as_a_turn_and_commits_one_batch() {
         [
             "turn_started",
             "compact_started",
+            // 摘要请求的计量落库之后（session-lifecycle.md §10.44）：v5 的开发者面板把它记成一条网络条目
+            "model_called",
             "message_done",
             "message_done",
             // 修复线 L-A：`/compact` 的命令记录（固定说明、命令输入、输出）同一批，排在摘要之后（tui-manage.md §11.2）。
@@ -270,6 +310,7 @@ async fn compact_runs_as_a_turn_and_commits_one_batch() {
         used_tokens: 7,
         max_tokens: 100,
         compact_at: None,
+        window: None,
     }));
     assert!(matches!(
         events.last(),
@@ -334,9 +375,15 @@ async fn a_failed_compaction_finishes_the_turn_with_the_reason() {
                 other => panic!("{other:?}"),
             },
             outcome: TurnOutcome::Failed {
-                message: "Not enough messages to compact.".to_owned()
+                message: "Not enough messages to compact.".to_owned(),
+                cause: None,
             },
             usage: None,
+            time: rust_cli_kernel_api::session_api::TurnTime {
+                ended_at: 0,
+                active_ms: 0,
+            },
+            files: Vec::new(),
         })
     );
     // 修复线 L-A：失败也记，输出是 stderr（对照实现的 local 命令抛错时同样）。
@@ -359,6 +406,7 @@ async fn the_view_carries_the_context_usage_and_notice() {
             used_tokens: 2,
             max_tokens: 100,
             compact_at: None,
+            window: None,
         })
     );
     assert_eq!(
@@ -410,7 +458,57 @@ async fn changing_the_model_recomputes_the_context() {
                 used_tokens: 2,
                 max_tokens: 1_000,
                 compact_at: None,
+                window: None,
             }
         ]
     );
+}
+
+/// 手动 `/compact` 是自己的一轮（usage.md §2.1.3，照 Node）：摘要请求的计量记在压缩回合（`TurnStarted` 的回合）上，回合结束写压缩回合的
+/// `turn_usage`；不写当前轮的 `TurnEnded`。修前不写这两种事实（压缩器的 `compact` 没有计量端口）。
+#[tokio::test]
+async fn manual_compaction_meters_its_summary_requests_as_its_own_turn() {
+    for (fail, status) in [
+        (None, rust_cli_kernel_api::metering::CallStatus::Completed),
+        (
+            Some("Not enough messages to compact."),
+            rust_cli_kernel_api::metering::CallStatus::Error,
+        ),
+    ] {
+        let (_scope, store, session) = session(fail).await;
+        assert!(matches!(
+            session.send(compact()).await,
+            Ack::Accepted { .. }
+        ));
+        let events = events_until_finished(&session).await;
+        let Some(KernelEvent::TurnStarted { turn, .. }) = events.first() else {
+            panic!("{events:?}");
+        };
+        let facts = store.facts(&SessionId::new("sess_1"));
+        let usage: Vec<&Fact> = facts
+            .iter()
+            .filter(|fact| {
+                matches!(
+                    fact,
+                    Fact::ModelCalled { .. }
+                        | Fact::CompactionCalled { .. }
+                        | Fact::TurnEnded { .. }
+                        | Fact::CompactionEnded { .. }
+                )
+            })
+            .collect();
+        assert!(
+            matches!(
+                usage.as_slice(),
+                [
+                    Fact::CompactionCalled { call, turn: metered },
+                    Fact::CompactionEnded { turn: ended, started_at_ms: 0, status: done },
+                ] if call.message.as_str() == "msg_summary_call"
+                    && metered == turn
+                    && ended == turn
+                    && *done == status
+            ),
+            "{usage:?}"
+        );
+    }
 }

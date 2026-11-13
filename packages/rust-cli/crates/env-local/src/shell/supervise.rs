@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rust_cli_base::proto::exit;
+use rust_cli_base::shell::single_quote;
 use rust_cli_base::units;
 use rust_cli_kernel_api::env::{CommandKind, EnvError, EnvPath, Outcome, StartCommand};
 use rust_cli_kernel_api::env_files::PathStyle;
@@ -15,7 +16,6 @@ use rust_cli_kernel_api::env_path::git_bash_spelling;
 use rust_cli_kernel_api::env_shell::{BackgroundKind, CwdScope, ShellNotice};
 use rust_cli_kernel_api::ids::{OperationId, SessionId};
 use rust_cli_proc::ledger::{Containment, Isolation, Ledger, Purpose, Tracked};
-use rust_cli_proc::shell::single_quote;
 use rust_cli_proc::tree::Shutdown;
 
 use super::sandbox::{self, Backend};

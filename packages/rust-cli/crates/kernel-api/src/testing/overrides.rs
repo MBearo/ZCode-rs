@@ -10,7 +10,7 @@ use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
 
 use crate::hooks::{Absorbed, StopVerdict};
-use crate::ids::{AgentId, SessionId};
+use crate::ids::{AgentId, SessionId, TurnId};
 use crate::mcp_state::McpConnections;
 use crate::message::{CompactTrigger, Message};
 use crate::metering::Metered;
@@ -33,6 +33,14 @@ pub trait SinkOverride: Send + Sync {
 
     async fn commit_message(&self, message: Message) -> Result<(), StoreError> {
         self.sink().commit_message(message).await
+    }
+
+    async fn commit_input(
+        &self,
+        message: Message,
+        commands: Vec<crate::ids::CommandId>,
+    ) -> Result<(), StoreError> {
+        self.sink().commit_input(message, commands).await
     }
 
     async fn emit(&self, event: QueryEvent) -> bool {
@@ -76,6 +84,14 @@ pub trait SinkOverride: Send + Sync {
 impl<T: SinkOverride + Interactions + SessionOps> RunSink for T {
     async fn commit_message(&self, message: Message) -> Result<(), StoreError> {
         SinkOverride::commit_message(self, message).await
+    }
+
+    async fn commit_input(
+        &self,
+        message: Message,
+        commands: Vec<crate::ids::CommandId>,
+    ) -> Result<(), StoreError> {
+        SinkOverride::commit_input(self, message, commands).await
     }
 
     async fn emit(&self, event: QueryEvent) -> bool {
@@ -137,8 +153,28 @@ pub trait HandleOverride: Send + Sync {
         Vec::new()
     }
 
+    /// 替身没有要中止的工作：照 `close` 关，算关了。
+    async fn close_idle(&self, reason: EndReason) -> bool {
+        HandleOverride::close(self, reason).await;
+        true
+    }
+
     async fn rewind_options(&self) -> Result<Vec<RewindOption>, KernelError> {
         Err(unsupported("rewind options"))
+    }
+
+    async fn rewind_preview(
+        &self,
+        _target: &crate::ids::MessageId,
+    ) -> Result<Option<crate::rewind_preview::RewindPreview>, KernelError> {
+        Err(unsupported("rewind preview"))
+    }
+
+    async fn turn_file_diffs(
+        &self,
+        _turn: &TurnId,
+    ) -> Result<Vec<crate::session_api::TurnFileDiff>, KernelError> {
+        Err(unsupported("turn file diffs"))
     }
 
     async fn goal(&self) -> Result<crate::goal::GoalView, KernelError> {
@@ -174,6 +210,14 @@ pub trait HandleOverride: Send + Sync {
     ) -> Result<Option<crate::panels::ShellDetail>, KernelError> {
         Err(unsupported("shell detail"))
     }
+
+    async fn work_output(
+        &self,
+        _work: &str,
+        _tail_bytes: usize,
+    ) -> Result<Option<crate::background::WorkOutput>, KernelError> {
+        Err(unsupported("work output"))
+    }
 }
 
 #[async_trait]
@@ -198,8 +242,26 @@ impl<T: HandleOverride> SessionHandle for T {
         HandleOverride::close(self, reason).await
     }
 
+    async fn close_idle(&self, reason: EndReason) -> bool {
+        HandleOverride::close_idle(self, reason).await
+    }
+
     async fn rewind_options(&self) -> Result<Vec<RewindOption>, KernelError> {
         HandleOverride::rewind_options(self).await
+    }
+
+    async fn rewind_preview(
+        &self,
+        target: &crate::ids::MessageId,
+    ) -> Result<Option<crate::rewind_preview::RewindPreview>, KernelError> {
+        HandleOverride::rewind_preview(self, target).await
+    }
+
+    async fn turn_file_diffs(
+        &self,
+        turn: &TurnId,
+    ) -> Result<Vec<crate::session_api::TurnFileDiff>, KernelError> {
+        HandleOverride::turn_file_diffs(self, turn).await
     }
 
     async fn goal(&self) -> Result<crate::goal::GoalView, KernelError> {
@@ -231,6 +293,14 @@ impl<T: HandleOverride> SessionHandle for T {
         task: &str,
     ) -> Result<Option<crate::panels::ShellDetail>, KernelError> {
         HandleOverride::shell_detail(self, task).await
+    }
+
+    async fn work_output(
+        &self,
+        work: &str,
+        tail_bytes: usize,
+    ) -> Result<Option<crate::background::WorkOutput>, KernelError> {
+        HandleOverride::work_output(self, work, tail_bytes).await
     }
 }
 
@@ -265,7 +335,7 @@ pub trait RegistryOverride: Send + Sync {
     }
 }
 
-impl<T: RegistryOverride> ToolRegistry for T {
+impl<T: RegistryOverride + 'static> ToolRegistry for T {
     fn tools(&self) -> Vec<Arc<dyn Tool>> {
         RegistryOverride::tools(self)
     }
@@ -292,5 +362,10 @@ impl<T: RegistryOverride> ToolRegistry for T {
 
     fn mcp(&self) -> Option<Arc<dyn McpConnections>> {
         RegistryOverride::mcp(self)
+    }
+
+    /// 替身没有按会话的部分：视图就是自己。
+    fn view(self: Arc<Self>, _root: &SessionId) -> Arc<dyn ToolRegistry> {
+        self
     }
 }

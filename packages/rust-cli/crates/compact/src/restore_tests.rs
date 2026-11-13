@@ -32,6 +32,13 @@ struct RecordingRead(std::sync::Mutex<Vec<rust_cli_kernel_api::tool::ToolUseCont
 
 #[async_trait::async_trait]
 impl rust_cli_kernel_api::tool::Tool for RecordingRead {
+    fn classifier_input(
+        &self,
+        _input: &serde_json::Value,
+    ) -> rust_cli_kernel_api::classifier::ClassifierInput {
+        rust_cli_kernel_api::classifier::ClassifierInput::Skip
+    }
+
     fn name(&self) -> &str {
         "Read"
     }
@@ -71,7 +78,8 @@ async fn one_reread_carries_one_run_and_one_operation() {
     };
 
     let read = Arc::new(RecordingRead::default());
-    let tools = ListTools(vec![read.clone()]);
+    let tools: Arc<dyn rust_cli_kernel_api::orchestration::ToolRegistry> =
+        Arc::new(ListTools(vec![read.clone()]));
     let ids: Arc<dyn rust_cli_kernel_api::clock::Ids> = Arc::new(SequentialIds::default());
     let env = Arc::new(UnusedEnvironment);
     let restore = super::Restore {

@@ -11,6 +11,9 @@ import { pathToFileURL } from "node:url";
 
 export const repoRoot = resolve(import.meta.dirname, "../..");
 
+/** 运行环境不能用（没有装依赖的检出；HOME 或数据路径指向真实用户目录，node-interop-home.mjs）时的退出码；比对失败是 1。 */
+export const EXIT_UNUSABLE_ENVIRONMENT = 2;
+
 /** 解析 `--node-root`，返回 `{ nodeRoot, args }`（args 去掉了该参数）。 */
 export function nodeRootFromArgs(argv) {
   const args = [...argv];
@@ -37,7 +40,7 @@ export function ensureTypeScript(script, nodeRoot, args) {
         "Run `pnpm install` there, or pass --node-root <checkout with node_modules> " +
         "(or set ZCODE_NODE_ROOT).",
     );
-    process.exit(2);
+    process.exit(EXIT_UNUSABLE_ENVIRONMENT);
   }
   const result = spawnSync(
     process.execPath,

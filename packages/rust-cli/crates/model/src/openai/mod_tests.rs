@@ -2,7 +2,7 @@
 
 use rust_cli_base::secret::RedactedString;
 use rust_cli_kernel_api::model::{ApiRole, ServerTool};
-use rust_cli_kernel_api::provider::{ModelCapabilities, WireProtocol};
+use rust_cli_kernel_api::provider::{EndpointAccess, ModelCapabilities, WireProtocol};
 
 use super::*;
 use crate::endpoint::{chat_completions_url, responses_url};
@@ -19,6 +19,9 @@ fn endpoint(protocol: WireProtocol) -> ModelEndpoint {
         body_patches: Vec::new(),
         capabilities: ModelCapabilities::default(),
         renewable: false,
+        binding: None,
+        single_use: false,
+        access: EndpointAccess::default(),
     }
 }
 

@@ -123,6 +123,7 @@ impl Projection {
                         }
                         // 不投成行的块（P1）。
                         ContentBlock::Image { .. }
+                        | ContentBlock::Document { .. }
                         | ContentBlock::RedactedThinking { .. }
                         | ContentBlock::ToolResult { .. }
                         | ContentBlock::ServerToolUse { .. }

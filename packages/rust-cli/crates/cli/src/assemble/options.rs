@@ -4,6 +4,7 @@
 //! 环境变量从启动时的快照取。
 
 use std::ops::RangeInclusive;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use rust_cli_base::secret::EnvSnapshot;
@@ -36,17 +37,17 @@ pub(crate) fn is_sandbox_one(snapshot: &EnvSnapshot) -> bool {
 }
 
 /// 任务工具的显式开关：
-/// `ZCODE_ENABLE_TASKS` 为假时关闭（优先）；`ZCODE_ENABLE_TODO_TOOLS` 为真时打开（
-/// opt-in）；都没有时 None，按模型决定（`rust_cli_agents::task_tools_enabled`，agents.md §7）。
+/// `ZCODE_ENABLE_TASKS` 为假时关闭（优先）；`ZCODE_ENABLE_TODO_TOOLS` 为真或宿主的启动选项 `opt_in`（App 的组装给它）
+/// 时打开；都没有时 None，按模型决定（`rust_cli_agents::task_tools_enabled`，agents.md §7.1）。
 ///
 /// 环境变量的名字（修复线 F42，config.md §2.5）：本文件读的变量都是 `ZCODE_*`。
 ///
 /// 缺陷修复（R4 F6）：原来入口不读这两个变量，opt-in 恒为假，默认模型下 TaskCreate 报
 /// No such tool。
-pub(crate) fn task_tools(snapshot: &EnvSnapshot) -> Option<bool> {
+pub(crate) fn task_tools(snapshot: &EnvSnapshot, opt_in: bool) -> Option<bool> {
     if snapshot.off(rust_cli_base::names::env::ZCODE_ENABLE_TASKS) {
         Some(false)
-    } else if snapshot.flag(rust_cli_base::names::env::ZCODE_ENABLE_TODO_TOOLS) {
+    } else if opt_in || snapshot.flag(rust_cli_base::names::env::ZCODE_ENABLE_TODO_TOOLS) {
         Some(true)
     } else {
         None
@@ -165,12 +166,12 @@ pub(crate) struct Assumptions {
     /// `_ZCODE_ASSUME_LOOPBACK_MACHINES`（远端执行 R3，remote-exec.md §20.10）：`machines.json` 里连着的机器经 loopback
     /// 连接（每台一个执行器子进程，工作目录是那台机器的工作目录），`-p` 也连。不是给用户的开关。
     pub loopback_machines: bool,
-    /// `_ZCODE_ASSUME_RULE_MODEL=<模型 ID>`（工作线 F121，model.md §11.1）：显式覆盖的能力与上限按这个模型 ID 查内置规则，
-    /// 请求里的模型仍是选择的模型。轨迹比对的本工程一侧用它让 GLM 拿到对齐基准里 opus 的能力。不是给用户的开关。
-    pub rule_model: Option<String>,
     /// `_ZCODE_ASSUME_SSH_MACHINES`（远端执行 R3，remote-exec.md §20.10）：`-p` 也经 SSH 连 `machines.json` 里连着的机器
     /// （同步连完再开始），`_ZCODE_ASSUME_SSH_CONFIG` / `_ZCODE_ASSUME_SSH_ARTIFACT` 用于这些机器。不是给用户的开关。
     pub ssh_machines: bool,
+    /// `_ZCODE_ASSUME_SERVE_LOCAL_PRIMARY`（工作线 F146，multi-tenant.md §7）：serve 的握手可以不给中转，这一轮在 serve
+    /// 进程本机的每个用户目录里执行，给本机的端到端测试用。产品的 serve 里没有本机执行。不是给用户的开关。
+    pub serve_local: bool,
 }
 
 /// 机器清单里的机器经 SSH 时，只给测试的 ssh 配置文件与上传用的产物（R3，remote-exec.md §20.10；只在 debug 构建读）。
@@ -181,7 +182,7 @@ pub(crate) struct MachineSsh {
     /// `_ZCODE_ASSUME_SSH_ARTIFACT`。
     pub artifact: Option<String>,
     /// `_ZCODE_ASSUME_NPM_REGISTRY`（F100，remote-exec.md §26.7）：执行器的 npm 来源换成这个假注册表的根（debug 构建的版本
-    /// npm 上没有，不给就不下载）。不是给用户的开关。
+    /// npm 上没有，不给就不下载）；`zcode update` 查最新版本也问它（update.md §9，没给时问官方注册表）。不是给用户的开关。
     pub npm_registry: Option<String>,
 }
 
@@ -215,6 +216,18 @@ pub(crate) fn assumed_base_url(
         return None;
     }
     declared_text(env, rust_cli_base::names::env::_ZCODE_ASSUME_BASE_URL)
+}
+
+/// `_ZCODE_ASSUME_KEYRING_FILE`（CRED-V2，platform.md §13.8）：系统凭据库换成这个 JSON 文件里的假凭据库，node-interop 让
+/// Node 与本工程在临时 HOME 里经同一个文件互读 `enc:v2:os`。不是给用户的开关；`Ignored` 时不读。
+pub(crate) fn assumed_keyring_file(
+    declarations: TestDeclarations,
+    env: &EnvSnapshot,
+) -> Option<PathBuf> {
+    if declarations == TestDeclarations::Ignored {
+        return None;
+    }
+    declared_text(env, rust_cli_base::names::env::_ZCODE_ASSUME_KEYRING_FILE).map(PathBuf::from)
 }
 
 /// 只给测试的 SSH 入口（远端执行 R2，remote-exec.md §19.11）：本机的执行端口换成经 SSH 连到 `destination` 的远端环境。
@@ -263,9 +276,7 @@ pub(crate) fn assumptions(declarations: TestDeclarations, env: &EnvSnapshot) -> 
             loopback: declared(rust_cli_base::names::env::_ZCODE_ASSUME_LOOPBACK_EXECUTOR),
             loopback_machines: declared(rust_cli_base::names::env::_ZCODE_ASSUME_LOOPBACK_MACHINES),
             ssh_machines: declared(rust_cli_base::names::env::_ZCODE_ASSUME_SSH_MACHINES),
-            rule_model: env
-                .text(rust_cli_base::names::env::_ZCODE_ASSUME_RULE_MODEL)
-                .map(str::to_owned),
+            serve_local: declared(rust_cli_base::names::env::_ZCODE_ASSUME_SERVE_LOCAL_PRIMARY),
         },
     }
 }
@@ -293,6 +304,22 @@ pub(crate) fn stream_idle(snapshot: &EnvSnapshot) -> StreamIdle {
             .then_some(bytes),
         stall_notice: STALL_NOTICE,
     }
+}
+
+/// 模型请求的重试次数上限（不含第一次）：Node 的 `ZCODE_MODEL_RETRY_MAX_RETRIES`（provider-errors.md §4，用户决定 Q23）。读法照
+/// Node 的 `parseNonNegativeInteger`（`Number(值)` 非负且有限时取整数部分；空白当没设）；不是这样的值时为 None，用缺省。
+/// `Number` 另认的十六进制等写法这里不认。
+pub(crate) fn model_retries(snapshot: &EnvSnapshot) -> Option<u32> {
+    let value: f64 = snapshot
+        .text(rust_cli_base::names::env::ZCODE_MODEL_RETRY_MAX_RETRIES)?
+        .parse()
+        .ok()?;
+    (value.is_finite() && value >= 0.0).then(|| value.floor().min(f64::from(u32::MAX)) as u32)
+}
+
+/// 流式出错时不改非流式重发：`ZCODE_DISABLE_NONSTREAMING_FALLBACK` 为真（provider-errors.md §3.6）。
+pub(crate) fn nonstreaming_fallback_disabled(snapshot: &EnvSnapshot) -> bool {
+    snapshot.flag(rust_cli_base::names::env::ZCODE_DISABLE_NONSTREAMING_FALLBACK)
 }
 
 #[cfg(test)]

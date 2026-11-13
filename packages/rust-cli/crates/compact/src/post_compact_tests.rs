@@ -88,7 +88,13 @@ async fn compact(agent: Option<AgentId>) -> (Vec<String>, Arc<Listings>) {
     let mut request = request(history, CompactTrigger::Reactive);
     request.agent = agent;
     let result = Engine { ports: &ports }
-        .run(&request, true, &CancellationToken::new(), None)
+        .run(
+            &request,
+            true,
+            &CancellationToken::new(),
+            None,
+            &crate::Unmetered,
+        )
         .await
         .unwrap();
     let sources = result

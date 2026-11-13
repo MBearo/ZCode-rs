@@ -31,7 +31,7 @@ fn short() -> Setup {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_context_page_scrolls() {
+async fn the_status_section_scrolls() {
     let setup = Setup {
         height: 12,
         ..Setup::default()
@@ -41,17 +41,17 @@ async fn the_context_page_scrolls() {
         setup,
         |mut ui| async move {
             ui.wait_for("Ask before changes").await;
-            // `/context all` 的页（page_frame）：正文在输入框与状态栏上面，看不见的行写成 `↑/↓ n more`。
-            ui.submit("/context all");
-            ui.wait_for("Stats  ›  Context").await;
-            scrolls(&mut ui, 3, "the context page").await;
+            // 设置的 Status 段（只读的段，tui-panels.md §4.1）：滚轮滚它的页，看不见的行写成 `↑/↓ n more`。
+            ui.submit("/status");
+            ui.wait_for("Settings  ›  Status").await;
+            scrolls(&mut ui, 3, "the status section").await;
         },
     )
     .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_usage_page_scrolls() {
+async fn the_stats_section_scrolls() {
     let setup = Setup {
         height: 12,
         ..Setup::default()
@@ -61,9 +61,13 @@ async fn the_usage_page_scrolls() {
         setup,
         |mut ui| async move {
             ui.wait_for("Ask before changes").await;
-            ui.submit("/usage all");
-            ui.wait_for("This session").await;
-            scrolls(&mut ui, 3, "the usage page").await;
+            ui.submit("/stats");
+            // 统计读到之后内容比正文高（矮的终端），最后一行是 `↓ n more`。
+            ui.wait("the stats", |s| {
+                s.contains("Settings  ›  Stats") && s.contains("more")
+            })
+            .await;
+            scrolls(&mut ui, 3, "the stats section").await;
         },
     )
     .await;
@@ -152,7 +156,7 @@ async fn ctrl_n_follows_the_separator_hint_back_to_the_end() {
         ui.type_text("draft");
         ui.wait_for("draft").await;
         ui.wheel(false, 3, 10, 5);
-        let held = ui.wait_for("^N back to the end").await;
+        let held = ui.wait_for("esc back to the end").await;
         assert!(!held.contains("^End"), "{held}");
         ui.press(KeyCode::Char('n'), KeyModifiers::CONTROL);
         let back = ui

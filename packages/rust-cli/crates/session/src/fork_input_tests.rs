@@ -1,9 +1,11 @@
 //! `/fork` 按用户输入分叉（session-lifecycle.md §6.5）：复制到所选那一轮的最后一条回答、文件不动、拒绝的情形。
+use rust_cli_kernel_api::admission::Refusal;
 use std::sync::Arc;
 
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
-use rust_cli_kernel_api::ids::{MessageId, OwnerEpoch, ToolUseId};
+use rust_cli_kernel_api::env::EnvPath;
+use rust_cli_kernel_api::ids::{MessageId, ToolUseId};
 use rust_cli_kernel_api::message::{
     AssistantMessage, ContentBlock, Message, ToolResultContent, UserMessage, UserOrigin,
 };
@@ -138,6 +140,9 @@ async fn forking_at_the_second_input_keeps_that_turn_and_its_answer() {
     assert_eq!(file(&env, "/work/a.txt").as_deref(), Some("new\n"));
     // 原会话不变。
     assert_eq!(built.session.view().await.unwrap().messages, messages);
+    // 复制到的两轮带着它们的回合记录，第三轮的没有（session-lifecycle.md §10.18）。
+    let turns = built.session.view().await.unwrap().turns;
+    assert_eq!(loaded.turns, turns[..2]);
 }
 
 /// 续写的会话以没有回答的输入结束：内存里补了 `No response requested.`，它不算回答，新会话复制到那条输入
@@ -145,14 +150,16 @@ async fn forking_at_the_second_input_keeps_that_turn_and_its_answer() {
 #[tokio::test]
 async fn a_turn_without_an_answer_is_copied_up_to_its_input() {
     let store = Arc::new(MemoryStore::default());
-    store.create(meta()).await.unwrap();
+    store
+        .create(meta(), rust_cli_kernel_api::testing::no_facts())
+        .await
+        .unwrap();
     let history = vec![
         human("msg_u1", "first"),
         assistant("msg_a1", said("one")),
         human("msg_u2", "second"),
     ];
     let batch = FactBatch {
-        owner_epoch: OwnerEpoch::LOCAL,
         command: None,
         facts: history
             .iter()
@@ -225,6 +232,7 @@ async fn only_an_input_can_be_forked_and_not_while_a_turn_runs() {
         assert_eq!(
             ack,
             Ack::Rejected {
+                refusal: Refusal::NotFound,
                 reason: format!("{target} is not a message to fork from")
             }
         );
@@ -238,6 +246,7 @@ async fn only_an_input_can_be_forked_and_not_while_a_turn_runs() {
     assert_eq!(
         ack,
         Ack::Rejected {
+            refusal: Refusal::Busy,
             reason: "a turn is running; fork after it finishes".to_owned()
         }
     );
@@ -295,4 +304,28 @@ fn the_turn_runs_until_the_next_input() {
             "{not_an_input}"
         );
     }
+}
+
+/// 同 `Fork`：按输入分叉也记下父会话的附加目录（session-dirs.md §12.5）。
+#[tokio::test]
+async fn forking_from_an_input_records_the_parent_directories() {
+    let model = Arc::new(ScriptedModel::new(vec![text_response(&["one"])]));
+    let mut setup = Setup::new(model);
+    setup.additional_directories = vec![EnvPath::new("/other")];
+    let built = setup.build().await;
+    let mut events = built.session.subscribe(Some(0));
+    built.session.send(submit("c1", "first")).await;
+    until(&mut events, finished).await;
+    let input = built.session.view().await.unwrap().messages[0].id().clone();
+    let ack = built.session.send(fork(&input)).await;
+    let Ack::Accepted {
+        result: rust_cli_kernel_api::session_api::CommandResult::Forked(forked),
+    } = ack
+    else {
+        panic!("{ack:?}")
+    };
+    assert_eq!(
+        built.forks.take(&forked.session).directories,
+        [EnvPath::new("/other")]
+    );
 }

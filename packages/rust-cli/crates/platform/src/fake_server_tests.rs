@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use rust_cli_base::secret::RedactedString;
+use rust_cli_fs::LockOptions;
 use rust_cli_kernel_api::model::ModelSelection;
 use rust_cli_net::{Egress, NetworkPolicy};
 use rust_cli_paths::StoragePaths;
@@ -229,6 +230,7 @@ pub const BIGMODEL: &str = "account:bigmodel-individual-coding-plan";
 pub fn secret() -> CredentialSecret {
     CredentialSecret {
         explicit: Some(RedactedString::new("test-secret")),
+        explicit_file: None,
         platform: "linux".to_owned(),
         home: "/Users/dev".to_owned(),
         username: "dev".to_owned(),
@@ -287,6 +289,7 @@ impl Harness {
                 client_version: "0.1.0-test".to_owned(),
                 usage_quota_url: None,
             },
+            keys: crate::test_support::memory_keys(),
         };
         Platform::new(paths, secret, services)
     }
@@ -296,16 +299,30 @@ impl Harness {
     }
 
     pub fn store(&self) -> CredentialStore {
-        CredentialStore::new(self.paths.credentials(), &self.secret)
+        CredentialStore::new(
+            self.paths.credentials(),
+            &self.secret,
+            crate::test_support::memory_keys(),
+        )
     }
 
     pub async fn credentials(&self) -> Credentials {
         self.store().read().await.unwrap()
     }
 
-    /// 明文写一份凭据（Node 也接受没有 `enc:v1:` 前缀的旧值）。
+    /// 明文写一份凭据（Node 也接受没有 `enc:v1:` 前缀的旧值），在凭据的目录锁里写。
+    ///
+    /// 修 bug（FLAKES，platform.md §7）：以前不持锁写。一轮查询里个人项目位置的读改写持锁读到旧 token，这里在它读与写
+    /// 之间写进新 token，它写回时把新 token 盖回旧值，查询后重读凭据仍是旧账号，“途中换账号丢弃这一轮”的测试偶发失败。
+    /// 产品里 App、Node 与本工程的写者都持这把锁，测试的写者也要持。
     pub async fn write_credentials(&self, record: &Value) {
-        write(self.paths.credentials().as_path(), record.to_string()).await;
+        let file = self.paths.credentials();
+        rust_cli_fs::with_file_lock(file.as_path(), &LockOptions::default(), async || {
+            write(file.as_path(), record.to_string()).await;
+            Ok::<_, std::io::Error>(())
+        })
+        .await
+        .unwrap();
     }
 }
 

@@ -1,6 +1,8 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use super::{Keyboard, alt, ctrl, is_plain_text, is_text, normalize};
+use super::{
+    Keyboard, WordKill, alt, ctrl, is_plain_text, is_text, normalize, word_kill, word_move,
+};
 use crate::os::{Os, WindowsRelease};
 
 const WINDOWS: Os = Os::Windows(Some(WindowsRelease {
@@ -56,84 +58,102 @@ fn other_modifiers_keep_their_meaning_on_windows() {
     assert!(!is_text(&control));
 }
 
-/// 主界面的入口归一：AltGr 的按下去掉 Ctrl+Alt，松开照样配对丢掉。
+/// 主界面的入口归一：AltGr 的按下去掉 Ctrl+Alt，松开丢掉。
 #[test]
 fn the_entry_normalizes_altgr() {
-    let mut keyboard = Keyboard::new(WINDOWS);
+    let keyboard = Keyboard::new(WINDOWS);
     assert_eq!(
         keyboard.admit(key(KeyCode::Char('@'), CTRL_ALT)),
         Some(key(KeyCode::Char('@'), KeyModifiers::NONE))
     );
     assert_eq!(keyboard.admit(up('@', CTRL_ALT)), None);
-    let mut unix = Keyboard::new(Os::Unix);
+    let unix = Keyboard::new(Os::Unix);
     let altgr = key(KeyCode::Char('@'), CTRL_ALT);
     assert_eq!(unix.admit(altgr), Some(altgr));
 }
 
-/// T3：Windows 上每个键都有按下与松开；配对的松开丢掉。alt+小键盘码的字符只在 Alt 的松开事件里，没有配对：
-/// 当作这个字符的按下（不带修饰键）。
+/// T3（修复线 F148，tui-input.md §9.1）：输入法用空格选字时吃掉空格的按下，只把松开放过来（conhost GH#20244）；数字选字、
+/// 中文标点同样。入口丢掉所有松开，只留选中的文字。修复前没有配对的松开当作 alt 码，打出的是 `你好 ，,`。
 #[test]
-fn alt_codes_come_through_and_paired_releases_are_dropped() {
-    let mut keyboard = Keyboard::new(WINDOWS);
-    let a = key(KeyCode::Char('a'), KeyModifiers::NONE);
-    assert_eq!(keyboard.admit(a), Some(a));
-    assert_eq!(keyboard.admit(up('a', KeyModifiers::NONE)), None);
-    assert_eq!(
-        keyboard.admit(up('ä', KeyModifiers::NONE)),
-        Some(key(KeyCode::Char('ä'), KeyModifiers::NONE))
-    );
-    // Alt 的状态还在时也一样，修饰键去掉。
-    assert_eq!(
-        keyboard.admit(up('é', KeyModifiers::ALT)),
-        Some(key(KeyCode::Char('é'), KeyModifiers::NONE))
-    );
-    // 非字符键的松开照样丢掉。
-    let enter = KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Release);
-    assert_eq!(keyboard.admit(enter), None);
-}
-
-/// 按下与松开的字符不同时也配对：shift 先松开（`A` / `a`）、AltGr 先松开（`@` / `q`）、两个键交错、按住重复。
-#[test]
-fn releases_pair_with_presses_whose_character_changed() {
-    let mut keyboard = Keyboard::new(WINDOWS);
-    keyboard.admit(key(KeyCode::Char('A'), KeyModifiers::SHIFT));
-    assert_eq!(keyboard.admit(up('a', KeyModifiers::NONE)), None);
-    keyboard.admit(key(KeyCode::Char('@'), CTRL_ALT));
-    assert_eq!(keyboard.admit(up('q', KeyModifiers::NONE)), None);
-    keyboard.admit(key(KeyCode::Char('x'), KeyModifiers::NONE));
-    keyboard.admit(key(KeyCode::Char('y'), KeyModifiers::NONE));
-    assert_eq!(keyboard.admit(up('x', KeyModifiers::NONE)), None);
-    assert_eq!(keyboard.admit(up('y', KeyModifiers::NONE)), None);
-    for _ in 0..3 {
-        keyboard.admit(key(KeyCode::Char('z'), KeyModifiers::NONE));
+fn releases_the_ime_passes_on_are_dropped() {
+    let keyboard = Keyboard::new(WINDOWS);
+    let mut typed = String::new();
+    let mut feed = |event: KeyEvent| {
+        if let Some(KeyEvent {
+            code: KeyCode::Char(c),
+            ..
+        }) = keyboard.admit(event)
+        {
+            typed.push(c);
+        }
+    };
+    feed(key(KeyCode::Char('n'), KeyModifiers::NONE));
+    feed(up('n', KeyModifiers::NONE));
+    for c in ['你', '好'] {
+        feed(key(KeyCode::Char(c), KeyModifiers::NONE));
+        feed(up(c, KeyModifiers::NONE));
     }
-    assert_eq!(keyboard.admit(up('z', KeyModifiers::NONE)), None);
-    // 都配对完了：下一个没有配对的是 alt 码。
-    assert!(keyboard.admit(up('ñ', KeyModifiers::NONE)).is_some());
+    feed(up(' ', KeyModifiers::NONE));
+    feed(up('2', KeyModifiers::NONE));
+    feed(key(KeyCode::Char('，'), KeyModifiers::NONE));
+    feed(up('，', KeyModifiers::NONE));
+    feed(up(',', KeyModifiers::NONE));
+    assert_eq!(typed, "n你好，");
 }
 
-/// 启动与焦点变化之后、按下任何键之前，没有配对的松开是在别处按下的键（例如 Win+数字切过来时数字键的松开、启动前
-/// 选择屏里按的数字），不是 alt 码。焦点变化也清掉在窗口外松开的键。
+/// alt+小键盘码：vendor 的 crossterm 把 Alt 松开时带的字符报成按下（tui-input.md §9.1），入口照常收下；别的松开都丢掉，
+/// 平台都一样。
 #[test]
-fn stray_releases_after_start_or_focus_are_dropped() {
-    let mut keyboard = Keyboard::new(WINDOWS);
-    assert_eq!(keyboard.admit(up('1', KeyModifiers::NONE)), None);
-    keyboard.admit(key(KeyCode::Enter, KeyModifiers::NONE));
-    assert!(keyboard.admit(up('ä', KeyModifiers::NONE)).is_some());
-    keyboard.admit(key(KeyCode::Char('k'), KeyModifiers::NONE));
-    keyboard.focus_changed();
-    assert_eq!(keyboard.admit(up('2', KeyModifiers::NONE)), None);
-    keyboard.admit(key(KeyCode::Char('b'), KeyModifiers::NONE));
-    assert_eq!(keyboard.admit(up('b', KeyModifiers::NONE)), None);
-    assert!(keyboard.admit(up('ö', KeyModifiers::NONE)).is_some());
+fn alt_codes_arrive_as_presses_and_releases_are_dropped() {
+    for os in [WINDOWS, Os::Unix] {
+        let keyboard = Keyboard::new(os);
+        let alt_code = key(KeyCode::Char('é'), KeyModifiers::NONE);
+        assert_eq!(keyboard.admit(alt_code), Some(alt_code));
+        assert_eq!(keyboard.admit(up('ä', KeyModifiers::NONE)), None);
+        assert_eq!(keyboard.admit(up('é', KeyModifiers::ALT)), None);
+        let enter =
+            KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Release);
+        assert_eq!(keyboard.admit(enter), None);
+        let a = key(KeyCode::Char('a'), KeyModifiers::NONE);
+        assert_eq!(keyboard.admit(a), Some(a));
+    }
 }
 
-/// 其他平台的松开事件一律丢掉（不变）。
+/// 按词删除与移动的键（tui-input.md §5）：所有文字输入共用这一处判断。ctrl+h 不算（传统终端里可能就是 ⌫）；ctrl+alt+d
+/// 不算（输入框里 ctrl+d 先到）；不带修饰键的 ⌫、delete、←、→ 不算。
 #[test]
-fn releases_are_dropped_elsewhere() {
-    let mut keyboard = Keyboard::new(Os::Unix);
-    keyboard.admit(key(KeyCode::Enter, KeyModifiers::NONE));
-    assert_eq!(keyboard.admit(up('ä', KeyModifiers::NONE)), None);
-    let a = key(KeyCode::Char('a'), KeyModifiers::NONE);
-    assert_eq!(keyboard.admit(a), Some(a));
+fn word_keys_are_read_in_one_place() {
+    let none = KeyModifiers::NONE;
+    let (c, a) = (KeyModifiers::CONTROL, KeyModifiers::ALT);
+    for left in [
+        key(KeyCode::Backspace, c),
+        key(KeyCode::Backspace, a),
+        key(KeyCode::Char('w'), c),
+    ] {
+        assert_eq!(word_kill(&left), Some(WordKill::Left), "{left:?}");
+    }
+    for right in [
+        key(KeyCode::Delete, c),
+        key(KeyCode::Delete, a),
+        key(KeyCode::Char('d'), a),
+    ] {
+        assert_eq!(word_kill(&right), Some(WordKill::Right), "{right:?}");
+    }
+    for not in [
+        key(KeyCode::Backspace, none),
+        key(KeyCode::Delete, none),
+        key(KeyCode::Char('h'), c),
+        key(KeyCode::Char('d'), c),
+        key(KeyCode::Char('d'), CTRL_ALT),
+        key(KeyCode::Char('w'), none),
+        key(KeyCode::Char('w'), a),
+    ] {
+        assert_eq!(word_kill(&not), None, "{not:?}");
+    }
+    assert_eq!(word_move(&key(KeyCode::Left, c)), Some(false));
+    assert_eq!(word_move(&key(KeyCode::Left, a)), Some(false));
+    assert_eq!(word_move(&key(KeyCode::Right, c)), Some(true));
+    assert_eq!(word_move(&key(KeyCode::Right, a)), Some(true));
+    assert_eq!(word_move(&key(KeyCode::Left, none)), None);
+    assert_eq!(word_move(&key(KeyCode::Char('b'), a)), None);
 }

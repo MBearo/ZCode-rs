@@ -12,15 +12,18 @@ mod anthropic;
 mod attribution;
 mod endpoint;
 mod errors;
+mod guard;
 mod media;
 mod metadata;
 mod openai;
 mod patch;
+mod prefix;
 mod profiles;
 mod protocol;
 mod request_headers;
 mod trace;
 mod transport;
+mod whole;
 mod wire;
 
 use std::sync::{Arc, OnceLock};
@@ -35,10 +38,13 @@ use rust_cli_kernel_api::provider::{ModelCapabilities, ModelEndpoints};
 use rust_cli_net::Egress;
 use tokio_util::sync::CancellationToken;
 
-pub use endpoint::{AnthropicEndpoint, CapabilityRules, FixedEndpoint, anthropic_v1_base_url};
+pub use endpoint::{AnthropicEndpoint, EndpointRules, FixedEndpoint, anthropic_v1_base_url};
+pub use guard::{GuardedRequest, RequestGuard};
 pub use metadata::DeviceIdSource;
 pub use profiles::ANTHROPIC_OFFICIAL_BASE_URL;
-pub use request_headers::{RequestHeaders, RequestIdSource, SourceFacts, source_headers};
+pub use request_headers::{
+    RequestHeaders, RequestIdSource, SourceFacts, printable, source_headers,
+};
 pub use rust_cli_net::retry::RetryPolicy;
 pub use trace::{ModelIoRecord, ModelIoSink};
 pub use transport::idle::{
@@ -157,5 +163,18 @@ impl ModelPort for ProviderModel {
         let endpoints = self.route.endpoints.clone();
         let selection = selection.clone();
         async move { endpoints.capabilities(&selection).await }.boxed()
+    }
+
+    /// 按选择查档位（docs/specs/rust-cli/model-options.md §12.2）：同 [`Self::capabilities`]，交给端点来源。
+    fn reasoning_levels(
+        &self,
+        selection: &ModelSelection,
+    ) -> BoxFuture<'static, Option<Vec<String>>> {
+        if self.late.get().is_some() {
+            return async { None }.boxed();
+        }
+        let endpoints = self.route.endpoints.clone();
+        let selection = selection.clone();
+        async move { endpoints.reasoning_levels(&selection).await }.boxed()
     }
 }

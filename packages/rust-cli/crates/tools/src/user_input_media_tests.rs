@@ -36,6 +36,13 @@ struct MediaRead {
 
 #[async_trait]
 impl Tool for MediaRead {
+    fn classifier_input(
+        &self,
+        _input: &serde_json::Value,
+    ) -> rust_cli_kernel_api::classifier::ClassifierInput {
+        rust_cli_kernel_api::classifier::ClassifierInput::Skip
+    }
+
     fn name(&self) -> &str {
         "Read"
     }
@@ -264,6 +271,7 @@ async fn a_notebook_with_images_keeps_its_blocks_with_each_text_wrapped() {
             media_type: "image/png".to_owned(),
             data: PNG.to_owned(),
         },
+        origin: None,
     };
     assert_eq!(
         blocks,

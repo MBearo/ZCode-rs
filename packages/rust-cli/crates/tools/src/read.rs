@@ -5,7 +5,10 @@
 //! （不缩放）。PDF 与 `pages` 见 [`crate::read_pdf`]（tools-files.md §1.5）。
 
 use async_trait::async_trait;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use rust_cli_base::proto::mime;
+use rust_cli_kernel_api::classifier::ClassifierInput;
 use rust_cli_kernel_api::env::{EnvError, EnvPath, ReadFile};
 use rust_cli_kernel_api::env_files::{ReadText, TextRead};
 use rust_cli_kernel_api::env_path;
@@ -28,7 +31,7 @@ use crate::read_support::{
     IMAGES, MAX_BYTES, MAX_IMAGE_BYTES, check_tokens, image_type, is_binary, is_device,
     number_lines,
 };
-use crate::{base64, budget, notebook, read_pdf, texts};
+use crate::{budget, notebook, read_pdf, texts};
 use rust_cli_kernel_api::tool::{failed, invalid, parse, text};
 use rust_cli_kernel_api::tool_names;
 use rust_cli_prompts::Definition;
@@ -211,7 +214,7 @@ impl ReadTool {
             content: vec![ToolResultContent::Image {
                 source: ImageSource::Base64 {
                     media_type: media_type.to_owned(),
-                    data: base64::encode(&file.bytes),
+                    data: STANDARD.encode(&file.bytes),
                 },
             }],
             is_error: false,
@@ -245,6 +248,10 @@ impl ReadTool {
 
 #[async_trait]
 impl Tool for ReadTool {
+    fn classifier_input(&self, input: &Value) -> ClassifierInput {
+        ClassifierInput::field(input, "file_path")
+    }
+
     fn name(&self) -> &str {
         NAME
     }

@@ -25,6 +25,7 @@ const policy = {
     "protocol-core": "frontend-shared",
     "protocol-zcode": "frontend",
     "protocol-acp": "frontend",
+    "protocol-v5": "frontend",
     tui: "frontend",
     headless: "frontend",
     cli: "entry",
@@ -196,6 +197,53 @@ test("词汇：内核里出现 App 协议的名字、方法名、投递模式都
   }
 });
 
+test("词汇：App 前端层的产品词不进内核（APP-CTX，注释也算）；两个 App 协议 crate 与入口不查，普通的英文词不算", () => {
+  for (const [text, id] of [
+    ["// # ZCode Desktop Context\n", "desktop-context"],
+    ["pub gen_ui: Option<String>,\n", "gen-ui"],
+    ["// 前端渲染 Gen UI 的内联视图\n", "gen-ui"],
+    ['let id = "visualize@zcode-plugins-official";\n', "visualize"],
+    ["pub code_comments: bool,\n", "code-comment"],
+    ["pub file_links: bool,\n", "file-links"],
+    ['const SCHEME: &str = "plugin://";\n', "plugin-link"],
+  ]) {
+    const failures = checkVocabulary(
+      policy,
+      sources([{ crate: "session", file: "crates/session/src/bad.rs", text }]),
+    );
+    assert.ok(
+      failures.some((line) => line.includes("crates/session/src/bad.rs:1") && line.includes(id)),
+      `${JSON.stringify(text)}: ${failures.join("\n")}`,
+    );
+  }
+  const allowed = checkVocabulary(
+    policy,
+    sources([
+      {
+        crate: "protocol-v5",
+        file: "crates/protocol-v5/src/inputs.rs",
+        text: "let pages = send.gen_ui_context;\n",
+      },
+      {
+        crate: "protocol-zcode",
+        file: "crates/protocol-zcode/src/caps.rs",
+        text: '"genUiContext": false,\n',
+      },
+      {
+        crate: "cli",
+        file: "crates/cli/src/frontends/app/context.rs",
+        text: "// ZCode Desktop Context 与 plugin:// 链接\n",
+      },
+      {
+        crate: "session",
+        file: "crates/session/src/plain.rs",
+        text: "// a genuine reason; keep code comments short; the file links to it\n",
+      },
+    ]),
+  );
+  assert.deepEqual(allowed, []);
+});
+
 test("词汇：同名空间的方法按精确的名字归属：ACP 的 session/prompt 不算 ZCode 的方法，ZCode 的 session/create 不能进 ACP", () => {
   const acpOwn = checkVocabulary(policy, sources());
   assert.deepEqual(acpOwn, []);
@@ -247,6 +295,61 @@ test("词汇：ACP 的词不进内核，也不进另一个协议 crate；ZCode �
   );
   assert.ok(
     framework.some((line) => line.includes("protocol-core") && line.includes("client-mode")),
+  );
+});
+
+test("词汇：v5 的词不进内核与 v4 的 crate；v4 的词不进 v5，两家共用的品牌词与工作区键除外", () => {
+  const kernel = {
+    crate: "session",
+    file: "crates/session/src/v5.rs",
+    text: '//! 给 ZCode Protocol v5 用\nconst OP: &str = "state.set";\nconst T: &str = "ws/%2Fa/agent";\n',
+  };
+  const failures = checkVocabulary(policy, [kernel]);
+  assert.ok(
+    failures.some((f) => f.includes("(v5-name)")),
+    failures.join("\n"),
+  );
+  assert.ok(
+    failures.some((f) => f.includes("(v5-delta-op)")),
+    failures.join("\n"),
+  );
+  assert.ok(
+    failures.some((f) => f.includes("(v5-workspace-topic)")),
+    failures.join("\n"),
+  );
+  const v4 = {
+    crate: "protocol-zcode",
+    file: "crates/protocol-zcode/src/x.rs",
+    text: 'const OP: &str = "entity.put";\n',
+  };
+  assert.ok(checkVocabulary(policy, [v4]).some((f) => f.includes("(v5-delta-op)")));
+  // 同名的方法调用不是 op 的名字
+  const call = {
+    crate: "session",
+    file: "crates/session/src/z.rs",
+    text: "fn f(state: &mut S) { state.set(1); }\n",
+  };
+  assert.deepEqual(checkVocabulary(policy, [call]), []);
+  // v5 的 crate：共用的品牌词与工作区键可以有；v4 独有的词不行
+  const shared = {
+    crate: "protocol-v5",
+    file: "crates/protocol-v5/src/x.rs",
+    text: "//! ZCode Protocol 的 v5\npub struct T { pub workspace_key: String }\n",
+  };
+  assert.deepEqual(checkVocabulary(policy, [shared]), []);
+  const leaked = {
+    crate: "protocol-v5",
+    file: "crates/protocol-v5/src/y.rs",
+    text: 'const M: &str = "v4/conversation/subscribe";\nlet e = log_epoch;\n',
+  };
+  const v4Failures = checkVocabulary(policy, [leaked]);
+  assert.ok(
+    v4Failures.some((f) => f.includes("(log-epoch)")),
+    v4Failures.join("\n"),
+  );
+  assert.ok(
+    v4Failures.some((f) => f.includes("host-method")),
+    v4Failures.join("\n"),
   );
 });
 

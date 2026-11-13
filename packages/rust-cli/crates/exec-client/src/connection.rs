@@ -76,11 +76,20 @@ async fn next_frame(
 }
 
 /// 连上并握手（第一次连接与重连都经这里）。
+///
+/// 修复（F142，评审 CR-01，remote-exec.md §29.6）：整次尝试（连接器的 `connect()` + `hello` + 等 `welcome`）在同一个截止
+/// 时刻之内，时长是判死时间。以前只有等 `welcome` 有期限。SSH 碰巧没事：它的 `connect()` 只拉起 ssh 子进程、马上返回。
+/// 执行中转的拨号（HTTP 升级）在 `connect()` 里面，中转收下连接、不回响应头时，第一次连接一直卡住，重连停在这一次、不再
+/// 退避。期限放在这里而不是各个连接器里：所有传输共用，以后的连接器不用各自记得加。
 pub(crate) async fn connect_once(
     connector: &dyn Connector,
     shared: &Shared,
 ) -> Result<Live, ClientError> {
-    let link = connector.connect().await.map_err(link_error)?;
+    let deadline = tokio::time::Instant::now() + liveness(shared);
+    let link = tokio::time::timeout_at(deadline, connector.connect())
+        .await
+        .map_err(|_| ClientError::Connect("the executor could not be reached in time".to_owned()))?
+        .map_err(link_error)?;
     let (mut sink, mut source) = link.split();
     let epoch = {
         let mut state = shared.state();
@@ -93,21 +102,23 @@ pub(crate) async fn connect_once(
         client_version: options.client_version.clone(),
         client_instance: options.client_instance.clone(),
         epoch,
-        capabilities: Capabilities::ports(),
+        // 报告认得的新的流项（v5r-mcp3 的 `reply_lost`，remote-exec.md §18.3）：执行器只给报告了的客户端送。
+        capabilities: Capabilities::client(),
         heartbeat_ms: Some(u64::try_from(options.heartbeat.as_millis()).unwrap_or(u64::MAX)),
         credentials: options.credentials.clone(),
         session_env: None,
     };
-    sink.send(Frame::encode(Kind::Hello, &hello, &Body::empty())?)
-        .await
-        .map_err(link_error)?;
+    let hello = Frame::encode(Kind::Hello, &hello, &Body::empty())?;
     let mut reassembler = Reassembler::default();
-    let first = tokio::time::timeout(
-        liveness(shared),
-        next_frame(source.as_mut(), &mut reassembler),
-    )
-    .await
-    .map_err(|_| ClientError::Connect("the executor did not answer the handshake".to_owned()))??;
+    let handshake = async {
+        sink.send(hello).await.map_err(link_error)?;
+        next_frame(source.as_mut(), &mut reassembler).await
+    };
+    let first = tokio::time::timeout_at(deadline, handshake)
+        .await
+        .map_err(|_| {
+            ClientError::Connect("the executor did not answer the handshake".to_owned())
+        })??;
     match first.kind {
         Kind::Welcome => {
             let welcome: Welcome = first.header()?;

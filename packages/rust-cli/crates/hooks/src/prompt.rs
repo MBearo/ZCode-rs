@@ -97,7 +97,7 @@ fn ephemeral() -> Option<CacheControl> {
 }
 
 /// 评估请求（旁路请求的形状）：身份句与 system 各带断点；对话记录的断点去掉，只有最后一个块带。`configured_output`
-/// 是目录的输出上限（模型端口的能力）：借卡片形状的 GLM 按它（工作线 F121，model.md §11.1）。发请求的一方是 hook 所在的
+/// 是目录的输出上限（模型端口的能力）：没有卡片的模型按它（MO-3；以前只有 GLM，工作线 F121）。发请求的一方是 hook 所在的
 /// 会话（工作线 F52：`metadata.user_id` 的 `session_id`，model.md §3.3）、触发它的回合与子代理（工作线 F64：每请求头的
 /// `x-query-id`、`x-zcode-session-type`，model.md §2.4）。
 fn request(
@@ -264,11 +264,18 @@ pub(crate) async fn run(run: PromptRun<'_>, cancel: CancellationToken) -> HookRe
     let (Some(model), Some(default)) = (run.model, run.default_model) else {
         return error("no model is configured for prompt hooks");
     };
-    let selection = selection(run.hook.model.as_ref(), default);
+    let mut selection = selection(run.hook.model.as_ref(), default);
     let configured = model
         .capabilities(&selection)
         .await
         .and_then(|found| found.max_output_tokens);
+    // 档位（model-options.md §4.4，D5）：配置路取 provider 的第一档（同 Node 的辅助调用），卡片路照缺省模型的选择。
+    let offered = model.reasoning_levels(&selection).await;
+    selection.reasoning = models::side_reasoning(
+        &selection.model,
+        selection.reasoning.as_deref(),
+        offered.as_deref(),
+    );
     let request = request(
         (selection, run.requester),
         goal::prompt_system(),

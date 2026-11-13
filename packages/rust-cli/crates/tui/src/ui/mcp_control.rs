@@ -40,10 +40,12 @@ pub fn state_word(state: McpServerState, lang: Lang) -> &'static str {
         (Lang::En, McpServerState::Pending) => "connecting",
         (Lang::En, McpServerState::Disabled) => "disabled",
         (Lang::En, McpServerState::Failed) => "not connected",
+        (Lang::En, McpServerState::NeedsAuth) => "needs authentication",
         (Lang::Zh, McpServerState::Connected) => "已连接",
         (Lang::Zh, McpServerState::Pending) => "连接中",
         (Lang::Zh, McpServerState::Disabled) => "已停用",
         (Lang::Zh, McpServerState::Failed) => "未连接",
+        (Lang::Zh, McpServerState::NeedsAuth) => "需要授权",
     }
 }
 
@@ -118,7 +120,9 @@ pub fn plan(args: &str, servers: &[McpServerInfo], lang: Lang) -> Plan {
                     "\"{target}\" is already reconnecting — retries can take a few minutes when a server keeps failing."
                 )
             }),
-            McpServerState::Connected | McpServerState::Failed => run(vec![target.clone()]),
+            McpServerState::Connected | McpServerState::Failed | McpServerState::NeedsAuth => {
+                run(vec![target.clone()])
+            }
         },
         (McpAction::Reconnect, true) => {
             let failed: Vec<String> = servers

@@ -8,6 +8,7 @@ fn info(name: &str, state: McpServerState) -> McpServerInfo {
         reason: None,
         tools: 0,
         machine: Default::default(),
+        auth: None,
     }
 }
 

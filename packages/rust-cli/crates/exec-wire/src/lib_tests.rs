@@ -22,7 +22,7 @@ fn every_method_has_one_request_whose_json_op_is_its_name() {
         .collect();
     let all: BTreeSet<&str> = Op::ALL.iter().map(|op| op.as_str()).collect();
     assert_eq!(ops, all);
-    assert_eq!(Op::ALL.len(), 41);
+    assert_eq!(Op::ALL.len(), 42);
     for request in requests {
         let value = serde_json::to_value(&request).unwrap();
         assert_eq!(value["op"], request.op().as_str());
@@ -154,6 +154,32 @@ fn the_mcp_pipe_is_its_own_capability() {
         serde_json::to_value(&event).unwrap(),
         json!({"kind": "mcp", "event": {"type": "closed", "reason": "exited", "session_expired": false}})
     );
+}
+
+/// v5r-mcp3（remote-exec.md §18.3、§22.4）：`mcp.events` 多一种项 `reply_lost`；客户端在 hello 里报告 `mcp_reply_lost`
+/// 说它认得，执行器不报告它（它不是端口）。
+#[test]
+fn a_lost_reply_is_an_mcp_item_for_clients_that_report_it() {
+    let event = crate::envelope::StreamItem::Mcp {
+        event: crate::dto::mcp::McpEvent::ReplyLost {
+            id: json!(7),
+            reason: "MCP response stream could not be resumed: HTTP 409: ".to_owned(),
+        },
+    };
+    let value = serde_json::to_value(&event).unwrap();
+    assert_eq!(
+        value,
+        json!({"kind": "mcp", "event": {"type": "reply_lost", "id": 7, "reason": "MCP response stream could not be resumed: HTTP 409: "}})
+    );
+    assert_eq!(
+        serde_json::from_value::<crate::envelope::StreamItem>(value).unwrap(),
+        event
+    );
+    assert_eq!(Capability::McpReplyLost.as_str(), "mcp_reply_lost");
+    let client = Capabilities::client();
+    assert!(client.contains(Capability::McpReplyLost) && client.contains(Capability::Files));
+    assert_eq!(client.names().count(), 9);
+    assert!(!Capabilities::executor().contains(Capability::McpReplyLost));
 }
 
 #[test]

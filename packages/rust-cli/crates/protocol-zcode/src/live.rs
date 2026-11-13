@@ -44,18 +44,18 @@ pub struct Live {
 }
 
 impl Live {
+    /// `workspace` 是路由表里这个会话的工作区（Host 的路径，F145）：会话列表的行发到它的主题。
     pub fn new(
         context: Arc<Context>,
         topics: Arc<Topics>,
         view: &SessionView,
-        followup: Followup,
+        (followup, workspace): (Followup, String),
     ) -> Self {
         let levels = view.selection.reasoning.iter().cloned().collect();
         let epoch = context.fresh("epoch");
-        context.register(view.meta.id.as_str(), view.meta.workspace.root.as_str());
         Self {
             session: view.meta.id.as_str().to_owned(),
-            workspace: view.meta.workspace.root.as_str().to_owned(),
+            workspace,
             created_at: view.meta.created_at_ms,
             state: Mutex::new(State {
                 projection: Projection::from_view(view, followup, levels),

@@ -110,7 +110,7 @@ impl App {
             .as_ref()
             .filter(|ui| ui.id == *id)
             .and_then(|ui| ui.seed.as_deref());
-        super::interaction_ask::ask_of(&self.view, id, request, seed)
+        super::interaction_ask::ask_of(&self.view, id, request, (seed, self.lang))
     }
 
     /// 在回答的请求在它的行下面显示的（§4.2「预览」）。`indent`：子代理的请求往里缩的列。
@@ -121,7 +121,11 @@ impl App {
         };
         match &ask.body {
             AskBody::Plan { plan } => {
-                vec![br(), markdown::answer(&Document::parse(plan), None, theme)]
+                let words = super::i18n_kit::markdown(self.lang);
+                vec![
+                    br(),
+                    markdown::answer(&Document::parse(plan), None, theme, words),
+                ]
             }
             AskBody::Question { .. } => {
                 let q = QuestionUi {

@@ -164,6 +164,7 @@ mod guarded_hooks {
                 search_tools: false,
                 task_tools: None,
                 limits: Default::default(),
+                additional_directories: Vec::new(),
             },
             ContextConfig::new(surface),
         );
@@ -175,6 +176,9 @@ mod guarded_hooks {
                 selection: selection(),
                 mode: PermissionMode::Guarded,
                 plan: false,
+                persistence: rust_cli_kernel_api::session_api::Persistence::Immediate,
+                additional_directories: Vec::new(),
+                preferences: Default::default(),
             })
             .await
             .unwrap();
@@ -185,8 +189,9 @@ mod guarded_hooks {
                 id: CommandId::new("c1"),
                 command: Command::Submit {
                     text: "clean the build directory".to_owned(),
-                    attachments: Vec::new(),
+                    extras: Default::default(),
                     delivery: Delivery::Queue,
+                    target: None,
                 },
             })
             .await;
@@ -209,6 +214,7 @@ mod guarded_hooks {
                 InteractionRequest::Permission {
                     message,
                     suggestions,
+                    once,
                     ..
                 },
         } = first
@@ -220,8 +226,9 @@ mod guarded_hooks {
             );
         };
         assert_eq!(message, GUARDED_ASK);
-        // 只批准这一次：没有“总是允许”。
+        // 只批准这一次：没有“总是允许”；询问带着这一点（App 的前端据此不给「完全访问」，session-lifecycle.md §10.22）。
         assert!(suggestions.is_empty(), "{suggestions:?}");
+        assert!(once);
         let answer = session
             .send(CommandEnvelope {
                 id: CommandId::new("c2"),

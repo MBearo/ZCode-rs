@@ -4,7 +4,9 @@ use rust_cli_base::hosts;
 use std::sync::Arc;
 
 use rust_cli_base::secret::RedactedString;
-use rust_cli_kernel_api::provider::{Credential, ModelCapabilities, ModelEndpoint, WireProtocol};
+use rust_cli_kernel_api::provider::{
+    Credential, EndpointAccess, ModelCapabilities, ModelEndpoint, WireProtocol,
+};
 use rust_cli_net::{HeaderValue, HttpRequest};
 
 use super::*;
@@ -130,6 +132,9 @@ fn endpoint(protocol: WireProtocol, base_url: &str, headers: &[(&str, &str)]) ->
             ..ModelCapabilities::default()
         },
         renewable: false,
+        binding: None,
+        single_use: false,
+        access: EndpointAccess::default(),
     }
 }
 

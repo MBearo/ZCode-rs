@@ -89,6 +89,7 @@ async fn print(invocation: Invocation, run: &ControllerRun) -> Result<u8> {
         stop: stop.token.clone(),
         cancel: stop.cancel.clone(),
         output,
+        ids: built.opened.ids.clone(),
     };
     let kernel = built.kernel.clone();
     let stdout = &mut tokio::io::stdout();

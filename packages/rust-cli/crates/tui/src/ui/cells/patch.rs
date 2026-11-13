@@ -6,6 +6,7 @@
 //! 4 格的行号、一格、符号（`+ ` ok、`− ` err）与 fg2 的文字，改动的行的底色（`add_bg` / `del_bg`）从符号涂到正文宽的
 //! 行尾；上下文行 fg3、没有底色。旧界面的 diff 没有行号，行号的位置留空（§6）；以前配对的行里改动的词再加深一档，Puffin
 //! 不按词标，S1 去掉（§6）。
+use rust_cli_base::line_diff::common_ends;
 use rust_cli_tui_kit::render::width::string_width;
 use rust_cli_tui_kit::render::{Span, Style, StyledLine};
 use serde_json::Value;
@@ -37,13 +38,7 @@ fn row(sign: char, text: &str) -> PatchRow {
 fn diff_text(old: &str, new: &str, out: &mut Vec<PatchRow>) {
     let old: Vec<&str> = old.lines().collect();
     let new: Vec<&str> = new.lines().collect();
-    let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
-    let suffix = old[prefix..]
-        .iter()
-        .rev()
-        .zip(new[prefix..].iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
+    let (prefix, suffix) = common_ends(&old, &new);
     for line in &old[prefix.saturating_sub(CONTEXT)..prefix] {
         out.push(row(' ', line));
     }

@@ -284,6 +284,19 @@ fn the_startup_header_is_the_colophon() {
     assert_eq!(shown, ["", "  ZCode  1.0.0", "  ~/w", ""], "{shown:#?}");
     let full = lines(PermissionMode::BypassPermissions, None, None);
     assert_eq!(full[4], "  permissions: Full access", "{full:#?}");
+    // 模式的名字与状态栏同一个墨（tui.md §7.3，2026-11-12）：以前欢迎块是 err 的红色、状态栏是 code 的琥珀色。
+    let row = &header(
+        PermissionMode::BypassPermissions,
+        None,
+        None,
+        Default::default(),
+        &ctx,
+    )[4];
+    let name = row.spans.iter().find(|s| s.text == "Full access").unwrap();
+    assert_eq!(
+        name.style,
+        crate::ui::footer::bar_mode_style(PermissionMode::BypassPermissions, &ctx.ink.theme)
+    );
     assert_eq!(full[5], "", "{full:#?}");
     let newer = lines(PermissionMode::Default, Some("2.0.0"), None);
     assert!(

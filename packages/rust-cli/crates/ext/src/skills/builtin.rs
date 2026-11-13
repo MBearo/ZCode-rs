@@ -14,6 +14,7 @@ use rust_cli_prompts::texts::render;
 
 use super::{Skill, SkillCatalog, SkillShell, SkillSource};
 use rust_cli_kernel_api::tool_names;
+use rust_cli_kernel_api::user_command::UserCommandKind;
 
 /// 内置 skill 的名字。
 pub(crate) const LOOP: &str = "loop";
@@ -51,6 +52,7 @@ fn builtin(name: &str, description: &str) -> Skill {
         name: name.to_owned(),
         display: None,
         description: description.to_owned(),
+        described: true,
         when_to_use: None,
         argument_hint: None,
         arg_names: Vec::new(),
@@ -65,13 +67,21 @@ fn builtin(name: &str, description: &str) -> Skill {
         effort: None,
         fork: false,
         agent: None,
-        dir: String::new(),
+        dir: None,
         body: String::new(),
         source: SkillSource::Builtin,
+        // 内置的三条在 App 的 `/` 面板里归命令区（v4 的内置段在命令区，ext.md §2.7）
+        kind: UserCommandKind::Command,
     }
 }
 
 /// 内置 skill 的清单，排在文件与插件 skill 之后：`loop`，再是内置提示词命令（对照实现的清单里它们排在 bundled skill 之后）。
+/// 内置的提示词命令（`init`、`security-review`，对照实现里是内置命令）：嵌套目录的 skill 排在它们之前（ext.md §2.6.1）。
+/// `loop` 是 bundled skill，不算。
+pub(crate) fn is_command(skill: &Skill) -> bool {
+    skill.source == SkillSource::Builtin && [INIT, SECURITY_REVIEW].contains(&skill.name.as_str())
+}
+
 pub(crate) fn skills() -> Vec<Arc<Skill>> {
     let looping = Skill {
         when_to_use: Some(WHEN_TO_USE.to_owned()),

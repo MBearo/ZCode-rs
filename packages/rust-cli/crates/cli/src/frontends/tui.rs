@@ -115,6 +115,7 @@ pub(crate) fn options(
                     Box::pin(super::tui_peek::peek(workspace, path))
                 },
             )),
+            keychain: inputs.keychain,
             file_len: Some(Arc::new(|path: String| {
                 Box::pin(async move {
                     rust_cli_fs::file_len(std::path::Path::new(&path))
@@ -123,6 +124,8 @@ pub(crate) fn options(
                         .flatten()
                 })
             })),
+            // 单击回答里的链接（tui-select.md §10）：登录打开浏览器的同一份代码。
+            opener: Some(Arc::new(super::tui_account::BrowserOpener)),
         },
         clock: inputs.clock,
         ids: inputs.ids,
@@ -179,6 +182,13 @@ async fn interactive(
     let vars = tui_inputs::vars(env);
     let os = facts.controller.os;
     let locale = opened.config.locale;
+    // macOS 访问钥匙串之前的提示（platform.md §13.12）：启动画面之前预读一次凭据，要钥匙串时提示写在终端里、系统弹框在它之后；
+    // 之后的访问（启动画面期间记下、界面开始后在 footer）由同一个 KeychainNotice 决定。
+    if let Some(notice) = &spec.keychain_notice {
+        notice.terminal(rust_cli_tui::keychain_notice(locale, &vars));
+        opened.platform.preload_credentials().await;
+        notice.hold();
+    }
     let updates = crate::assemble::setup::updates(
         env,
         &opened.config,
@@ -199,7 +209,7 @@ async fn interactive(
     {
         return Ok(code);
     }
-    let mut ported = assemble::ports(&spec, facts, opened, (clock, model_io)).await?;
+    let ported = assemble::ports(&spec, facts, opened, (clock, model_io)).await?;
     // 工作区信任（docs/specs/rust-cli/workspace-trust.md §1）：在启动扩展、建会话之前问，拒绝就退出。
     {
         let opened = &ported.opened;
@@ -208,13 +218,6 @@ async fn interactive(
             files: opened.primary.files().as_ref(),
             store: opened.store.as_ref(),
             workspace: &opened.workspace,
-            grants: opened
-                .config
-                .project_allow
-                .as_ref()
-                .and_then(|(source, rules)| {
-                    crate::frontends::workspace_trust::grants(source, rules)
-                }),
         };
         let ask = async |prompt| screens.ask_trust(prompt).await;
         // 信任对话框期间收到退出信号：放弃对话框（它的终端守卫随之恢复终端），不建会话。
@@ -224,9 +227,6 @@ async fn interactive(
         };
         match outcome {
             crate::frontends::workspace_trust::Outcome::Continue => {}
-            crate::frontends::workspace_trust::Outcome::ContinueWithoutGrants => {
-                ported.opened.config.without_project_grants();
-            }
             crate::frontends::workspace_trust::Outcome::Exit(code) => return Ok(code),
         }
     }
@@ -266,12 +266,10 @@ async fn interactive(
         update: updates
             .as_ref()
             .and_then(crate::commands::update::Updates::notice),
-        trust: Arc::new(crate::frontends::workspace_trust::InAppTrust {
-            info: opened.primary.info().clone(),
-            files: opened.primary.files().clone(),
-            store: kernel.ports().store.clone(),
-            accepted: Arc::default(),
-        }),
+        trust: Arc::new(crate::frontends::workspace_trust::InAppTrust::new(
+            &opened.primary,
+            kernel.ports(),
+        )),
         os,
         question_timeout: opened.config.question_timeout,
         compact_at: (
@@ -287,6 +285,10 @@ async fn interactive(
         ),
         rule_files: opened.config.rule_files.clone(),
         add_dirs: opened.resolved.add_dirs.clone(),
+        keychain: spec
+            .keychain_notice
+            .clone()
+            .map(|notice| notice as Arc<dyn rust_cli_tui::KeychainNotices>),
     };
     let exit = rust_cli_tui::run(kernel, options(inputs, loaded, recorder, crate::VERSION)).await;
     // TUI 退出后入口全部释放：等写者写完剩下的；跨会话的登记与 socket 删掉。

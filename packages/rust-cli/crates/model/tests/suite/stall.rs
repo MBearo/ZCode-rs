@@ -18,7 +18,8 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use super::common::{
-    block_start, delta, fast_retry, message_start, model_with, request, started_text, text_response,
+    block_start, delta, fast_retry, message_start, model_with, request, started_text,
+    text_response, whole_text,
 };
 use super::fixture::{Fixture, Reply};
 
@@ -106,19 +107,27 @@ async fn a_stream_that_never_starts_is_resent_once_without_waiting() {
     assert_eq!(requests[0].body, requests[1].body);
 }
 
-/// 第二次停顿：静默重发已经用过，走一次流式重发（provider-errors.md D3 暂定 (b)，修复线 F113：以前直接报
-/// `StreamIdle`）；第三次才报错。
+/// 非流式的回复（G 之后，provider-errors.md §3.6）。
+fn whole_reply() -> Reply {
+    Reply::new(200)
+        .header("content-type", "application/json")
+        .send(whole_text("ok"))
+}
+
+/// 第二次停顿：静默重发已经用过，改非流式重发（G，provider-errors.md §3.6；F113 是一次流式重发，再之前直接报
+/// `StreamIdle`）。非流式请求没有流空闲看门狗，回复整条交出。
 #[tokio::test]
-async fn a_second_stall_before_any_event_is_resent_once_more() {
+async fn a_second_stall_before_any_event_falls_back_to_a_whole_request() {
     let server = Fixture::start(vec![
         stream_reply().hang(),
         stream_reply().hang(),
-        stream_reply().hang(),
+        whole_reply(),
     ])
     .await;
     let items = items(&model(&server, idle(150, 10_000)).await).await;
+    let shape = shape(&items);
     assert_eq!(
-        shape(&items),
+        shape[..6],
         [
             "stalled",
             "retrying(Stream idle timeout - no chunks received, 0)",
@@ -126,19 +135,21 @@ async fn a_second_stall_before_any_event_is_resent_once_more() {
             "stalled",
             "retrying(Stream idle timeout - no chunks received, 0)",
             "resumed",
-            "stalled",
-            "error(StreamIdle { idle_ms: 150 })"
-        ]
+        ],
+        "{shape:?}"
     );
-    assert_eq!(server.requests().len(), 3);
+    assert!(shape[6..].iter().all(|item| item == "event"), "{shape:?}");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[2].body.contains("\"stream\":false"));
 }
 
-/// 收到过事件、还没越过交出边界时停住：不静默重发，走一次流式重发（F113：以前报 `StreamIdle`）。
+/// 收到过事件、还没越过交出边界时停住：不静默重发，改非流式重发（F113 是一次流式重发，再之前报 `StreamIdle`）。
 #[tokio::test]
-async fn a_stall_before_any_content_is_resent_once() {
+async fn a_stall_before_any_content_falls_back_to_a_whole_request() {
     let server = Fixture::start(vec![
         stream_reply().send(message_start()).hang(),
-        stream_reply().send(text_response(&["ok"])),
+        whole_reply(),
     ])
     .await;
     let items = items(&model(&server, idle(150, 10_000)).await).await;

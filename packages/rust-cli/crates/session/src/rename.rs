@@ -3,11 +3,11 @@
 //! 同一时间只有一个起名任务；起名期间有新的改名（`Rename` 或 hook）时不写，回执 `superseded` 的文本。
 
 use rust_cli_base::{Task, TaskError};
+use rust_cli_kernel_api::admission::Refusal;
 use rust_cli_kernel_api::ids::CommandId;
 use rust_cli_kernel_api::model::small_fast_model;
 use rust_cli_kernel_api::session_api::{Ack, CommandResult};
 use rust_cli_kernel_api::side_request::SideReply;
-use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use crate::actor::{Actor, rejected};
@@ -21,7 +21,7 @@ const BUSY: &str = "A session name is being generated.";
 /// 在跑的起名任务（actor 的 `naming` 字段）。
 pub(crate) struct NameJob {
     command: CommandId,
-    reply: oneshot::Sender<Ack>,
+    reply: crate::ledger::Reply,
     /// 起名开始时的改名计数（`TitleState::renames`）。
     renames: u64,
     task: Task<Option<String>>,
@@ -37,26 +37,34 @@ pub(crate) async fn name_done(job: &mut Option<NameJob>) -> Result<Option<String
 
 impl Actor {
     /// `GenerateName`：回执等名字（与代码回退相同，回执晚于命令）。
-    pub(crate) fn generate_name(&mut self, command: CommandId, reply: oneshot::Sender<Ack>) {
+    pub(crate) fn generate_name(&mut self, command: CommandId, reply: crate::ledger::Reply) {
         if self.naming.is_some() {
-            let _ = reply.send(rejected(BUSY));
+            self.commands.settle(reply, rejected(Refusal::Busy, BUSY));
             return;
         }
         let text = conversation(&self.messages);
         if text.is_empty() {
-            let _ = reply.send(rejected(NO_NAME));
+            self.commands
+                .settle(reply, rejected(Refusal::Unavailable, NO_NAME));
             return;
         }
         // 模型经小模型槽位，输入是 actor 的当前选择（model.md §6.1）。
-        let selection = small_fast_model(&self.selection);
+        let mut selection = small_fast_model(&self.selection);
         let session = self.meta.id.clone();
         let model = self.deps.side_model.clone();
         let task = self.deps.spawner.spawn("session-name", async move {
-            // 目录的输出上限：借卡片形状的 GLM 按它（工作线 F121）。
+            // 目录的输出上限：没有卡片的模型按它（MO-3）。
             let configured = model
                 .capabilities(&selection)
                 .await
                 .and_then(|found| found.max_output_tokens);
+            // 档位（model-options.md §4.4，D5）：配置路取 provider 的第一档（同 Node 的辅助调用），卡片路照会话的选择。
+            let offered = model.reasoning_levels(&selection).await;
+            selection.reasoning = rust_cli_prompts::models::side_reasoning(
+                &selection.model,
+                selection.reasoning.as_deref(),
+                offered.as_deref(),
+            );
             let request = request(&selection, &session, (&text, configured));
             let reply =
                 match SideReply::collect(model.stream(request, CancellationToken::new())).await {
@@ -84,12 +92,14 @@ impl Actor {
         let name = match result {
             Ok(Some(name)) => name,
             Ok(None) => {
-                let _ = job.reply.send(rejected(NO_NAME));
+                self.commands
+                    .settle(job.reply, rejected(Refusal::Unavailable, NO_NAME));
                 return;
             }
             Err(error) => {
                 tracing::warn!(%error, "the session name task ended without a result");
-                let _ = job.reply.send(rejected(NO_NAME));
+                self.commands
+                    .settle(job.reply, rejected(Refusal::Unavailable, NO_NAME));
                 return;
             }
         };
@@ -113,7 +123,7 @@ impl Actor {
                 },
             }
         };
-        let _ = job.reply.send(ack);
+        self.commands.settle(job.reply, ack);
     }
 }
 

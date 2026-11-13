@@ -11,6 +11,9 @@
 //    调试面板（`observeSessionDebug`）对同一组请求算出的值相同；
 // 5. 会话标题的行（usage.md §2.1.1，工作线 F71、F73）：rust-cli 按产品的写法写，Node 用自己的 `recordModelUsageFact` /
 //    `recordTurnUsageFact` 写同样的输入，两边的行除身份列外相同，回合用量都不数标题行。
+// 6. 压缩摘要的行（usage.md §2.1.2，SMALL-FIXES）：rust-cli 按主循环的写法写一轮里的压缩请求与主请求，Node 用自己的
+//    `recordModelUsageFact`（输入照 `compact-active.ts`：`querySource: "compact"`，没有流式增量）与 `recordTurnUsageFact`（事件照回合里
+//    的压缩：两个 `ModelRequest`、两个 `ModelComplete`、主请求的一段增量），压缩的行与回合用量两边除身份列外相同。
 import { importNode } from "./node-root.mjs";
 import { GLM_5_3 } from "./fixture/model.mjs";
 
@@ -456,5 +459,203 @@ export async function checkUsage(ctx) {
     "the title row does not count in turn_usage (rust-cli and Node)",
     [strip(rustSideTurn), rustSideTurn.model_request_count],
     [strip(sideRows("turn_usage", nodeSide)[0]), 0],
+  );
+
+  // 6. 压缩摘要的行（SMALL-FIXES，usage.md §2.1.2）。放在最后，不影响上面的会话数与合计。
+  const compacted = rust("usage-compact", dir);
+  const nodeCompact = `sess_${crypto.randomUUID()}`;
+  await store.createSession({
+    id: nodeCompact,
+    projectID: projectIdFromDirectory(workspace),
+    slug: slugify(nodeCompact),
+    directory: workspace,
+    path: workspace,
+    title: "",
+    titleSource: "default",
+    version: "node-interop",
+    traceID: nodeCompact,
+    permission: { mode: "edit" },
+  });
+  const compactRuntime = { sessionId: nodeCompact, sessionStore: store, config: { mode: "edit" } };
+  const [compactUser, compactTurn] = [createMessageId(), createTurnId()];
+  // 自动、反应式压缩在回合的 trace 里（compact.ts 把 turnTraceContext 交给 compactActiveConversation）；没有 span（D4）。
+  const compactTrace = { traceId: nodeCompact, turnId: compactTurn };
+  const at = (offset) => new Date(compacted.base + offset);
+  const compactModel = {
+    providerId: "anthropic",
+    modelId: GLM_5_3,
+    options: { reasoningLevel: "max" },
+  };
+  // 回合里的事件（compact-active.ts 与主循环各自推进 events 的那几条）：压缩请求、压缩完成、主请求、主请求的首字、主请求完成。
+  const turnEvents = [
+    {
+      type: SessionEventType.ModelRequest,
+      payload: { querySource: "compact", toolCount: 0 },
+      timestamp: at(0),
+    },
+    {
+      type: SessionEventType.ModelComplete,
+      payload: { querySource: "compact", toolCallCount: 0, usage },
+      timestamp: at(400),
+    },
+    {
+      type: SessionEventType.ModelRequest,
+      payload: { querySource: "main_turn", toolCount: 0 },
+      timestamp: at(500),
+    },
+    {
+      type: SessionEventType.ModelStreaming,
+      payload: { kind: "text_delta", delta: "Done." },
+      timestamp: at(700),
+    },
+    {
+      type: SessionEventType.ModelComplete,
+      payload: { querySource: "main_turn", toolCallCount: 0, usage },
+      timestamp: at(900),
+    },
+  ];
+  Date.now = () => compacted.base + 400;
+  try {
+    await recordModelUsageFact(compactRuntime, {
+      attemptIndex: 0,
+      events: turnEvents.slice(0, 1),
+      model: compactModel,
+      networkEventStartIndex: 1,
+      querySource: "compact",
+      result: { text: "<summary>S</summary>", usage, finishReason: "stop" },
+      startedAt: compacted.base,
+      status: "completed",
+      toolCallCount: 0,
+      traceContext: compactTrace,
+    });
+  } finally {
+    Date.now = realNow;
+  }
+  const compactRow = (session) =>
+    rowsOf(
+      store,
+      "select * from model_usage where session_id = ? and query_source = 'compact'",
+      session,
+    );
+  const [rustCompact] = compactRow(compacted.session);
+  expectEqual(
+    "rust-cli compaction row uses the Node name, no message and the turn of the input",
+    rustCompact && [
+      rustCompact.id,
+      rustCompact.query_source,
+      rustCompact.assistant_message_id,
+      rustCompact.first_token_at,
+    ],
+    [`usage_model_compact_${compacted.messages.summary}_0`, "compact", null, null],
+  );
+  expectEqual(
+    "compaction rows written by rust-cli and by Node recordModelUsageFact",
+    compactRow(compacted.session).map(strip),
+    compactRow(nodeCompact).map(strip),
+  );
+  const [rustCompactTurn] = sideRows("turn_usage", compacted.session);
+  await recordTurnUsageFact(compactRuntime, {
+    completedAt: rustCompactTurn.completed_at,
+    events: turnEvents,
+    startedAt: rustCompactTurn.started_at,
+    status: "completed",
+    traceContext: compactTrace,
+    turnId: compactTurn,
+    userMessageId: compactUser,
+  });
+  expectEqual(
+    "the compaction row counts in turn_usage (rust-cli and Node)",
+    [strip(rustCompactTurn), rustCompactTurn.model_request_count],
+    [strip(sideRows("turn_usage", nodeCompact)[0]), 2],
+  );
+
+  // 7. 手动 `/compact` 是自己的一轮（工作线 HOOKS，usage.md §2.1.3）：Node `executeManualCompact` 在新的 turnId 与 trace 里压缩，
+  // 摘要请求与回合结束都不带用户消息（`compact-active.ts` 不传 parentUserMessageId，`recordTurnUsageFact` 不传 userMessageId）。
+  const manual = rust("usage-manual-compact", dir);
+  const nodeManual = `sess_${crypto.randomUUID()}`;
+  await store.createSession({
+    id: nodeManual,
+    projectID: projectIdFromDirectory(workspace),
+    slug: slugify(nodeManual),
+    directory: workspace,
+    path: workspace,
+    title: "",
+    titleSource: "default",
+    version: "node-interop",
+    traceID: nodeManual,
+    permission: { mode: "edit" },
+  });
+  const manualRuntime = { sessionId: nodeManual, sessionStore: store, config: { mode: "edit" } };
+  const manualTurn = createTurnId();
+  const manualTrace = { traceId: nodeManual, turnId: manualTurn };
+  const manualAt = (offset) => new Date(manual.base + offset);
+  const manualEvents = [
+    {
+      type: SessionEventType.ModelRequest,
+      payload: { querySource: "compact", toolCount: 0 },
+      timestamp: manualAt(0),
+    },
+    {
+      type: SessionEventType.ModelComplete,
+      payload: { querySource: "compact", toolCallCount: 0, usage },
+      timestamp: manualAt(400),
+    },
+  ];
+  Date.now = () => manual.base + 400;
+  try {
+    await recordModelUsageFact(manualRuntime, {
+      attemptIndex: 0,
+      events: manualEvents.slice(0, 1),
+      model: compactModel,
+      networkEventStartIndex: 1,
+      querySource: "compact",
+      result: { text: "<summary>S</summary>", usage, finishReason: "stop" },
+      startedAt: manual.base,
+      status: "completed",
+      toolCallCount: 0,
+      traceContext: manualTrace,
+    });
+  } finally {
+    Date.now = realNow;
+  }
+  const [rustManual] = compactRow(manual.session);
+  expectEqual(
+    "rust-cli manual compaction row is in the compaction turn and has no parent message",
+    rustManual && [rustManual.turn_id, rustManual.parent_user_message_id],
+    [manual.turn, null],
+  );
+  expectEqual(
+    "manual compaction rows written by rust-cli and by Node recordModelUsageFact",
+    compactRow(manual.session).map(strip),
+    compactRow(nodeManual).map(strip),
+  );
+  const rustManualTurn = rowsOf(
+    store,
+    "select * from turn_usage where session_id = ? and turn_id = ?",
+    manual.session,
+    manual.turn,
+  )[0];
+  await recordTurnUsageFact(manualRuntime, {
+    completedAt: rustManualTurn.completed_at,
+    events: manualEvents,
+    startedAt: rustManualTurn.started_at,
+    status: "completed",
+    traceContext: manualTrace,
+    turnId: manualTurn,
+  });
+  expectEqual(
+    "the manual compaction is a turn of its own with no input (rust-cli and Node)",
+    [strip(rustManualTurn), rustManualTurn.user_message_id, rustManualTurn.model_request_count],
+    [strip(sideRows("turn_usage", nodeManual)[0]), null, 1],
+  );
+  expectEqual(
+    "the turn before the manual compaction does not count it",
+    rowsOf(
+      store,
+      "select model_request_count from turn_usage where session_id = ? and turn_id != ?",
+      manual.session,
+      manual.turn,
+    ).map((row) => row.model_request_count),
+    [0],
   );
 }

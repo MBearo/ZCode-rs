@@ -25,6 +25,8 @@ serde_json.workspace = true
 rust-cli-base.workspace = true
 rust-cli-kernel-api.workspace = true
 rust-cli-agents.workspace = true
+# 自动语义下交判的分类器，组装判决链时注入（auto-classifier.md §16.9）。
+rust-cli-classifier.workspace = true
 rust-cli-compact.workspace = true
 rust-cli-context.workspace = true
 rust-cli-ext.workspace = true
@@ -36,6 +38,7 @@ rust-cli-query.workspace = true
 rust-cli-session.workspace = true
 rust-cli-tools.workspace = true
 tracing.workspace = true
+tokio.workspace = true
 tokio-util.workspace = true
 
 [dev-dependencies]

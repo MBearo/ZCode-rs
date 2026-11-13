@@ -8,46 +8,79 @@
 //! 方法都没有缺省体：包在会话外面的一层（子代理的输出端）漏转发一个方法是编译错误。测试替身用
 //! `testing::OpsOverride`（全委托给 `testing::NoSession`，只覆盖关心的方法）。
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 
 use crate::env::{EnvPath, WorkspaceRef};
-use crate::ids::SessionId;
+use crate::ids::{SessionId, ToolUseId};
 use crate::machine::CommandEvents;
 use crate::message::Message;
 use crate::model::ModelSelection;
 use crate::monitor::MonitorArmed;
 use crate::orchestration::OrchestrationError;
-use crate::permission::PermissionMode;
+use crate::permission::auto_mode::{AutoVerdict, DenialCounts, DenialLimit};
+use crate::permission::{ExecutionState, PermissionMode};
 use crate::plan::PlanModeFlags;
+use crate::session_prompt::SessionPrompt;
 
 /// 会话在一个时刻的状态：一次往返读出（同一时刻的值，docs/specs/rust-cli/query.md §1、context.md §13.4）。
 /// 主循环每一步与每次工具调用前读一次，工具改过的模式与工作目录在同一回合里立即生效（tools-more.md §2.3、§11.4）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunView {
-    /// 判决用的权限模式（plan 开时是 plan）。
-    pub mode: PermissionMode,
+    /// 执行状态（权限模式与 plan 开关）：判决用的模式由它算（[`RunView::mode`]）；自动语义还要看 plan 是从哪个权限模式进的
+    /// （docs/specs/rust-cli/auto-classifier.md §16.6）。子代理只记判决用的模式，plan 读成“从 default 进入”。
+    pub execution: ExecutionState,
     /// 计划模式的会话标志（与 `mode` 同一个快照）。
     pub plan_flags: PlanModeFlags,
     pub workspace: WorkspaceRef,
-    /// 会话现在的主模型（工具与 hook 的旁路请求由它推小模型，model.md §6.1）；没有会话的主模型时为 None
-    /// （后台子代理），调用方用自己的回退值。
+    /// 会话现在的主模型（工具与 hook 的旁路请求由它推小模型，model.md §6.1；后台子代理是它这次运行的模型，hooks.md §5.3）；
+    /// 输出端不持有会话时为 None，调用方用自己的回退值。
     pub selection: Option<ModelSelection>,
     /// 会话现在的目标条件（`/goal`，goal.md §4）；子代理没有。
     pub goal: Option<String>,
+    /// 会话现在的附加工作目录（docs/specs/rust-cli/session-dirs.md §3.3）：判决、环境段与 skill / agent 的发现读这一份；子代理是
+    /// 派生时的副本。
+    pub additional_directories: Vec<EnvPath>,
+    /// 会话级的权限规则层（docs/specs/rust-cli/permission-updates.md §3，来源都是 Session）：判决链接在快照之后。前台子代理是父会话
+    /// 现在的，后台子代理是派生时的副本。
+    pub session_rules: Vec<crate::permission::SourcedRule>,
+    /// 自动模式拦下的次数（auto-classifier.md §16.5）：owner 是会话 actor 与子代理的输出端，判决链据它决定放行时要不要清零。
+    pub auto_denials: DenialCounts,
+    /// 会话钉住的模型可见输入（docs/specs/rust-cli/context.md §15.3）：owner 是会话 actor（压缩之后在这里换成重钉的那一份）；
+    /// 子代理是派生它的运行的（fork 的 system 与父会话逐字相同）。
+    pub prompt: Arc<SessionPrompt>,
 }
 
 impl RunView {
-    /// 这个模式与工作区的视图：计划模式的标志是缺省，没有会话的主模型与目标。会话 actor 与子代理用结构更新补上自己有的
-    /// 字段（工作线 F137）。
-    pub fn new(mode: PermissionMode, workspace: WorkspaceRef) -> Self {
+    /// 这个执行状态与工作区的视图：计划模式的标志是缺省，没有会话的主模型与目标，计数为 0。会话 actor 与子代理用结构更新补上
+    /// 自己有的字段（工作线 F137）。单值的模式按旧写法读（`Plan` 是 plan 开、default）。
+    pub fn new(execution: impl Into<ExecutionState>, workspace: WorkspaceRef) -> Self {
         Self {
-            mode,
+            execution: execution.into(),
             plan_flags: PlanModeFlags::default(),
             workspace,
             selection: None,
             goal: None,
+            additional_directories: Vec::new(),
+            session_rules: Vec::new(),
+            auto_denials: DenialCounts::default(),
+            prompt: Arc::default(),
         }
     }
+
+    /// 判决用的权限模式（plan 开时是 plan）。
+    pub fn mode(&self) -> PermissionMode {
+        self.execution.effective()
+    }
+}
+
+/// 会话此刻判决用的权限模式的长期入口（docs/specs/rust-cli/agents.md §4.1.3）：回合结束之后照样能问；会话已经不在时为
+/// None。子代理派生时拿走它，每次取视图都现读父会话的模式，不在派生时
+/// 定下。
+#[async_trait]
+pub trait LiveMode: Send + Sync {
+    async fn mode(&self) -> Option<PermissionMode>;
 }
 
 /// 会话的读与命令。会话 actor 实现（经回合的提交通道，状态的唯一 owner）；子代理的输出端（agents）按前台、后台
@@ -66,8 +99,9 @@ pub trait SessionOps: Send + Sync {
     async fn conversation(&self) -> Option<Vec<Message>>;
 
     /// 工具请求打开或关掉 plan 开关（EnterPlanMode、ExitPlanMode，修复线 F20），权限模式不变。owner 是会话 actor：
-    /// 先提交事实再通知前端，返回后新状态已生效（tools-more.md §2.3）。不持有会话状态的输出端返回 `Unsupported`。
-    async fn set_plan(&self, enabled: bool) -> Result<(), OrchestrationError>;
+    /// 先提交事实再通知前端，返回后新状态已生效（tools-more.md §2.3）。`by` 是请求它的工具调用：前端据它知道这次切换来自工具
+    /// （session-lifecycle.md §10.25）。不持有会话状态的输出端返回 `Unsupported`。
+    async fn set_plan(&self, enabled: bool, by: &ToolUseId) -> Result<(), OrchestrationError>;
 
     /// 改会话的工作目录（EnterWorktree / ExitWorktree）；owner 是会话 actor，它同时设执行环境的 shell cwd
     /// （tools-more.md §11.4）。前台子代理改的是父会话的；不持有会话的返回 `Unsupported`。
@@ -81,4 +115,20 @@ pub trait SessionOps: Send + Sync {
         monitor: MonitorArmed,
         events: CommandEvents,
     ) -> Result<(), OrchestrationError>;
+
+    /// 一次 hook 事件里真的跑了的 hook（hooks.md §14.3）：会话 actor 挂在在跑的回合上、发 `HooksRan`；子代理与不持有会话的输出端
+    /// 丢掉（子会话的 hook 行不落库，没有投影读它）。
+    async fn hooks_ran(&self, invocation: crate::hook_runs::HookInvocation);
+
+    /// Agent 工具派生了一个子代理（session-lifecycle.md §10.56）：会话 actor 记进子代理表、发 `SubagentRecorded`，记下之后才返回（子代理在
+    /// 那之后才跑，它的终态通知不会先于开始到 actor）。子代理的输出端与不持有会话的输出端丢掉（嵌套的子代理不进父会话）。
+    async fn subagent_started(&self, start: crate::subagent_runs::SubagentStart);
+
+    /// 记一次自动模式的结论（auto-classifier.md §16.5）：owner（主线程是会话 actor，子代理是它这次运行的输出端）按
+    /// `DenialCounts::record` 改计数，回到了的上限。不持有会话状态的输出端不计、回 None。
+    async fn note_auto_verdict(&self, verdict: AutoVerdict) -> Option<DenialLimit>;
+
+    /// 会话此刻权限模式的长期入口（[`LiveMode`]，agents.md §4.1.3）：Agent 派生子代理时取走。会话 actor 经它的请求通道回答；
+    /// 子代理在父会话的入口上套自己声明的模式；不持有会话状态的输出端为 None。
+    fn live_mode(&self) -> Option<std::sync::Arc<dyn LiveMode>>;
 }

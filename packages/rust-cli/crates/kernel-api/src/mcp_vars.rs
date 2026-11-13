@@ -64,20 +64,30 @@ pub fn expand_transport_vars(
                 .collect(),
             cwd: cwd.as_deref().map(&mut expand),
         },
-        McpTransportConfig::Sse { url, headers } => McpTransportConfig::sse(
+        McpTransportConfig::Sse {
+            url,
+            headers,
+            oauth,
+        } => McpTransportConfig::sse(
             expand(url),
             headers
                 .iter()
                 .map(|(key, value)| (key.clone(), expand(value)))
                 .collect(),
-        ),
-        McpTransportConfig::Http { url, headers } => McpTransportConfig::http(
+        )
+        .with_oauth(oauth.clone()),
+        McpTransportConfig::Http {
+            url,
+            headers,
+            oauth,
+        } => McpTransportConfig::http(
             expand(url),
             headers
                 .iter()
                 .map(|(key, value)| (key.clone(), expand(value)))
                 .collect(),
-        ),
+        )
+        .with_oauth(oauth.clone()),
     };
     let mut seen = std::collections::HashSet::new();
     missing.retain(|name| seen.insert(name.clone()));

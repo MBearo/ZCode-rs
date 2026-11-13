@@ -38,7 +38,14 @@ impl Rendered {
         Self::cell(lines, false)
     }
 
-    fn cell(lines: Vec<StyledLine>, expandable: bool) -> Rc<Self> {
+    /// 一个块的行；里面的网址设成链接（tui-select.md §10「别处的网址也能点」，`links::mark`）。
+    fn cell(mut lines: Vec<StyledLine>, expandable: bool) -> Rc<Self> {
+        crate::ui::links::mark(&mut lines);
+        Self::answer(lines, expandable)
+    }
+
+    /// 回答的行：链接由 Markdown 设好（代码块与行内代码里的网址不是链接），不再认网址。
+    fn answer(lines: Vec<StyledLine>, expandable: bool) -> Rc<Self> {
         Rc::new(Self {
             lines,
             expandable,
@@ -286,3 +293,7 @@ pub use tail::outgoing;
 #[cfg(test)]
 #[path = "transcript_duration_tests.rs"]
 mod duration_tests;
+
+#[cfg(test)]
+#[path = "transcript_elapsed_tests.rs"]
+mod elapsed_tests;

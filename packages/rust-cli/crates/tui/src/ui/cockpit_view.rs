@@ -152,7 +152,8 @@ pub(super) fn title_ink(theme: &Theme, kind: Kind, chosen: bool) -> Style {
 }
 
 impl App {
-    /// 一页：内容按这一帧的几何排（`fit`，`draw.rs`）。槽是这一页的键（§3.1）。
+    /// 一页：内容按这一帧的几何排（`fit`，`draw.rs`）。这一页的键（§3.1）在状态栏第 1 行右边（2026-11-12 起同别的页；以前
+    /// 在输入行的槽里）。
     pub fn cockpit_page_body(&self) -> Option<PageBody> {
         let Some(Overlay::Sessions(list)) = &self.overlay else {
             return None;
@@ -163,12 +164,12 @@ impl App {
         }
         Some(PageBody {
             fit: true,
-            slot: Some(self.cockpit_slot(list, cockpit)),
+            keys: self.cockpit_keys(list, cockpit),
             ..PageBody::default()
         })
     }
 
-    fn cockpit_slot(&self, list: &SessionsList, cockpit: &Cockpit) -> Vec<Span> {
+    fn cockpit_keys(&self, list: &SessionsList, cockpit: &Cockpit) -> Vec<Span> {
         let lang = self.lang;
         let key = |k: &str, en: &'static str, zh: &'static str| {
             (k.to_owned(), say(lang, en, zh).to_owned())
@@ -313,7 +314,7 @@ impl App {
     fn cockpit_head(&self, list: &SessionsList, wide: bool) -> Vec<Span> {
         let theme = &self.ink.theme;
         let lang = self.lang;
-        let name = say(lang, "Agent cockpit", "代理驾驶舱");
+        let name = say(lang, "Agent cockpit", "任务列表");
         let mut spans = vec![
             Span::plain(" ".repeat(NAME_COL)),
             Span::new(name, Style::BOLD),

@@ -26,7 +26,6 @@ texts! {
     identity => "system/identity",
     lean_body => "system/lean_body",
     intro => "system/intro",
-    intro_output_style => "system/intro_output_style",
     security => "system/security",
     reminders_system_turns => "system/reminders_system_turns",
     reminders_tags => "system/reminders_tags",
@@ -71,6 +70,7 @@ texts! {
     ambient => "context/ambient",
     agents_concurrency => "context/agents_concurrency",
     skills => "context/skills",
+    dynamic_skill => "context/dynamic_skill",
     mcp_instructions => "context/mcp_instructions",
     mcp_instructions_removed => "context/mcp_instructions_removed",
     date => "context/date",
@@ -146,6 +146,14 @@ texts! {
     // 任务工具的周期提醒（agents.md §7.4，工作线 F70）。
     task_reminder => "context/task_reminder",
     task_reminder_tasks => "context/task_reminder_tasks",
+    // 插件正文里敏感配置值的占位句（ext.md §4.10）：`{{key}}` 是键。
+    plugin_sensitive_option => "plugins/sensitive_option",
+    // 上传的文字与附件占位（context.md §15.8，CTX-P05 从 kernel-api 搬来；渲染在 `input_material`）。App 专有的文字（前端上下文段、
+    // 引用、页面状态、`@` 插件的引用）在 `prompts/app/`，由 cli 的 App 前端层编入（§15.5）。
+    input_upload_text => "context/input_upload_text",
+    input_upload_named => "context/input_upload_named",
+    input_upload_unnamed => "context/input_upload_unnamed",
+    input_placeholder => "context/input_placeholder",
 }
 
 /// 模板变量的开头与结尾。

@@ -3,8 +3,9 @@
 
 use rust_cli_base::units;
 use rust_cli_kernel_api::env::{EnvError, EnvPath, ReadFile, WorkspaceRef};
-use rust_cli_kernel_api::env_files::{FileKind, PathStyle, StatFile};
+use rust_cli_kernel_api::env_files::PathStyle;
 use rust_cli_kernel_api::machine::Files;
+use rust_cli_kernel_api::working_dirs::{self, Unusable};
 
 use serde_json::{Map, Value};
 
@@ -151,38 +152,31 @@ pub(crate) struct AddedDirs {
 }
 
 /// 逐个检查 `--add-dir`（cli-args.md §6）：`~` 与相对路径按 cwd 解析；不存在的、已在工作目录里的静默丢掉；不是目录
-/// 的给警告（text 输出时写 stderr）。
+/// 的给警告（text 输出时写 stderr）。检查与「已在工作目录里」同 `/add-dir`（kernel-api `working_dirs`，session-dirs.md §5）。
 pub(crate) async fn add_dirs(place: &Place<'_>, raw: &[String]) -> AddedDirs {
     let mut added = AddedDirs::default();
+    let cwd = EnvPath::new(place.cwd);
+    let plain = |text: &str| text.to_owned();
     for input in raw {
-        if input.is_empty() {
-            added
-                .warnings
-                .push("Please provide a directory path.".to_owned());
-            continue;
-        }
-        let path = place.style.resolve(place.cwd, input, place.home);
-        let request = StatFile {
-            path: EnvPath::new(&path),
-        };
-        let stat = place.files.stat(place.workspace, request).await;
-        match stat {
-            Ok(Some(stat)) if stat.kind == FileKind::Directory => {}
-            Ok(Some(_)) => {
-                added.warnings.push(format!(
-                    "{input} is not a directory. Did you mean to add the parent directory {}?",
-                    place.style.dirname(&path)
-                ));
-                continue;
+        let checked = working_dirs::check(
+            (place.files, place.workspace),
+            place.style,
+            (place.cwd, place.home),
+            input,
+        )
+        .await;
+        match checked {
+            Ok(path) => {
+                let earlier: Vec<EnvPath> = added.dirs.iter().map(EnvPath::new).collect();
+                if working_dirs::covering(&cwd, &earlier, &path).is_none() {
+                    added.dirs.push(path);
+                }
             }
             // 不存在（或读不到）：静默丢掉（`pathNotFound` 不进警告）。
-            Ok(None) | Err(_) => continue,
-        }
-        let within = std::iter::once(place.cwd)
-            .chain(added.dirs.iter().map(String::as_str))
-            .any(|root| place.style.is_within(&path, root));
-        if !within {
-            added.dirs.push(path);
+            Err(Unusable::Missing { .. }) => {}
+            Err(unusable) => added
+                .warnings
+                .push(working_dirs::unusable_text(input, &unusable, plain)),
         }
     }
     added

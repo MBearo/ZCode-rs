@@ -565,10 +565,21 @@ impl App {
         if let Some(shown) = shown {
             lines.extend(self.read_lines(&shown.view, width, now_ms));
         }
+        // 页的键（tui-kit.md §4.0「页的键」）：读回之后 `↑↓ scroll`，总有 `esc back`（回到列表）。以前这一页什么键都不写。
+        let mut pairs = Vec::new();
+        if shown.is_some() {
+            let word = if self.lang == Lang::Zh {
+                "滚动"
+            } else {
+                "scroll"
+            };
+            pairs.push(("↑↓".to_owned(), word.to_owned()));
+        }
+        pairs.push(super::page_frame::esc_back(self.lang));
         Some(PageBody {
             lines,
             top: shown.map_or(0, |s| s.scroll),
-            slot: Some(Vec::new()),
+            keys: key_hints::spans(&self.ink.theme, &pairs),
             owns_keys: true,
             fit: false,
         })
@@ -595,9 +606,14 @@ impl App {
         };
         let mut out: Vec<StyledLine> = Vec::new();
         for cell in cells::build(view.rows()) {
-            let rendered = cells::lines(&cell, &ctx);
+            let mut rendered = cells::lines(&cell, &ctx);
             if rendered.is_empty() {
                 continue;
+            }
+            // 回答以外的块里的网址设成链接，同正文（tui-select.md §10「页里的网址」）。修改原因（2026-11-12）：这一页直接用
+            // `cells::lines` 排块，不经正文的 `Rendered::cell`，以前页里的网址都不能点。回答的链接由 Markdown 定。
+            if cell.kind != cells::Kind::Agent {
+                super::links::mark(&mut rendered);
             }
             if !out.is_empty() {
                 out.push(StyledLine::EMPTY);

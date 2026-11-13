@@ -26,6 +26,13 @@ struct Where(&'static str);
 
 #[async_trait]
 impl Tool for Where {
+    fn classifier_input(
+        &self,
+        _input: &serde_json::Value,
+    ) -> rust_cli_kernel_api::classifier::ClassifierInput {
+        rust_cli_kernel_api::classifier::ClassifierInput::Skip
+    }
+
     fn name(&self) -> &str {
         self.0
     }
@@ -89,6 +96,12 @@ impl PermissionGate for Gate {
         }
     }
     async fn local_rules_committed(&self, _w: &WorkspaceRef) {}
+    async fn session_rules_committed(
+        &self,
+        _: &rust_cli_kernel_api::ids::SessionId,
+        _: &WorkspaceRef,
+    ) {
+    }
     async fn check_rules(
         &self,
         _t: &dyn Tool,

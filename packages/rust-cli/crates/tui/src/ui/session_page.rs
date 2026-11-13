@@ -1,28 +1,25 @@
-//! 统计的页的 Session 标签（docs/specs/rust-cli/tui-panels.md §4.5）：这个会话是什么、在哪里跑、接上了什么。v1 `/status`
-//! 的六行（版本、模型、目录、权限、会话 ID、MCP）与更多的事实：开始的时刻与时长、窗口与压缩的位置、账号与计划、分支、新版本、
-//! 每个 MCP 服务器、机器、规则文件、hooks。
+//! 设置的 Status 段（docs/specs/rust-cli/tui-panels.md §4.5；以前是统计的页的 Session 标签）：这个会话是什么、在哪里跑、接上
+//! 了什么。v1 `/status` 的六行（版本、模型、目录、权限、会话 ID、MCP）与更多的事实：开始的时刻与时长、窗口与压缩的位置、账号与
+//! 计划、分支、新版本、每个 MCP 服务器、机器、规则文件、hooks。
 //!
 //! 数据：界面已有的（会话、标题、版本、视图的模型与模式、机器、规则文件）画的时候读；窗口读上下文的计数（`App.context_count`，
-//! 同 Context 标签）；MCP、hooks、账号与分支是一次问的事实（[`SessionFacts`]，runner 的 `session_facts`），在 Session 标签上时
-//! 打开、换到它与每次模型请求结束时问，同时只有一次在途。排法同卡：标签第 3 列、值第 14 列；句子是英文（同卡与 Context）。
-use crossterm::event::{KeyCode, KeyEvent};
+//! 同 Context 段）；MCP、hooks、账号与分支是一次问的事实（[`SessionFacts`]，runner 的 `session_facts`），Status 显示时打开、换到
+//! 它与每次模型请求结束时问，同时只有一次在途。标签第 3 列、值第 14 列（页框的左边距在设置的窗格里去掉，`settings/live.rs`）；
+//! 句子随界面语言（2026-11-12 起，同设置页，tui-kit.md §4.5「语言」）。
 use rust_cli_kernel_api::context_usage::{ContextUsage, WindowSource};
 use rust_cli_kernel_api::manage::{HookEntry, McpServerInfo, McpServerState};
 use rust_cli_kernel_api::panels::SubagentStatus;
 use rust_cli_tui_kit::app::widgets::fit::{MEASURE_MARGIN, MEASURE_MAX, clip, count, pad};
-use rust_cli_tui_kit::app::widgets::key_hints;
 use rust_cli_tui_kit::app::widgets::stats;
 use rust_cli_tui_kit::app::widgets::usage::view::{LEAD, clock, month_day, spread};
 use rust_cli_tui_kit::render::width::string_width;
 use rust_cli_tui_kit::render::{Span, Style, StyledLine, attr};
 use rust_cli_tui_kit::theme::theme::Theme;
 
-use super::app::{Action, App, Overlay};
-use super::cards::Card;
+use super::app::App;
 use super::context_page::{Row, sp, window_of};
 use super::i18n::Lang;
-use super::page_frame::PageBody;
-use super::stats_page::{self, Tab};
+use super::settings::live::Live;
 use crate::machines::{MachineRow, MachineStatus};
 use crate::services::FamilyStatus;
 
@@ -65,7 +62,7 @@ pub struct SessionFacts {
     pub branch: Option<String>,
 }
 
-/// 复制之后槽里说的（到下一个键）：整页（`c`），或 Session 标签上 ⏎ 的会话 ID。
+/// 复制之后槽里说的（到下一个键）：整页（`c`、设置页的 ⌃Y），或 Status 上 ⏎ 的会话 ID。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Copied {
     Page,
@@ -114,9 +111,12 @@ fn tally(theme: &Theme, parts: &[(usize, &str, bool)]) -> Vec<Span> {
     out
 }
 
-/// 单数或复数：`1 file`、`2 files`。
-fn plural(n: usize, one: &str, many: &str) -> String {
-    format!("{n} {}", if n == 1 { one } else { many })
+/// 单数或复数：`1 file`、`2 files`；中文是 `1 个文件`（`zh` 是量词与名词）。
+fn plural(l: Lang, n: usize, one: &str, many: &str, zh: &str) -> String {
+    match l {
+        Lang::En => format!("{n} {}", if n == 1 { one } else { many }),
+        Lang::Zh => format!("{n} {zh}"),
+    }
 }
 
 /// 一段的第二列从哪一列起：最长的名字之后 2 列，至少 `least`、至多行宽的一半。
@@ -173,37 +173,47 @@ fn id_text(id: &str, cols: usize) -> String {
 }
 
 /// 窗口的来源怎么说（compact.md §2）。
-fn source_words(source: WindowSource) -> &'static str {
+fn source_words(l: Lang, source: WindowSource) -> &'static str {
     match source {
-        WindowSource::ModelDefault | WindowSource::Auto => "the model's own",
-        WindowSource::Env => "set by ZCODE_AUTO_COMPACT_WINDOW",
-        WindowSource::UnknownModel => "a default for unknown models",
+        WindowSource::ModelDefault | WindowSource::Auto => l.pick("the model's own", "模型自己的"),
+        WindowSource::Env => l.pick(
+            "set by ZCODE_AUTO_COMPACT_WINDOW",
+            "由 ZCODE_AUTO_COMPACT_WINDOW 设定",
+        ),
+        WindowSource::UnknownModel => l.pick("a default for unknown models", "未知模型的默认值"),
     }
 }
 
 /// 窗口一行：`200k window, <来源>  ·  compacts at 160k`；放不下时不写来源。
-fn window_line(theme: &Theme, usage: &ContextUsage, cols: usize) -> Vec<Span> {
+fn window_line(l: Lang, theme: &Theme, usage: &ContextUsage, cols: usize) -> Vec<Span> {
     let w = window_of(usage);
     let tail = if let Some(at) = w.compact_at {
         vec![
             dot(theme),
-            sp("compacts at ", theme.fg3),
+            sp(l.pick("compacts at ", "压缩于 "), theme.fg3),
             sp(count(at as f64), theme.fg2),
         ]
     } else if !usage.auto_compact {
-        vec![dot(theme), sp("autocompact off", theme.fg3)]
+        vec![
+            dot(theme),
+            sp(l.pick("autocompact off", "自动压缩已关"), theme.fg3),
+        ]
     } else {
         Vec::new()
     };
+    let window = l.pick(" window", " 窗口");
     let with_source = |source: bool| {
         let mut line = vec![sp(count(w.max as f64), theme.fg2)];
         line.push(if source {
             sp(
-                format!(" window, {}", source_words(usage.window_source)),
+                match l {
+                    Lang::En => format!(" window, {}", source_words(l, usage.window_source)),
+                    Lang::Zh => format!(" 窗口，{}", source_words(l, usage.window_source)),
+                },
                 theme.fg3,
             )
         } else {
-            sp(" window", theme.fg3)
+            sp(window, theme.fg3)
         });
         line.extend(tail.iter().cloned());
         line
@@ -217,7 +227,7 @@ fn window_line(theme: &Theme, usage: &ContextUsage, cols: usize) -> Vec<Span> {
     }
 }
 
-fn mcp_rows(theme: &Theme, cols: usize, servers: &[McpServerInfo]) -> Vec<StyledLine> {
+fn mcp_rows(l: Lang, theme: &Theme, cols: usize, servers: &[McpServerInfo]) -> Vec<StyledLine> {
     let at = second_at(cols, SECOND_AT, servers.iter().map(|s| s.name.as_str()));
     servers
         .iter()
@@ -228,12 +238,16 @@ fn mcp_rows(theme: &Theme, cols: usize, servers: &[McpServerInfo]) -> Vec<Styled
                     let mut second = vec![
                         sp(format!("{:>TOOLS_WIDTH$}", server.tools), theme.fg2),
                         sp(
-                            if server.tools == 1 { " tool" } else { " tools" },
+                            match l {
+                                Lang::En if server.tools == 1 => " tool",
+                                Lang::En => " tools",
+                                Lang::Zh => " 个工具",
+                            },
                             theme.fg3,
                         ),
                     ];
                     if !server.machine.is_primary() {
-                        second.push(sp("   on ", theme.fg3));
+                        second.push(sp(l.pick("   on ", "   在 "), theme.fg3));
                         second.push(sp(server.machine.as_str().to_owned(), theme.fg2));
                     }
                     item(
@@ -250,7 +264,7 @@ fn mcp_rows(theme: &Theme, cols: usize, servers: &[McpServerInfo]) -> Vec<Styled
                     at,
                     sp("○", theme.fg3),
                     name(Style::DEFAULT),
-                    vec![sp("connecting…", theme.fg3)],
+                    vec![sp(connecting(l), theme.fg3)],
                     None,
                 ),
                 McpServerState::Failed => item(
@@ -259,7 +273,10 @@ fn mcp_rows(theme: &Theme, cols: usize, servers: &[McpServerInfo]) -> Vec<Styled
                     sp("✗", Style::fg(theme.err)),
                     name(Style::DEFAULT),
                     vec![sp(
-                        server.reason.clone().unwrap_or_else(|| "failed".to_owned()),
+                        server
+                            .reason
+                            .clone()
+                            .unwrap_or_else(|| failed(l).to_owned()),
                         theme.fg2,
                     )],
                     Some(("/mcp", theme.fg3)),
@@ -269,27 +286,60 @@ fn mcp_rows(theme: &Theme, cols: usize, servers: &[McpServerInfo]) -> Vec<Styled
                     at,
                     sp("–", theme.fg3),
                     name(theme.fg3),
-                    vec![sp("turned off", theme.fg3)],
+                    vec![sp(l.pick("turned off", "已关"), theme.fg3)],
                     None,
+                ),
+                // 要授权（tui-manage.md §6.5）：amber，同设置页的 `needs sign-in`，提示去 `/mcp`。
+                McpServerState::NeedsAuth => item(
+                    cols,
+                    at,
+                    sp("!", Style::fg(theme.code)),
+                    name(Style::DEFAULT),
+                    vec![sp("needs sign-in", Style::fg(theme.code))],
+                    Some(("/mcp", theme.fg3)),
                 ),
             }
         })
         .collect()
 }
 
-fn mcp_tally(theme: &Theme, servers: &[McpServerInfo]) -> Vec<Span> {
+fn mcp_tally(l: Lang, theme: &Theme, servers: &[McpServerInfo]) -> Vec<Span> {
     let n = |state: McpServerState| servers.iter().filter(|s| s.state == state).count();
     tally(
         theme,
         &[
-            (n(McpServerState::Connected), "connected", false),
-            (n(McpServerState::Pending), "connecting", false),
-            (n(McpServerState::Failed), "failed", true),
+            (
+                n(McpServerState::Connected),
+                l.pick("connected", "已连接"),
+                false,
+            ),
+            (
+                n(McpServerState::Pending),
+                l.pick("connecting", "连接中"),
+                false,
+            ),
+            (n(McpServerState::Failed), failed(l), true),
         ],
     )
 }
 
-fn machine_rows(theme: &Theme, cols: usize, machines: &[MachineRow]) -> Vec<StyledLine> {
+fn connecting(l: Lang) -> &'static str {
+    l.pick("connecting…", "连接中…")
+}
+
+fn failed(l: Lang) -> &'static str {
+    l.pick("failed", "失败")
+}
+
+fn not_connected(l: Lang) -> &'static str {
+    l.pick("not connected", "未连接")
+}
+
+fn ready(l: Lang) -> &'static str {
+    l.pick("ready", "就绪")
+}
+
+fn machine_rows(l: Lang, theme: &Theme, cols: usize, machines: &[MachineRow]) -> Vec<StyledLine> {
     let at = second_at(cols, SECOND_AT, machines.iter().map(|m| m.name.as_str()));
     machines
         .iter()
@@ -297,7 +347,7 @@ fn machine_rows(theme: &Theme, cols: usize, machines: &[MachineRow]) -> Vec<Styl
             let name = sp(m.name.clone(), Style::DEFAULT);
             match &m.status {
                 MachineStatus::Ready => {
-                    let mut second = vec![sp("ready", theme.fg2)];
+                    let mut second = vec![sp(ready(l), theme.fg2)];
                     if let Some(ms) = m.latency_ms {
                         second.push(dot(theme));
                         second.push(sp(format!("{ms} ms"), theme.fg3));
@@ -313,7 +363,7 @@ fn machine_rows(theme: &Theme, cols: usize, machines: &[MachineRow]) -> Vec<Styl
                     at,
                     sp("○", theme.fg3),
                     name,
-                    vec![sp("connecting…", theme.fg3)],
+                    vec![sp(connecting(l), theme.fg3)],
                     None,
                 ),
                 MachineStatus::Reconnecting { .. } => item(
@@ -321,7 +371,7 @@ fn machine_rows(theme: &Theme, cols: usize, machines: &[MachineRow]) -> Vec<Styl
                     at,
                     sp("○", theme.fg3),
                     name,
-                    vec![sp("reconnecting…", theme.fg3)],
+                    vec![sp(l.pick("reconnecting…", "重连中…"), theme.fg3)],
                     None,
                 ),
                 MachineStatus::Disconnected => item(
@@ -329,7 +379,7 @@ fn machine_rows(theme: &Theme, cols: usize, machines: &[MachineRow]) -> Vec<Styl
                     at,
                     sp("–", theme.fg3),
                     sp(m.name.clone(), theme.fg3),
-                    vec![sp("not connected", theme.fg3)],
+                    vec![sp(not_connected(l), theme.fg3)],
                     None,
                 ),
                 MachineStatus::Failed(failure) => item(
@@ -338,7 +388,7 @@ fn machine_rows(theme: &Theme, cols: usize, machines: &[MachineRow]) -> Vec<Styl
                     sp("✗", Style::fg(theme.err)),
                     name,
                     vec![sp(
-                        super::i18n_machines::cause(Lang::En, &m.name, failure),
+                        super::i18n_machines::cause(l, &m.name, failure),
                         theme.fg2,
                     )],
                     Some(("/machines", theme.fg3)),
@@ -348,12 +398,12 @@ fn machine_rows(theme: &Theme, cols: usize, machines: &[MachineRow]) -> Vec<Styl
         .collect()
 }
 
-fn machine_tally(theme: &Theme, machines: &[MachineRow]) -> Vec<Span> {
+fn machine_tally(l: Lang, theme: &Theme, machines: &[MachineRow]) -> Vec<Span> {
     let n = |f: fn(&MachineStatus) -> bool| machines.iter().filter(|m| f(&m.status)).count();
     tally(
         theme,
         &[
-            (n(|s| matches!(s, MachineStatus::Ready)), "ready", false),
+            (n(|s| matches!(s, MachineStatus::Ready)), ready(l), false),
             (
                 n(|s| {
                     matches!(
@@ -361,15 +411,19 @@ fn machine_tally(theme: &Theme, machines: &[MachineRow]) -> Vec<Span> {
                         MachineStatus::Connecting(_) | MachineStatus::Reconnecting { .. }
                     )
                 }),
-                "connecting",
+                l.pick("connecting", "连接中"),
                 false,
             ),
             (
                 n(|s| matches!(s, MachineStatus::Disconnected)),
-                "not connected",
+                not_connected(l),
                 false,
             ),
-            (n(|s| matches!(s, MachineStatus::Failed(_))), "failed", true),
+            (
+                n(|s| matches!(s, MachineStatus::Failed(_))),
+                failed(l),
+                true,
+            ),
         ],
     )
 }
@@ -405,9 +459,9 @@ fn hook_rows(theme: &Theme, cols: usize, hooks: &[HookEntry]) -> Vec<StyledLine>
 }
 
 impl App {
-    /// 要不要问事实：页开着、显示 Session、看的是主会话（子代理的 Session 不画这些）。
+    /// 要不要问事实：设置显示 Status、看的是主会话（子代理的 Status 不画这些）。
     pub fn session_facts_wanted(&self) -> bool {
-        self.viewing.is_none() && self.stats_tab() == Some(Tab::Session)
+        self.viewing.is_none() && self.settings_live() == Some(Live::Status)
     }
 
     /// 事实到了：替换上一次的（页关上时留着，下次打开先画旧的）。
@@ -416,7 +470,7 @@ impl App {
     }
 
     /// ⏎ 复制的 ID：主会话的，查看子代理时是它的子会话的；还没有会话时没有。
-    fn session_copy_id(&self) -> Option<String> {
+    pub(super) fn session_copy_id(&self) -> Option<String> {
         self.stats_session().map(|id| id.as_str().to_owned())
     }
 
@@ -454,6 +508,7 @@ impl App {
         window: Option<usize>,
     ) -> Vec<StyledLine> {
         let theme = &self.ink.theme;
+        let l = self.lang;
         let selection = view.selection();
         // 内置家族的名字，否则模型目录里的名字；都没有时不写（自己加的 provider 的 ID 是 UUID）。
         let provider = self
@@ -479,11 +534,11 @@ impl App {
         if !provider.is_empty() {
             value.push(sp(format!("   {provider}"), theme.fg3));
         }
-        let mut out = vec![labeled(theme, "Model", value)];
+        let mut out = vec![labeled(theme, l.pick("Model", "模型"), value)];
         if let (Some(cols), Some(usage)) = (window, self.context_now())
             && usage.raw_max_tokens > 0
         {
-            out.push(more(window_line(theme, usage, cols)));
+            out.push(more(window_line(l, theme, usage, cols)));
         }
         out
     }
@@ -491,30 +546,32 @@ impl App {
     /// Mode 行：权限模式的名字，plan 开时前面 `Plan mode  ·  `。
     fn session_mode_row(&self, view: &crate::view::Transcript) -> StyledLine {
         let theme = &self.ink.theme;
+        let l = self.lang;
         let execution = view.execution();
         let mut value = Vec::new();
         if execution.plan {
-            value.extend([sp("Plan mode", theme.fg2), dot(theme)]);
+            value.extend([sp(l.pick("Plan mode", "计划模式"), theme.fg2), dot(theme)]);
         }
         value.push(sp(
-            super::i18n::mode_label(Lang::En, execution.mode),
+            super::i18n::mode_label(l, execution.mode),
             Style::DEFAULT,
         ));
-        labeled(theme, "Mode", value)
+        labeled(theme, l.pick("Mode", "模式"), value)
     }
 
     /// 查看子代理时：它自己的会话、模型与模式，说 Context 只为主会话计数（§4.5）。
     fn viewed_session_rows(&self, viewing: &super::agents::Viewing) -> Vec<StyledLine> {
         let theme = &self.ink.theme;
+        let l = self.lang;
         let status = match viewing.status {
-            SubagentStatus::Running => sp("running", Style::fg(theme.work)),
-            SubagentStatus::Completed => sp("completed", theme.fg3),
-            SubagentStatus::Failed => sp("failed", theme.fg3),
-            SubagentStatus::Killed => sp("killed", theme.fg3),
+            SubagentStatus::Running => sp(l.pick("running", "运行中"), Style::fg(theme.work)),
+            SubagentStatus::Completed => sp(l.pick("completed", "已完成"), theme.fg3),
+            SubagentStatus::Failed => sp(failed(l), theme.fg3),
+            SubagentStatus::Killed => sp(l.pick("killed", "已停止"), theme.fg3),
         };
         let mut out = vec![labeled(
             theme,
-            "Subagent",
+            l.pick("Subagent", "子代理"),
             vec![
                 sp(viewing.type_name().to_owned(), Style::DEFAULT),
                 dot(theme),
@@ -527,7 +584,7 @@ impl App {
         let parent = self.view.title();
         if !parent.is_empty() {
             out.push(more(vec![
-                sp("started by ", theme.fg3),
+                sp(l.pick("started by ", "启动它的是 "), theme.fg3),
                 sp(parent.to_owned(), theme.fg2),
             ]));
         }
@@ -539,8 +596,14 @@ impl App {
                 .at(
                     LABEL_AT,
                     vec![
-                        sp("Context", theme.fg2),
-                        sp(" is counted for the main session only.", theme.fg3),
+                        sp(l.pick("Context", "上下文"), theme.fg2),
+                        sp(
+                            l.pick(
+                                " is counted for the main session only.",
+                                " 只为主会话计数。",
+                            ),
+                            theme.fg3,
+                        ),
                     ],
                 )
                 .line(),
@@ -548,15 +611,13 @@ impl App {
         out
     }
 
-    /// Session 标签的行（§4.5）。
+    /// Status 段的行（§4.5）。
     pub(super) fn session_lines(&self, width: usize, now_ms: u64) -> Vec<StyledLine> {
         let theme = &self.ink.theme;
+        let l = self.lang;
+        let session = l.pick("Session", "会话");
         let cols = width.clamp(1, MEASURE_MAX + MEASURE_MARGIN);
-        let mut lines = vec![
-            StyledLine::EMPTY,
-            stats_page::crumb(theme, width, Tab::Session, self.viewing.is_some()),
-            StyledLine::EMPTY,
-        ];
+        let mut lines = Vec::new();
         if let Some(viewing) = &self.viewing {
             lines.extend(self.viewed_session_rows(viewing));
             return lines;
@@ -567,20 +628,20 @@ impl App {
             Some(id) => {
                 let title = self.view.title();
                 let title = if title.is_empty() {
-                    sp("Untitled", theme.fg3)
+                    sp(l.pick("Untitled", "无标题"), theme.fg3)
                 } else {
                     sp(
                         clip(title, cols.saturating_sub(VALUE_AT + 1)),
                         Style::DEFAULT,
                     )
                 };
-                lines.push(labeled(theme, "Session", vec![title]));
+                lines.push(labeled(theme, session, vec![title]));
                 lines.push(more(vec![sp(id_text(id, cols), theme.fg2)]));
                 let (turns, active_ms) = self.view.turn_totals();
                 let mut third = Vec::new();
                 if let Some(at) = self.session_started_ms() {
                     third.extend([
-                        sp("started ", theme.fg3),
+                        sp(l.pick("started ", "开始于 "), theme.fg3),
                         sp(self.session_when(at, now_ms), theme.fg2),
                     ]);
                 }
@@ -590,10 +651,17 @@ impl App {
                     }
                     third.extend([
                         sp(turns.to_string(), theme.fg2),
-                        sp(if turns == 1 { " turn" } else { " turns" }, theme.fg3),
+                        sp(
+                            match l {
+                                Lang::En if turns == 1 => " turn",
+                                Lang::En => " turns",
+                                Lang::Zh => " 个回合",
+                            },
+                            theme.fg3,
+                        ),
                         dot(theme),
                         sp(stats::working(active_ms as f64), theme.fg2),
-                        sp(" working", theme.fg3),
+                        sp(l.pick(" working", " 工作"), theme.fg3),
                     ]);
                 }
                 if !third.is_empty() {
@@ -602,11 +670,17 @@ impl App {
             }
             None => lines.push(labeled(
                 theme,
-                "Session",
+                session,
                 vec![
-                    sp("not started", theme.fg3),
+                    sp(l.pick("not started", "还没开始"), theme.fg3),
                     dot(theme),
-                    sp("your first message starts one", theme.fg3),
+                    sp(
+                        l.pick(
+                            "your first message starts one",
+                            "你的第一条消息开始一个会话",
+                        ),
+                        theme.fg3,
+                    ),
                 ],
             )),
         }
@@ -624,9 +698,9 @@ impl App {
                 v.push(sp(super::settings::sections::plan_name(family), theme.fg2));
                 v
             } else {
-                vec![sp("not signed in", theme.fg3)]
+                vec![sp(l.pick("not signed in", "未登录"), theme.fg3)]
             };
-            lines.push(labeled(theme, "Account", value));
+            lines.push(labeled(theme, l.pick("Account", "账号"), value));
         }
         lines.push(self.session_mode_row(&self.view));
         let mut directory = vec![sp(
@@ -636,39 +710,49 @@ impl App {
         if let Some(branch) = facts.and_then(|f| f.branch.as_deref()) {
             directory.extend([dot(theme), sp(branch.to_owned(), theme.fg3)]);
         }
-        lines.push(labeled(theme, "Directory", directory));
+        lines.push(labeled(theme, l.pick("Directory", "目录"), directory));
         let mut version = vec![sp(format!("zcode {}", self.version), Style::DEFAULT)];
         if let Some(newer) = self.newer_release.as_deref().filter(|_| cols >= MEDIUM) {
             version.extend([
                 dot(theme),
                 sp(newer.to_owned(), theme.fg2),
-                sp(" is out, run ", theme.fg3),
+                sp(l.pick(" is out, run ", " 已发布，运行 "), theme.fg3),
                 sp("zcode update", theme.fg2),
             ]);
         }
-        lines.push(labeled(theme, "Version", version));
+        lines.push(labeled(theme, l.pick("Version", "版本"), version));
         // MCP servers：事实到了才知道。
         lines.push(StyledLine::EMPTY);
+        let servers = l.pick("MCP servers", "MCP 服务器");
         match facts {
             None => {
-                lines.push(headed(theme, cols, "MCP servers", Vec::new()));
+                lines.push(headed(theme, cols, servers, Vec::new()));
                 lines.push(
                     Row::default()
-                        .at(MARK_AT, vec![sp("Checking the servers…", theme.fg3)])
+                        .at(
+                            MARK_AT,
+                            vec![sp(
+                                l.pick("Checking the servers…", "正在检查服务器…"),
+                                theme.fg3,
+                            )],
+                        )
                         .line(),
                 );
             }
             Some(f) if f.mcp.is_empty() => {
-                lines.push(headed(theme, cols, "MCP servers", Vec::new()));
+                lines.push(headed(theme, cols, servers, Vec::new()));
                 lines.push(
                     Row::default()
-                        .at(MARK_AT, vec![sp("No MCP servers", theme.fg3)])
+                        .at(
+                            MARK_AT,
+                            vec![sp(l.pick("No MCP servers", "没有 MCP 服务器"), theme.fg3)],
+                        )
                         .line(),
                 );
             }
             Some(f) => {
-                lines.push(headed(theme, cols, "MCP servers", mcp_tally(theme, &f.mcp)));
-                lines.extend(mcp_rows(theme, cols, &f.mcp));
+                lines.push(headed(theme, cols, servers, mcp_tally(l, theme, &f.mcp)));
+                lines.extend(mcp_rows(l, theme, cols, &f.mcp));
             }
         }
         if self.machines_enabled && !self.machines.is_empty() {
@@ -676,15 +760,20 @@ impl App {
             lines.push(headed(
                 theme,
                 cols,
-                "Machines",
-                machine_tally(theme, &self.machines),
+                l.pick("Machines", "机器"),
+                machine_tally(l, theme, &self.machines),
             ));
-            lines.extend(machine_rows(theme, cols, &self.machines));
+            lines.extend(machine_rows(l, theme, cols, &self.machines));
         }
         if !self.memory_files.is_empty() {
             lines.push(StyledLine::EMPTY);
-            let n = plural(self.memory_files.len(), "file", "files");
-            lines.push(headed(theme, cols, "Memory files", vec![sp(n, theme.fg3)]));
+            let n = plural(l, self.memory_files.len(), "file", "files", "个文件");
+            lines.push(headed(
+                theme,
+                cols,
+                l.pick("Memory files", "规则文件"),
+                vec![sp(n, theme.fg3)],
+            ));
             // 种类对齐在最长的路径之后 3 列，至多到行宽的一半（更长的路径截断）。
             let longest = self
                 .memory_files
@@ -698,68 +787,29 @@ impl App {
                 lines.push(
                     Row::default()
                         .at(NAME_AT, vec![sp(path, Style::DEFAULT)])
-                        .at(kind_at, vec![sp(file.label.clone(), theme.fg3)])
+                        .at(
+                            kind_at,
+                            vec![sp(
+                                super::settings::data::scope_word(l, &file.label),
+                                theme.fg3,
+                            )],
+                        )
                         .line(),
                 );
             }
         }
         if let Some(hooks) = facts.map(|f| &f.hooks).filter(|h| !h.is_empty()) {
             lines.push(StyledLine::EMPTY);
-            let n = plural(hooks.len(), "hook", "hooks");
-            lines.push(headed(theme, cols, "Hooks", vec![sp(n, theme.fg3)]));
+            let n = plural(l, hooks.len(), "hook", "hooks", "个钩子");
+            lines.push(headed(
+                theme,
+                cols,
+                l.pick("Hooks", "钩子"),
+                vec![sp(n, theme.fg3)],
+            ));
             lines.extend(hook_rows(theme, cols, hooks));
         }
         lines
-    }
-
-    /// Session 标签（`stats_page_body`）。槽：`⏎ copy id  ⇥ context`（没有可复制的 ID 时没有 ⏎，查看子代理时没有 ⇥）；
-    /// 刚复制了 ID 时是 `Copied the session ID`（`page_frame::body` 换上）。
-    pub(super) fn session_page_body(&self, top: usize, width: usize, now_ms: u64) -> PageBody {
-        let mut keys = Vec::new();
-        if self.session_copy_id().is_some() {
-            keys.push(("⏎".to_owned(), "copy id".to_owned()));
-        }
-        if self.viewing.is_none() {
-            keys.push(("⇥".to_owned(), "context".to_owned()));
-        }
-        PageBody {
-            lines: self.session_lines(width, now_ms),
-            top,
-            slot: Some(key_hints::spans(&self.ink.theme, &key_hints::pick(&keys))),
-            owns_keys: false,
-            fit: false,
-        }
-    }
-
-    /// Session 标签的键：⏎ 复制会话 ID；↑↓ 滚一行，PgUp/PgDn 一屏，Home/End 到头尾。其余的去草稿（esc 与 ⇥ 归页）。
-    pub(super) fn session_page_key(&mut self, key: KeyEvent) -> Option<Option<Action>> {
-        let (rows, total) = self.page_rows;
-        let max_top = total.saturating_sub(rows);
-        let screen = rows.saturating_sub(1).max(1) as isize;
-        let by: isize = match key.code {
-            KeyCode::Enter => {
-                let id = self.session_copy_id();
-                if id.is_some() {
-                    self.page_copied = Some(Copied::SessionId);
-                }
-                return Some(id.map(Action::Copy));
-            }
-            KeyCode::Up => -1,
-            KeyCode::Down => 1,
-            KeyCode::PageUp => -screen,
-            KeyCode::PageDown => screen,
-            KeyCode::Home => isize::MIN / 2,
-            KeyCode::End => isize::MAX / 2,
-            _ => return None,
-        };
-        if let Some(Overlay::Card(Card::StatsPage(page))) = self.overlay.as_mut() {
-            page.session_top = page
-                .session_top
-                .min(max_top)
-                .saturating_add_signed(by)
-                .min(max_top);
-        }
-        Some(None)
     }
 }
 

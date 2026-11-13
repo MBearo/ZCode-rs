@@ -2,7 +2,7 @@
 use rust_cli_kernel_api::ids::{MessageId, TurnId};
 use rust_cli_kernel_api::message::{Message, UserOrigin};
 use rust_cli_kernel_api::session_api::SessionHandle;
-use rust_cli_kernel_api::store::TurnAnchor;
+use rust_cli_kernel_api::store::{SessionStore, TurnAnchor};
 use rust_cli_kernel_api::testing::{NoticeEnvironment, ScriptedModel, shell_notice, text_response};
 
 use super::*;
@@ -79,4 +79,72 @@ async fn a_notice_turn_of_a_loaded_session_keeps_the_stored_turn() {
         turns.iter().all(|turn| turn.as_ref() == Some(&stored)),
         "{turns:?}"
     );
+}
+
+fn started(events: &[KernelEvent]) -> Vec<TurnId> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            KernelEvent::TurnStarted { turn, .. } => Some(turn.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// K-I1（session-lifecycle.md §10.1）：以前 `TurnStarted` 与落库的 `anchor.turnId` 各生成一个 id。
+#[tokio::test]
+async fn the_started_turn_is_the_stored_turn() {
+    let model = Arc::new(ScriptedModel::new(vec![text_response(&["one"])]));
+    let built = Setup::new(model).build().await;
+    let mut events = built.session.subscribe(Some(0));
+    built.session.send(submit("cmd_1", "first")).await;
+    let seen = until(&mut events, finished).await;
+    let [turn] = <[TurnId; 1]>::try_from(started(&seen)).unwrap();
+    let turns = built.store.batch_turns(built.session.id());
+    assert!(!turns.is_empty());
+    assert!(
+        turns
+            .iter()
+            .all(|anchor| anchor.as_ref().and_then(|a| a.turn.as_ref()) == Some(&turn)),
+        "{turns:?}"
+    );
+}
+
+/// K-I1：每个回合（人类输入的与通知开的）一条回合记录，活的视图与冷读给出同一份。
+#[tokio::test]
+async fn every_turn_is_recorded_and_read_back_cold() {
+    let env = Arc::new(NoticeEnvironment::default());
+    let model = Arc::new(ScriptedModel::new(vec![
+        text_response(&["one"]),
+        text_response(&["seen"]),
+    ]));
+    let mut setup = Setup::new(model);
+    setup.set_env(env.clone());
+    let built = setup.build().await;
+    let mut events = built.session.subscribe(Some(0));
+    built.session.send(submit("cmd_1", "first")).await;
+    let mut seen = until(&mut events, finished).await;
+    env.finish(shell_notice(1, "b1"));
+    seen.extend(until(&mut events, finished).await);
+    let turns = started(&seen);
+    assert_eq!(turns.len(), 2, "{seen:?}");
+    let view = built.session.view().await.unwrap();
+    let recorded: Vec<TurnId> = view
+        .turns
+        .iter()
+        .map(|record| record.turn.clone())
+        .collect();
+    assert_eq!(recorded, turns);
+    // 每条记录的 `first` 是这个回合第一条落库的消息：人类输入，与通知的 meta 消息。
+    let firsts: Vec<&MessageId> = view.turns.iter().map(|record| &record.first).collect();
+    let human = prompts(&view.messages);
+    assert_eq!(firsts[0], &human[0]);
+    let notice = view
+        .messages
+        .iter()
+        .find(|message| matches!(message, Message::User(user) if matches!(user.origin, UserOrigin::Meta { .. })))
+        .unwrap();
+    assert_eq!(firsts[1], notice.id());
+    let cold = built.store.load(built.session.id()).await.unwrap();
+    assert_eq!(cold.turns, view.turns);
 }

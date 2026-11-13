@@ -20,7 +20,8 @@ fn question() -> InteractionRequest {
         message: "This command requires approval".to_owned(),
         suggestions: Vec::new(),
         rule_seed: None,
-        asked_by: Some("Explore".to_owned()),
+        asked_by: Some(Box::new(rust_cli_kernel_api::testing::asked_by("Explore"))),
+        once: false,
     }
 }
 
@@ -62,7 +63,9 @@ async fn a_closed_session_asks_through_the_detached_entry() {
             remember: Vec::new(),
         },
     );
-    hub.resolve(&ask.interaction, allow.clone()).await.unwrap();
+    hub.resolve(&ask.interaction, allow.clone(), |_| async { Ok(()) })
+        .await
+        .unwrap();
     let answered = asking.await.unwrap().unwrap();
     assert_eq!(answered.answer, allow);
     // 撤回也转过去。

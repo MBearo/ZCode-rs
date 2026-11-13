@@ -40,8 +40,16 @@ pub(crate) async fn apply_prompt(
         .await
         .and_then(|view| view.selection)
         .unwrap_or_else(|| side.selection.current());
+    // 档位（model-options.md §4.4，D5）：配置路取 provider 的第一档（Node 的辅助调用），卡片路照会话的选择。
+    let mut selection = small_fast_model(&main);
+    let offered = side.model.reasoning_levels(&selection).await;
+    selection.reasoning = rust_cli_prompts::models::side_reasoning(
+        &selection.model,
+        selection.reasoning.as_deref(),
+        offered.as_deref(),
+    );
     let request = ModelRequest::side(
-        small_fast_model(&main),
+        selection,
         SideSource::WebFetch,
         Vec::new(),
         vec![ApiMessage::user_text(user)],
@@ -51,6 +59,8 @@ pub(crate) async fn apply_prompt(
             session: context.session.clone(),
             run: Some(context.run.clone()),
             agent: context.agent.clone(),
+            // 子代理里属于启动它的顶层会话：经宿主取账号凭据的来源按它找会话（21-request-auth.md §14）
+            root: context.root.clone(),
         },
     );
     let reply = SideReply::collect(side.model.stream(request, context.cancel.clone()))

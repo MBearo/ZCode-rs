@@ -1,12 +1,14 @@
 //! 一个块 → Element：段落、标题、引用、横线、代码（面板或细栏）、列表、表格，以及流式回答末尾那个开放的块。
 //! 移植自 packages/tui/tui/src/zcode/tui/markdown/render/MarkdownRender.scala（feat/tui a2bf878b34）。
+use std::sync::Arc;
+
 use crate::app::element::{
-    ColumnAlign, Element, Wrap, beside, caret_at, code_panel, empty, hr, single_line, stack, table,
-    wrap_styled,
+    ColumnAlign, Element, Wrap, beside, by_width, caret_at, code_panel, empty, hr, map_lines,
+    single_line, stack, table, wrap_styled,
 };
 use crate::markdown::ast::{Align, Block, Inline, ListItem};
 use crate::markdown::syntax::{self, Kind};
-use crate::render::{Color, Span, Style, attr};
+use crate::render::{Color, Span, Style, attr, width};
 
 use super::inline::{Run, cut_hidden};
 use super::{HIDDEN, INDENT, Md, Tail, piped, width_of};
@@ -49,6 +51,50 @@ fn joined(a: &[Span], b: impl IntoIterator<Item = Span>) -> Vec<Span> {
 }
 
 const BULLETS: [&str; 3] = ["•", "◦", "▪"];
+
+/// 画成文字图的代码块的信息串第一个词（tui-kit.md §3.5）。
+pub(super) const MERMAID: &str = "mermaid";
+
+/// 代码面板与 plain 的细栏在前缀之后占的列：面板两边各一格留白，细栏是 `▏` 与一个空格。图要画在剩下的宽度里。
+const CODE_GUTTER: usize = 2;
+
+/// mermaid 代码块的围栏：kit 的块不记原来的围栏字，复制的原文总写三个反引号（tui-kit.md §3.5「复制」待确认 (h)）。
+const FENCE: &str = "```";
+
+/// mermaid 代码块的原文：围栏加信息串、代码，闭合时再加闭合的围栏（tui-kit.md §3.5「复制」）。
+fn fenced(info: Option<&str>, code: &str, closed: bool) -> String {
+    let close = if closed {
+        format!("\n{FENCE}")
+    } else {
+        String::new()
+    };
+    format!("{FENCE}{}\n{code}{close}", info.unwrap_or(MERMAID))
+}
+
+/// 复制时整块换成原文 `text`（用户决定 2026-11-12，tui-kit.md §3.5「复制」；以前复制出的是屏幕上的方框图与 Unicode
+/// 公式）：块铺出的每一段（连同面板的边、标签、细栏与画不出时的原因）都带着它，复制只写一次。原文每一行前面接容器的
+/// 前缀（第一行 `at.first`，其余 `at.cont` 的字），复制出的原文仍在引用与列表里。
+fn copied_as(e: Element, text: &str, at: &At) -> Element {
+    let lead = |spans: &[Span]| spans.iter().map(|sp| sp.text.as_ref()).collect::<String>();
+    let (first, cont) = (lead(&at.first), lead(&at.cont));
+    let lines: Vec<String> = text
+        .split('\n')
+        .enumerate()
+        .map(|(i, line)| format!("{}{line}", if i == 0 { &first } else { &cont }))
+        .collect();
+    let copy: Arc<str> = Arc::from(lines.join("\n"));
+    map_lines(e, move |mut lines| {
+        for sp in lines.iter_mut().flat_map(|l| l.spans.iter_mut()) {
+            sp.decor.copy = Some(Arc::clone(&copy));
+        }
+        lines
+    })
+}
+
+/// 是画成文字图的代码块（信息串第一个词是 `mermaid`）。
+pub(super) fn is_mermaid(lang: Option<&str>) -> bool {
+    lang == Some(MERMAID)
+}
 
 impl Md {
     fn quote_rail(&self) -> [Span; 2] {
@@ -94,8 +140,30 @@ impl Md {
                     Wrap::Word,
                 )
             }
+            Block::Code {
+                info,
+                lang,
+                code,
+                closed: true,
+                ..
+            } if is_mermaid(lang.as_deref()) => self.render_mermaid(info.as_deref(), code, at),
+            // 没闭合的 mermaid 围栏是普通的代码块（源码）；复制时同样是原文（没有闭合的围栏行）。
+            Block::Code {
+                info,
+                lang,
+                code,
+                closed: false,
+                ..
+            } if is_mermaid(lang.as_deref()) => copied_as(
+                self.render_code(lang.as_deref(), code, at, &[], false),
+                &fenced(info.as_deref(), code, false),
+                at,
+            ),
             Block::Code { lang, code, .. } => {
                 self.render_code(lang.as_deref(), code, at, &[], false)
+            }
+            Block::Math { source, rows, .. } => {
+                copied_as(self.render_math(source, rows.as_deref(), at), source, at)
             }
             Block::Quote(inner) => {
                 let elems = self.render_list(inner, &self.quoted(at));
@@ -138,6 +206,21 @@ impl Md {
                 }
                 None => self.render_block(b, at),
             },
+            // 用户决定 2026-11-12（tui-kit.md §3.5「流式」）：没闭合的公式块与 mermaid 围栏先流式显示原文，闭合的那一帧
+            // 换成公式或图。第一版把它们藏起来、只留笔尖，等闭合时整块出现。公式块的原文照段落的样子打（代理写的字、
+            // 笔尖骑在末尾）；没闭合的 mermaid 围栏走下面普通的代码块。
+            Block::Math {
+                closed: false,
+                source,
+                ..
+            } => self.prose(at, vec![Run::new(source.clone(), at.ink)], tail),
+            Block::Code {
+                info,
+                lang,
+                code,
+                closed: true,
+                ..
+            } if is_mermaid(lang.as_deref()) => self.render_mermaid(info.as_deref(), code, at),
             Block::Code { lang, code, .. } => {
                 let shown = code.split(HIDDEN).next().unwrap_or("");
                 self.render_code(lang.as_deref(), shown, at, &tail.nib, !tail.ended)
@@ -191,6 +274,112 @@ impl Md {
             depth: at.depth,
             ink: self.theme.fg2,
         }
+    }
+
+    /* ---- 公式与文字图（tui-kit.md §3.5） ---- */
+
+    /// 独立的公式：排好的几行每行都放得下时从正文列起左对齐画出（正文的墨，不折行）；放不下、不支持或没闭合时是原文
+    /// （按词折行）。
+    fn render_math(&self, source: &str, rows: Option<&[String]>, at: &At) -> Element {
+        let verbatim = wrap_styled(
+            at.first.clone(),
+            at.cont.clone(),
+            vec![Span::new(source.to_owned(), at.ink)],
+            Wrap::Word,
+        );
+        let Some(rows) = rows else {
+            return verbatim;
+        };
+        let rows = rows.to_vec();
+        let (first, cont, ink) = (at.first.clone(), at.cont.clone(), at.ink);
+        by_width(move |w| {
+            let room = w.saturating_sub(width_of(&first).max(width_of(&cont)));
+            if rows.iter().any(|row| width::string_width(row) > room) {
+                return verbatim.clone();
+            }
+            stack(rows.iter().enumerate().map(|(i, row)| {
+                let lead = if i == 0 { &first } else { &cont };
+                single_line(joined(lead, [Span::new(row.clone(), ink)]), false)
+            }))
+        })
+    }
+
+    /// 闭合的 mermaid 代码块：在代码块里的宽度上画得出时画成图，否则是 fg3 的一句原因、下面是普通的代码块（源码）。图与
+    /// 代码块一样：rich 在面板上、`mermaid` 在第一行右端；plain 是标签一行、细栏后面的图。节点是语法的 type 墨（plain
+    /// 没有颜色），连线 fg3，标签是正文；图不标成代理写的字（整块出现，不逐字落定）。
+    fn render_mermaid(&self, info: Option<&str>, code: &str, at: &At) -> Element {
+        let drawn = self.drawn_mermaid(code, at);
+        copied_as(drawn, &fenced(info, code, true), at)
+    }
+
+    /// [`Md::render_mermaid`] 画出的样子（图，或原因与代码块）。
+    fn drawn_mermaid(&self, code: &str, at: &At) -> Element {
+        // 用户决定 2026-11-12（tui-kit.md §3.5「Mermaid」）：画不出时先说为什么，修改前只有代码块，看不出是不支持还是
+        // 放不下。原因占第一行，代码块接在它下面（从接续行开始）。
+        let source = self.render_code(Some(MERMAID), code, &at.rest(), &[], false);
+        let (code, at, theme, words) = (code.to_owned(), at.clone(), self.theme, self.words);
+        let rail = self.code_rail();
+        by_width(move |w| {
+            let lead = width_of(&at.first).max(width_of(&at.cont));
+            let room = w.saturating_sub(lead + CODE_GUTTER);
+            let diagram = match rust_cli_vendor_mermaid::render_spans(&code, room) {
+                Ok(diagram) => diagram,
+                Err(error) => {
+                    let why = match error {
+                        rust_cli_vendor_mermaid::RenderError::Unsupported => {
+                            words.mermaid_unsupported
+                        }
+                        rust_cli_vendor_mermaid::RenderError::TooWide => words.mermaid_too_wide,
+                        rust_cli_vendor_mermaid::RenderError::Limit => words.mermaid_limit,
+                    };
+                    let said = wrap_styled(
+                        at.first.clone(),
+                        at.cont.clone(),
+                        vec![Span::new(why, theme.fg3)],
+                        Wrap::Word,
+                    );
+                    return stack([said, source.clone()]);
+                }
+            };
+            let node = if theme.rich {
+                Style::fg(theme.syntax.ty)
+            } else {
+                Style::DEFAULT
+            };
+            let lines: Vec<Vec<Span>> = diagram
+                .into_iter()
+                .map(|line| {
+                    line.into_iter()
+                        .map(|sp| {
+                            let style = match sp.role {
+                                rust_cli_vendor_mermaid::Role::Node => node,
+                                rust_cli_vendor_mermaid::Role::Edge => theme.fg3,
+                                rust_cli_vendor_mermaid::Role::Text => Style::DEFAULT,
+                            };
+                            Span::new(sp.text, style)
+                        })
+                        .collect()
+                })
+                .collect();
+            match theme.panel {
+                Some(panel) => code_panel(
+                    at.first.clone(),
+                    lines,
+                    panel,
+                    vec![Span::new(MERMAID, theme.fg3)],
+                    false,
+                ),
+                None => {
+                    let tag =
+                        single_line(joined(&at.first, [Span::new(MERMAID, theme.fg3)]), false);
+                    let railed = joined(&at.cont, rail.clone());
+                    let body = lines
+                        .into_iter()
+                        .map(|l| single_line(joined(&railed, l), false));
+                    stack(std::iter::once(tag).chain(body))
+                }
+            }
+        })
     }
 
     /* ---- 代码块 ---- */

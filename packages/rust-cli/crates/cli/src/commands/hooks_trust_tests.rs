@@ -186,3 +186,48 @@ async fn no_declarations_are_not_applicable() {
         "Error: No Workspace Hook declarations were discovered.\n"
     );
 }
+
+/// App 的 `hooks.trustGrant`（config.md §4.5）：同 CLI 的 `grant --bundle-digest --hook-digest`，接受时这一条成了已信任；
+/// 拒绝时是公开的原因码，不是公开码的（没有声明）收成 `workspace_hooks_config_unreadable`（Node `toPublicReasonCode`）。
+#[tokio::test]
+async fn the_app_pretrust_grants_one_declaration_or_gives_a_public_reason() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = StoragePaths::resolve(&Default::default(), home.path(), home.path());
+    let repo = env(HOOKS);
+    let context = TrustContext {
+        files: &repo,
+        paths: &paths,
+        cwd: ROOT,
+        version: "0.1.0",
+        now_ms: 1_760_688_000_000,
+    };
+    let review = run_with(&repo, &paths, "hooks trust review --json").await;
+    let status: serde_json::Value = serde_json::from_str(&review.stdout).unwrap();
+    let bundle = status["bundleDigest"].as_str().unwrap().to_owned();
+    let digest = status["items"][0]["hookDeclarationDigest"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        pretrust(&context, &"0".repeat(64), &digest).await,
+        Err("workspace_hooks_bundle_changed")
+    );
+    assert_eq!(
+        pretrust(&context, &bundle, &"0".repeat(64)).await,
+        Err("workspace_hooks_snapshot_mismatch")
+    );
+    assert_eq!(pretrust(&context, &bundle, &digest).await, Ok(()));
+    let after = run_with(&repo, &paths, "hooks trust status --json").await;
+    let after: serde_json::Value = serde_json::from_str(&after.stdout).unwrap();
+    assert_eq!(after["items"][0]["trustState"], "trusted_persistent");
+    assert_eq!(after["items"][1]["trustState"], "pending_trust");
+    let empty = env("{}");
+    let context = TrustContext {
+        files: &empty,
+        ..context
+    };
+    assert_eq!(
+        pretrust(&context, &bundle, &digest).await,
+        Err("workspace_hooks_config_unreadable")
+    );
+}

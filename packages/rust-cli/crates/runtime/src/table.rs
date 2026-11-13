@@ -47,7 +47,7 @@ impl Drop for Changing {
 
 /// 会话表的一个条目。
 pub(crate) enum Slot {
-    /// 一个调用在冷加载（[`Loading`]）；其余的打开等它换掉。
+    /// 一个调用在创建、冷加载或修改已关闭的会话（[`Loading`]）；其余的打开等它换掉。
     Loading(Changing),
     Open(Open),
     /// 关闭任务在跑；它的最后一步（[`Closer`] 的 `released`）移出条目。`_open` 留着作用域，移出时才释放。
@@ -103,12 +103,14 @@ pub(crate) enum Claim<'a> {
 pub(crate) struct Loading<'a> {
     sessions: &'a OpenSessions,
     id: SessionId,
+    changed: CancellationToken,
 }
 
 impl Drop for Loading<'_> {
     fn drop(&mut self) {
         let mut sessions = lock(self.sessions);
-        if matches!(sessions.get(&self.id), Some(Slot::Loading(_))) {
+        // 原占位被换掉时令牌已取消，不能误删后来为同一 ID 登记的新占位。
+        if !self.changed.is_cancelled() {
             sessions.remove(&self.id);
         }
     }
@@ -124,8 +126,11 @@ pub(crate) struct SessionScoped {
     pub(crate) worktrees: Arc<rust_cli_tools::WorktreeBoard>,
     /// 判决链里 Node 群协作会话的规则（修复线 F2）。
     pub(crate) gate: Arc<PolicyGate>,
-    /// WaitForMcpServers 的 declared 按会话记，会话关闭时清掉（ext.md §3.8、D34）。
-    pub(crate) mcp: Arc<rust_cli_ext::McpManager>,
+    /// WaitForMcpServers 的 declared 按会话记，会话关闭时清掉（ext.md §3.8、D34）；会话级的 MCP 连接（`PerSession`）在
+    /// 会话启动时建、这里断开（ext.md §3.9，工作线 F145）。
+    pub(crate) ext: Arc<rust_cli_ext::Ext>,
+    /// 主线程请求的已定前缀（request-prefix.md §8）：入口打开时才有。
+    pub(crate) prefixes: Option<Arc<rust_cli_query::RequestPrefixes>>,
 }
 
 impl SessionScoped {
@@ -160,7 +165,10 @@ impl SessionScoped {
         self.read_files.forget(session);
         self.worktrees.forget(session);
         self.gate.release(session);
-        self.mcp.release(session);
+        self.ext.session_released(session);
+        if let Some(prefixes) = &self.prefixes {
+            prefixes.forget(session);
+        }
     }
 }
 
@@ -189,6 +197,21 @@ impl rust_cli_session::Released for Closer {
                     changing: Changing::new(),
                 },
             );
+        }
+    }
+
+    /// Closing → Open（空闲时关闭判出不空闲，session-lifecycle.md §3.3.2）：会话的 actor 没有进入关闭，等它的打开醒来拿到原句柄。
+    /// 只换「关闭中」的条目：判出不空闲的这一刻没有别的关闭（闩还在 `close_idle` 手里）。
+    fn kept(&self, session: &SessionId) {
+        let Some(sessions) = self.sessions.upgrade() else {
+            return;
+        };
+        let mut sessions = lock(&sessions);
+        if let Some(Slot::Closing { .. }) = sessions.get(session)
+            && let Some(Slot::Closing { _open: open, .. }) = sessions.remove(session)
+        {
+            // 换下的 Closing 的令牌随之丢弃：等它的打开醒来看到 Open
+            sessions.insert(session.clone(), Slot::Open(open));
         }
     }
 
@@ -232,10 +255,13 @@ impl LocalKernel {
                 match look(&sessions, id) {
                     Seen::Open(session) => return Claim::Open(session),
                     Seen::Absent => {
-                        sessions.insert(id.clone(), Slot::Loading(Changing::new()));
+                        let changing = Changing::new();
+                        let changed = changing.0.clone();
+                        sessions.insert(id.clone(), Slot::Loading(changing));
                         return Claim::Load(Loading {
                             sessions: &self.sessions,
                             id: id.clone(),
+                            changed,
                         });
                     }
                     Seen::Wait(wait) => wait,
@@ -245,21 +271,22 @@ impl LocalKernel {
         }
     }
 
-    /// 启动会话 actor 并登记为 Open（`Session::spawn` 是同步调用，持锁期间不等待）。新建的会话 ID 是新的；冷加载时
+    /// 启动会话 actor 并登记为 Open（`Session::spawn` 是同步调用，持锁期间不等待）。新建和冷加载都持有占位；
     /// 这里换掉的是调用方自己登记的 Loading，它的令牌随之丢弃，等它的打开醒来拿到这个句柄。
     pub(crate) fn start(&self, state: SessionState, opened: Opened) -> Arc<Session> {
         let id = state.meta.id.clone();
         let mut sessions = self.sessions();
-        if let Some(Slot::Open(open)) = sessions.get(&id) {
-            return open.session.clone();
-        }
+        debug_assert!(matches!(sessions.get(&id), Some(Slot::Loading(_))));
         let scope = self.scope.spawner().child(format!("session/{id}"));
         let deps = SessionDeps {
             store: self.ports.store.clone(),
+            journal: self.journal.clone(),
+            policy: self.policy,
             ids: self.ports.ids.clone(),
             runner: self.runner.clone(),
             compactor: self.compactor.clone(),
             machines: self.ports.environments.clone(),
+            tools: self.tools.clone(),
             max_turns: self.defaults.max_turns,
             agents: self.agents.clone(),
             cron: self.cron.clone(),
@@ -277,9 +304,14 @@ impl LocalKernel {
             directory_rules: self.usage.context.clone(),
             peers: self.peers.clone(),
             detached: Some(self.detached.clone()),
+            hold_queue: self.defaults.limits.hold_queue,
+            forks: self.forks.clone(),
+            frontend_prompt: self.frontend_prompt.clone(),
         };
         let session = Arc::new(Session::spawn(deps, state, opened));
         tracing::info!(event = "session.open", session = %id, opened = ?opened, "session opened");
+        // 会话级的 MCP 连接（`PerSession`，ext.md §3.9）：会话 actor 启动时开始连接，释放时在 `SessionScoped` 里断开。
+        self.ext.session_opened(&id);
         sessions.insert(
             id,
             Slot::Open(Open {

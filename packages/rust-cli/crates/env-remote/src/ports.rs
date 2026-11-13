@@ -11,8 +11,9 @@ use rust_cli_kernel_api::env::{
     ReadFile, StartCommand, WorkspaceRef, WriteFile, WriteReceipt,
 };
 use rust_cli_kernel_api::env_files::{
-    DirEntry, EnsureDir, FileList, FileStat, FileWritten, GlobFiles, GlobMatches, GrepOutcome,
-    GrepSearch, ListDir, ListFiles, PathFacts, PutFile, ReadText, StatFile, StatMany, TextRead,
+    DirEntry, EnsureDir, FileList, FileStat, FileTail, FileWritten, GlobFiles, GlobMatches,
+    GrepOutcome, GrepSearch, ListDir, ListFiles, PathFacts, PutFile, ReadTail, ReadText, StatFile,
+    StatMany, TextRead,
 };
 use rust_cli_kernel_api::env_pdf::{PdfPageCount, PdfRender, RenderPdfPages};
 use rust_cli_kernel_api::env_rewind::{RewindPlan, RewindPrepare, RewindStatus};
@@ -178,6 +179,22 @@ impl Files for RemoteEnvironment {
         let (reply, body) = self.call(request, empty()).await?;
         from::text_read(
             expect!(reply, "files.read_text", Reply::ReadText(read) => read),
+            &body,
+        )
+    }
+
+    /// 一次请求（SMALL-4）；老执行器不认这条消息时回 `unsupported`，不回退：老执行器只能整份读，大的输出文件整份搬过来不值得
+    /// （session-lifecycle.md §10.44）。
+    async fn read_tail(&self, ws: &WorkspaceRef, request: ReadTail) -> Result<FileTail, EnvError> {
+        let ReadTail { path, max_bytes } = request;
+        let request = Request::ReadTail {
+            workspace: workspace(ws),
+            path: path.as_str().to_owned(),
+            max_bytes,
+        };
+        let (reply, body) = self.call(request, empty()).await?;
+        from::file_tail(
+            expect!(reply, "files.read_tail", Reply::ReadTail(tail) => tail),
             &body,
         )
     }

@@ -85,6 +85,7 @@ pub(crate) fn text_of(content: &[ContentBlock]) -> String {
         .filter_map(|block| match block {
             ContentBlock::Text { text } => Some(text.as_str()),
             ContentBlock::Image { .. }
+            | ContentBlock::Document { .. }
             | ContentBlock::Thinking { .. }
             | ContentBlock::RedactedThinking { .. }
             | ContentBlock::ToolUse { .. }
@@ -274,7 +275,7 @@ impl Projection {
         let mut patch = Map::new();
         let seq = event.seq;
         match &event.event {
-            KernelEvent::TurnStarted { turn, command } => {
+            KernelEvent::TurnStarted { turn, command, .. } => {
                 self.start_turn(
                     turn.as_str(),
                     command.as_ref().map(|c| c.as_str().to_owned()),
@@ -290,11 +291,13 @@ impl Projection {
                 response,
                 index,
                 delta,
+                ..
             } => self.stream(turn.as_str(), *response, *index, delta, now, seq, &mut out),
             KernelEvent::ToolStarted {
                 tool_use,
                 name,
                 input,
+                ..
             } => {
                 let key = tool_key(tool_use.as_str());
                 if !self.index.contains_key(&key) {
@@ -311,7 +314,7 @@ impl Projection {
                     &mut out,
                 );
             }
-            KernelEvent::ToolDone { tool_use, output } => {
+            KernelEvent::ToolDone { tool_use, output, .. } => {
                 let text = text_of_result(&output.content);
                 let status = if self.denied.remove(tool_use.as_str()) {
                     ToolStatus::Cancelled
@@ -381,6 +384,7 @@ impl Projection {
                 turn,
                 outcome,
                 usage,
+                ..
             } => {
                 self.finish_turn(turn.as_str(), outcome, usage.as_ref(), now, &mut out);
                 self.phase_patch(&mut patch);
@@ -394,11 +398,13 @@ impl Projection {
                 used_tokens,
                 max_tokens,
                 compact_at,
+                window,
             } => {
                 self.context = Some(rust_cli_kernel_api::compaction::ContextOccupancy {
                     used_tokens: *used_tokens,
                     max_tokens: *max_tokens,
                     compact_at: *compact_at,
+                    window: *window,
                 });
                 patch.insert("usage".into(), state::usage(self.context, &self.total));
             }
@@ -414,7 +420,7 @@ impl Projection {
                 self.mode = *mode;
                 patch.insert("config".into(), self.config());
             }
-            KernelEvent::PlanChanged { enabled } => {
+            KernelEvent::PlanChanged { enabled, .. } => {
                 self.plan = *enabled;
                 patch.insert("config".into(), self.config());
             }
@@ -428,22 +434,56 @@ impl Projection {
                 }
             }
             // 不改 App 的行与状态的事件（P1）。显式列出：内核加了事件时这里编译失败，要当场决定投不投（审查 E9）。
+            // 块的开始（工作线 F147）只给 `-p` 的流事件用；App 的行在第一个增量时建（同以前）。
             KernelEvent::SessionCreated { .. }
+            | KernelEvent::StreamBlockStart { .. }
             | KernelEvent::ToolProgress { .. }
             | KernelEvent::FileChanges { .. }
+            // 撤销的回合（session-lifecycle.md §10.54）：只有 v5 前端发的回退文件会有，rust 的 v4 前端不读
+            | KernelEvent::FilesRestored { .. }
             | KernelEvent::ContextNotice { .. }
             | KernelEvent::OutputSpeed { .. }
+            // 模型请求的计量（session-lifecycle.md §10.44）：只给 v5 的开发者面板
+            | KernelEvent::ModelCalled { .. }
             | KernelEvent::TasksChanged { .. }
             | KernelEvent::BackgroundWork { .. }
+            // 后台工作的开始与结束（session-lifecycle.md §10.28）：v4 的快照不带在跑的后台工作（`hasBackgroundWork` 恒 false）。
+            | KernelEvent::BackgroundStarted { .. }
+            | KernelEvent::BackgroundEnded { .. }
             | KernelEvent::CompactStarted { .. }
             | KernelEvent::CompactDone { .. }
             | KernelEvent::CompactFailed { .. }
+            // 回合记录里主循环的压缩（session-lifecycle.md §10.52）：只给 v5 的投影。
+            | KernelEvent::CompactionRecorded { .. }
             | KernelEvent::HistoryRewritten { .. }
             | KernelEvent::ScheduledFire { .. }
             | KernelEvent::SystemNotice { .. }
             | KernelEvent::WorkspaceChanged { .. }
+            // 附加工作目录（session-dirs.md）：v4 的命令不带它们，rust 的 v4 前端不读。
+            | KernelEvent::DirectoryAdded { .. }
+            | KernelEvent::DirectoryRemoved { .. }
             | KernelEvent::PeerHeldChanged { .. }
             | KernelEvent::TurnDuration(_)
+            // 队列扣住只在 v5 前端打开（session-lifecycle.md §10.6），v4 不会收到。
+            | KernelEvent::QueueHeld { .. }
+            // 输入的结局（§10.7）：v4 从 `TurnStarted.command` 与 `QueueChanged` 取它要的。
+            | KernelEvent::InputFate { .. }
+            // 输入记录（§10.14）：v4 的输入不带正文之外的事实，不会有。
+            | KernelEvent::InputRecorded { .. }
+            // 执行覆盖的退回（§10.48）：v4 的输入不带执行覆盖，不会有。
+            | KernelEvent::ExecutionFellBack { .. }
+            // 输入的消息与它的命令（§10.30）：v4 的用户行取 `TurnStarted.command`，不读它。
+            | KernelEvent::InputCommitted { .. }
+            // 工具调用的起止（§10.37）：v4 的工具行用它自己的时刻，不读它。
+            | KernelEvent::ToolTimeRecorded { .. }
+            // 「完全访问」的回答（§10.25）只有 v5 前端发，v4 不会收到。
+            | KernelEvent::ModeGranted { .. }
+            // 会话的跟随方式（§10.27）只有 v5 前端设，v4 不会收到。
+            | KernelEvent::FollowUpChanged { .. }
+            // hook 运行（§10.51）：rust 的 v4 前端不画 hook 行
+            | KernelEvent::HooksRan { .. }
+            // 子代理表（§10.56）：只给 v5 的投影；rust 的 v4 前端不出子代理行
+            | KernelEvent::SubagentRecorded { .. }
             | KernelEvent::ModelNotice { .. } => {}
         }
         if event.revision != self.revision {
@@ -511,7 +551,8 @@ impl Projection {
                 "interrupted",
                 Phase::CompletedInterrupted,
             ),
-            TurnOutcome::Failed { message } => {
+            // UserPromptSubmit 拦下了开回合的输入：这个前端照回合失败投影（行为不变）。
+            TurnOutcome::Failed { message, .. } | TurnOutcome::PromptBlocked { message } => {
                 self.error = Some(LastError {
                     message: message.clone(),
                     at: now,

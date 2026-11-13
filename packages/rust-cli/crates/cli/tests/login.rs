@@ -74,11 +74,12 @@ fn api_key_login_and_logout() {
         serde_json::from_str(&std::fs::read_to_string(config.join("credentials.json")).unwrap())
             .unwrap();
     let identity = "account-provider:account:zai-individual-coding-plan:identity";
+    // CRED-V2（platform.md §13.1）：写一律是 v2；给了 ZCODE_CREDENTIAL_SECRET，来源是受管密钥
     assert!(
         credentials[identity]
             .as_str()
             .unwrap()
-            .starts_with("enc:v1:")
+            .starts_with("enc:v2:env:")
     );
     assert!(
         !std::fs::read_to_string(config.join("credentials.json"))

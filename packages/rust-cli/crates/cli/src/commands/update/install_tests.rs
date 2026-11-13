@@ -126,19 +126,27 @@ fn each_manager_has_its_install_command() {
         platform_package: None,
     };
     assert_eq!(
-        install(Manager::Npm).command_line(),
+        install(Manager::Npm).command_line(None),
         "npm install -g @scope/zcode"
     );
     assert_eq!(
-        install(Manager::Pnpm).command_line(),
+        install(Manager::Pnpm).command_line(None),
         "pnpm add -g @scope/zcode"
     );
     assert_eq!(
-        install(Manager::Bun).command_line(),
+        install(Manager::Bun).command_line(None),
         "bun install -g @scope/zcode"
     );
     assert_eq!(install(Manager::Pnpm).program(), "pnpm");
-    assert_eq!(install(Manager::Pnpm).args(), ["add", "-g", "@scope/zcode"]);
+    assert_eq!(
+        install(Manager::Pnpm).args(None),
+        ["add", "-g", "@scope/zcode"]
+    );
+    // 执行更新时带目标版本（update.md §8）。
+    assert_eq!(
+        install(Manager::Npm).command_line(Some("0.1.87")),
+        "npm install -g @scope/zcode@0.1.87"
+    );
     assert_eq!(
         install(Manager::Npm).notes_url(),
         "https://www.npmjs.com/package/@scope/zcode"

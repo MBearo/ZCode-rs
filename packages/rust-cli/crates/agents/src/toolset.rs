@@ -198,6 +198,14 @@ impl ToolRegistry for FilteredTools {
     fn hides(&self, _name: &str) -> bool {
         false
     }
+
+    /// 主注册表的视图按同一规则过滤（工作线 F145）。
+    fn view(self: Arc<Self>, root: &SessionId) -> Arc<dyn ToolRegistry> {
+        Arc::new(Self {
+            inner: self.inner.clone().view(root),
+            rule: self.rule.clone(),
+        })
+    }
 }
 
 #[cfg(test)]

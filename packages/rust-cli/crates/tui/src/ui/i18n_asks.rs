@@ -20,6 +20,13 @@ pub fn kit_mode(mode: PermissionMode) -> Mode {
 
 /// 板头的问题。
 pub fn head(lang: Lang, ask: &Ask, path: &str) -> String {
+    // MCP 的 sampling（interaction_form.rs）：摘要是服务器名
+    if ask.tool_name == super::interaction_form::SAMPLING {
+        return match lang {
+            Lang::En => format!("Let {} use the model?", ask.summary),
+            Lang::Zh => format!("让 {} 借用模型？", ask.summary),
+        };
+    }
     if lang == Lang::En {
         return asks::head(ask);
     }

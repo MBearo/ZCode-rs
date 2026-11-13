@@ -9,16 +9,15 @@ use rust_cli_base::js::json::{write, write_str};
 use rust_cli_kernel_api::message::{ContentBlock, ImageSource, ToolResultContent};
 use rust_cli_kernel_api::model::{ApiContent, ApiMessage, ApiRole, CacheControl, ModelError};
 
-/// `[消息…]`。
-pub(crate) fn messages(out: &mut String, messages: &[ApiMessage]) -> Result<(), ModelError> {
-    out.push('[');
+/// 一段消息，条与条之间是 `,`（不含外层的 `[`、`]`）：每条只看它自己，所以几段接起来与整段一次写出的相同
+/// （拼已编码的前缀，request-prefix.md §6）。
+pub(crate) fn run(out: &mut String, messages: &[ApiMessage]) -> Result<(), ModelError> {
     for (index, item) in messages.iter().enumerate() {
         if index > 0 {
             out.push(',');
         }
         message(out, item)?;
     }
-    out.push(']');
     Ok(())
 }
 
@@ -97,8 +96,14 @@ fn block(out: &mut String, block: &ContentBlock) -> Result<(), ModelError> {
             kind(out, "text");
             text_field(out, "text", text);
         }
-        ContentBlock::Image { source } => {
+        ContentBlock::Image { source, .. } => {
             kind(out, "image");
+            key(out, "source", false);
+            image_source(out, source)?;
+        }
+        // 用户附上的 PDF（docs/specs/rust-cli/model.md §10.6）：与 tool_result 里的 document 同一写法。
+        ContentBlock::Document { source, .. } => {
+            kind(out, "document");
             key(out, "source", false);
             image_source(out, source)?;
         }

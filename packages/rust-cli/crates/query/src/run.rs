@@ -17,11 +17,14 @@ use rust_cli_kernel_api::message::{
 };
 use rust_cli_kernel_api::metering::{Metered, ModelCall};
 use rust_cli_kernel_api::model::{ModelError, ModelSelection, QuerySource};
-use rust_cli_kernel_api::orchestration::{Absorbed, QueryError, QueryRequest, QueryStop};
+use rust_cli_kernel_api::orchestration::{
+    Absorbed, QueryError, QueryEvent, QueryRequest, QueryStop,
+};
 use serde_json::json;
 
 use crate::RunScope;
 use crate::compaction::Compaction;
+use crate::execution::RunModel;
 use crate::recovery::{Fate, Guards, Outcome};
 use crate::request::{Prepared, orchestration, prepare};
 use crate::respond::{Responded, commit, commit_metered, respond};
@@ -29,17 +32,20 @@ use crate::step::StepTools;
 use crate::stop_hooks::{StopHook, stop_hooks};
 use crate::texts;
 
-/// 一次运行内不变的请求参数。
+/// 一次运行内的请求参数：模型只在执行覆盖退回时换一次（[`RunModel`]），其余不变。
 struct Inputs {
-    selection: ModelSelection,
+    model: RunModel,
     source: QuerySource,
+    /// 会话在这次运行之前已经完成过回合：运行开始时的历史里有 assistant 消息（这次运行自己的回复不算）。模型适配器据此决定
+    /// 账号套餐的准入繁忙能不能短等重试（provider-errors.md §5.3.2）。
+    prior_turns: bool,
     /// 每次提问最多几轮（`--max-turns`）；None 或 0 不限制。
     max_turns: Option<u32>,
 }
 
 impl Inputs {
     fn turn(&self) -> (&ModelSelection, &QuerySource) {
-        (&self.selection, &self.source)
+        (self.model.selection(), &self.source)
     }
 }
 
@@ -162,14 +168,14 @@ async fn reached_max_turns(
 /// 之后（query.md §4.1）；通知是 `commandMode: task-notification`（§5.1）。
 async fn absorb_steering(scope: &RunScope, history: &mut Vec<Message>) -> Result<(), QueryError> {
     for item in scope.sink.take_absorbed().await {
-        let (id, text, data, after) = match item {
+        let (id, text, data, after, command) = match item {
             Absorbed::Prompt(steered) => {
                 let text = texts::queued_prompt(&steered.text);
                 let data = json!({
                     queued_command::PROMPT_KEY: steered.text,
                     queued_command::MODE_KEY: queued_command::PROMPT_MODE,
                 });
-                (None, text, data, steered.after)
+                (steered.id, text, data, steered.after, steered.command)
             }
             // 输出端给了消息 ID 时用它：提交之后它按这个 ID 认出是哪一条通知（会话 actor 的通道，工作线 F130）。
             Absorbed::Notice(notice) => {
@@ -177,7 +183,7 @@ async fn absorb_steering(scope: &RunScope, history: &mut Vec<Message>) -> Result
                     queued_command::PROMPT_KEY: notice.text,
                     queued_command::MODE_KEY: queued_command::TASK_NOTIFICATION,
                 });
-                (notice.id, notice.text, data, Vec::new())
+                (notice.id, notice.text, data, Vec::new(), None)
             }
         };
         let attachment = Message::Attachment(AttachmentMessage {
@@ -186,7 +192,11 @@ async fn absorb_steering(scope: &RunScope, history: &mut Vec<Message>) -> Result
             text,
             data,
         });
-        commit(scope, history, attachment).await?;
+        scope
+            .sink
+            .commit_input(attachment.clone(), command.into_iter().collect())
+            .await?;
+        history.push(attachment);
         if !after.is_empty() {
             scope.sink.commit_messages(after.clone()).await?;
             history.extend(after);
@@ -255,15 +265,21 @@ pub(crate) async fn run(
     request: QueryRequest,
 ) -> Result<QueryStop, QueryError> {
     let QueryRequest {
-        messages: mut history,
+        messages,
         selection,
         source,
         max_turns,
         prompt_hook_messages,
+        execution,
         ..
     } = request;
+    // 历史只追加。用共享的引用：组装请求时交一份给前缀计划（只到编码结束），之后的追加不复制（request-prefix.md §8）。
+    let mut history = Arc::new(messages);
     let inputs = Inputs {
-        selection,
+        prior_turns: history
+            .iter()
+            .any(|message| matches!(message, Message::Assistant(_))),
+        model: RunModel::new(selection, execution),
         source,
         max_turns,
     };
@@ -271,16 +287,29 @@ pub(crate) async fn run(
         return Ok(QueryStop::Aborted);
     }
     // 这一步的工具快照（query.md §1.3）：运行开始与每个工具批之后各取一次，附件与请求共用。
-    let mut step = StepTools::refresh(&scope, &inputs.selection).await;
-    start(&scope, &mut history, &inputs, &step, prompt_hook_messages).await?;
+    let mut step = StepTools::refresh(&scope, inputs.model.selection()).await;
+    start(
+        &scope,
+        Arc::make_mut(&mut history),
+        &inputs,
+        &step,
+        prompt_hook_messages,
+    )
+    .await?;
     let mut state = LoopState::new();
     loop {
         // 自动压缩排在上下文宣布之前：压缩后按“边界之后”重新宣布规则文件与日期，
         // 环境段与模型身份在压缩附件里。已中止时不压缩（不为要被取消的回合发摘要请求，query.md §1.2）。
+        // 压缩用会话的模型（执行的一轮也是，session-lifecycle.md §10.39）：摘要请求不带这一轮的凭据引用
         if !scope.abort.is_aborted()
             && let Some(stop) = state
                 .compaction
-                .before_request(&scope, &mut history, &inputs.selection, &inputs.source)
+                .before_request(
+                    &scope,
+                    Arc::make_mut(&mut history),
+                    inputs.model.session(),
+                    &inputs.source,
+                )
                 .await?
         {
             return Ok(stop);
@@ -289,21 +318,41 @@ pub(crate) async fn run(
             return Ok(QueryStop::Aborted);
         }
         let Some(Prepared {
-            request,
+            mut request,
             max_tokens,
-        }) = prepare(&scope, &mut history, &step, inputs.turn()).await?
+        }) = prepare(
+            &scope,
+            &mut history,
+            &step,
+            (inputs.model.selection(), &inputs.source, inputs.prior_turns),
+        )
+        .await?
         else {
             return Ok(QueryStop::Aborted);
         };
+        inputs.model.stamp(&mut request.options);
         let responded = match respond(&scope, &mut history, request, state.responses).await {
+            // 执行覆盖退回（模型端口按这一轮的规则判，model.md §5.2）：这一步一个内容都没交出，换成会话的模型重发这一步；只退一次
+            Err(QueryError::Model(ModelError::ExecutionFellBack { reason, error })) => {
+                // 降级会掩盖加速端点的故障，留一条带原因的 warn
+                tracing::warn!(event = "model.execution.fell_back", session = %scope.session, reason = %reason, error = %error, "the execution model request failed; continuing with the session model");
+                inputs.model.fall_back();
+                // 退回是这一轮的事实（session-lifecycle.md §10.48）：会话 actor 把它记进回合记录，前端据它提示、作废卡
+                let _ = scope
+                    .sink
+                    .emit(QueryEvent::ExecutionFellBack { reason })
+                    .await;
+                step = StepTools::refresh(&scope, inputs.model.selection()).await;
+                continue;
+            }
             // 上下文超限的反应式压缩排在其他恢复分支之前（query.md §1）；压缩成功就重发，不计轮数。
             Err(QueryError::Model(ModelError::PromptTooLong { message })) => {
                 if state
                     .compaction
                     .after_prompt_too_long(
                         &scope,
-                        &mut history,
-                        &inputs.selection,
+                        Arc::make_mut(&mut history),
+                        inputs.model.session(),
                         &inputs.source,
                         &message,
                     )
@@ -321,12 +370,20 @@ pub(crate) async fn run(
             // 工具的 hook 要求停止：不并入插话、不产生当步的 attachment、不做轮数检查（query.md §3，缺陷 D3）。
             Responded::HookStopped => Some(QueryStop::HookStopped),
             Responded::ToolsFinished => {
-                tool_round(&scope, &mut history, &inputs, &mut step, &mut state).await?
+                let history = Arc::make_mut(&mut history);
+                tool_round(&scope, history, &inputs, &mut step, &mut state).await?
             }
             Responded::Done(assistant, call) => {
                 let outcome = state.guards.decide(&assistant, &inputs.source, max_tokens);
                 let ended = (outcome, assistant, call);
-                reply_ended(&scope, &mut history, &inputs, &mut state, ended).await?
+                reply_ended(
+                    &scope,
+                    Arc::make_mut(&mut history),
+                    &inputs,
+                    &mut state,
+                    ended,
+                )
+                .await?
             }
             Responded::Truncated {
                 assistant,
@@ -336,7 +393,14 @@ pub(crate) async fn run(
                 let non_interactive = scope.parts.non_interactive;
                 let outcome =
                     (state.guards).truncated(&assistant, &inputs.source, non_interactive, &error);
-                conclude(&scope, &mut history, outcome, assistant, call).await?
+                conclude(
+                    &scope,
+                    Arc::make_mut(&mut history),
+                    outcome,
+                    assistant,
+                    call,
+                )
+                .await?
             }
             Responded::ThinkingOnly {
                 assistant,
@@ -344,7 +408,8 @@ pub(crate) async fn run(
                 call,
             } => {
                 let partial = (assistant, error, call);
-                thinking_only(&scope, &mut history, &inputs, &mut state, partial).await?
+                let history = Arc::make_mut(&mut history);
+                thinking_only(&scope, history, &inputs, &mut state, partial).await?
             }
         };
         if let Some(stop) = stop {
@@ -383,7 +448,7 @@ async fn tool_round(
     state: &mut LoopState,
 ) -> Result<Option<QueryStop>, QueryError> {
     state.next_turn();
-    *step = StepTools::refresh(scope, &inputs.selection).await;
+    *step = StepTools::refresh(scope, inputs.model.selection()).await;
     if over_max_turns(inputs.max_turns, state.turn_count).is_none() {
         absorb_steering(scope, history).await?;
     }
@@ -409,7 +474,7 @@ async fn reply_ended(
                 scope,
                 history,
                 &inputs.source,
-                &inputs.selection,
+                inputs.model.session(),
                 state.stop_hook_active,
                 state.stop_blocks,
             )

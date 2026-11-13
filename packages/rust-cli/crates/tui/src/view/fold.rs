@@ -23,6 +23,7 @@ impl Transcript {
         let execution = ExecutionState::from_parts(view.mode, view.plan);
         let mut transcript = Self::new(view.selection, execution, view.meta.workspace);
         transcript.title = view.meta.title;
+        transcript.additional_directories = view.additional_directories;
         // 子代理的会话也有 parent：只有 fork 出来的会话画痕迹行（Puffin `load`）。
         if view.meta.parent.is_some()
             && view.meta.kind != rust_cli_kernel_api::store::SessionKind::Subagent
@@ -55,7 +56,7 @@ impl Transcript {
         transcript.peer_held = view.peer_held;
         transcript.last_seq = view.last_seq;
         // 快照时有回合在跑：补一行运行中，之后的 TurnFinished 收尾它。
-        if view.running {
+        if view.running.is_some() {
             transcript.push(Body::Turn(TurnState::Running), now_ms);
         }
         transcript.cold = transcript.next_id;
@@ -69,6 +70,7 @@ impl Transcript {
     pub fn append_view(&mut self, view: &SessionView, folded: usize, now_ms: u64) -> bool {
         let same = view.meta.title == self.title
             && view.meta.workspace == self.workspace
+            && view.additional_directories == self.additional_directories
             && view.selection == self.selection
             && ExecutionState::from_parts(view.mode, view.plan) == self.execution
             && view.pending.is_empty()
@@ -99,7 +101,7 @@ impl Transcript {
         }
         self.returned.clear();
         self.settle(None);
-        if view.running {
+        if view.running.is_some() {
             self.push(Body::Turn(TurnState::Running), now_ms);
         }
         self.cold = self.next_id;
@@ -115,7 +117,8 @@ impl Transcript {
         // 内核认领了发出的输入（`in_flight.rs`）：与它的队列、它的回合在同一次折叠里交接。
         self.in_flight.claim(&event.event);
         match event.event {
-            KernelEvent::TurnStarted { .. } => {
+            KernelEvent::TurnStarted { turn, .. } => {
+                self.turn_id = Some(turn);
                 self.settle(None);
                 self.streamed_chars = 0;
                 self.live_chars = 0;
@@ -141,6 +144,8 @@ impl Transcript {
                 }
                 self.finish(outcome, now_ms);
             }
+            // 块的开始（工作线 F147）只给 `-p` 的流事件用；界面照旧在第一个增量时开流式行（tui.md §4.2）。
+            KernelEvent::StreamBlockStart { .. } => {}
             // 流增量与工具开始说明请求已经往前走了：清掉重试或停顿通知（stall-visibility.md §3.2）。
             KernelEvent::StreamDelta {
                 response,
@@ -161,6 +166,7 @@ impl Transcript {
                 tool_use,
                 name,
                 input,
+                ..
             } => {
                 self.notice = None;
                 self.tool_started(tool_use, name, input, now_ms);
@@ -175,7 +181,9 @@ impl Transcript {
                     self.update_tool(&tool_use, |tool| tool.preview = preview);
                 }
             }
-            KernelEvent::ToolDone { tool_use, output } => {
+            KernelEvent::ToolDone {
+                tool_use, output, ..
+            } => {
                 let status = if output.is_error {
                     ToolStatus::Error
                 } else {
@@ -222,7 +230,7 @@ impl Transcript {
             KernelEvent::ModelChanged { selection } => self.selection = selection,
             // 修复线 F20：`ModeChanged` 只带权限模式；旧的单值 `Plan` 按“打开 plan”折叠。
             KernelEvent::ModeChanged { mode } => self.execution = self.execution.with_mode(mode),
-            KernelEvent::PlanChanged { enabled } => {
+            KernelEvent::PlanChanged { enabled, .. } => {
                 self.execution = self.execution.with_plan(enabled)
             }
             KernelEvent::TitleChanged { title } => self.title = title,
@@ -232,11 +240,13 @@ impl Transcript {
                 used_tokens,
                 max_tokens,
                 compact_at,
+                window,
             } => {
                 self.occupancy = Some(rust_cli_kernel_api::compaction::ContextOccupancy {
                     used_tokens,
                     max_tokens,
                     compact_at,
+                    window,
                 });
                 if let Some((id, true)) = self.compact {
                     self.compact = None;
@@ -278,17 +288,49 @@ impl Transcript {
             // HistoryRewritten 由 runner 处理（丢弃视图后重新 view()）；后台任务的快照由 runner 在
             // BackgroundWork 之后重取（tui-display.md §1）；其余不显示（tui.md §9）。
             KernelEvent::WorkspaceChanged { workspace } => self.workspace = workspace,
-            KernelEvent::HistoryRewritten { .. } | KernelEvent::SessionCreated { .. } => {}
+            KernelEvent::DirectoryAdded { directory } => {
+                self.additional_directories.push(directory)
+            }
+            // hook 的 `removeDirectories`（permission-updates.md §2.3）。
+            KernelEvent::DirectoryRemoved { directory } => {
+                self.additional_directories.retain(|dir| *dir != directory)
+            }
+            // 队列扣住只在 v5 前端打开（session-lifecycle.md §10.6），TUI 不会收到；输入的结局（§10.7）TUI 从队列与回合
+            // 事件就看得到；输入记录（§10.14）只有带正文之外事实的输入才有，TUI 的输入不带；「完全访问」的回答（§10.25）与会话的
+            // 跟随方式（§10.27）只有 v5 前端发。后台工作的开始与结束（§10.28）不读：在跑的后台任务照旧从快照来（runner 在
+            // BackgroundWork 之后重取）。输入的消息与它的命令（§10.30）不读：TUI 不按命令认行。工具调用的起止（§10.37）不读：
+            // 工具行的用时按 TUI 自己的时钟算（`started_ms` / `ended_ms`）。模型请求的计量（§10.44）不读：footer 的 TPS 从 `OutputSpeed` 来。
+            // 执行覆盖的退回（§10.48）：TUI 的输入不带执行覆盖，不会收到。回合记录里主循环的压缩（§10.52）不读：压缩行照旧按
+            // `CompactStarted` / `CompactFailed` / `ContextUsage`。
+            KernelEvent::HistoryRewritten { .. }
+            | KernelEvent::SessionCreated { .. }
+            | KernelEvent::QueueHeld { .. }
+            | KernelEvent::InputFate { .. }
+            | KernelEvent::InputRecorded { .. }
+            | KernelEvent::InputCommitted { .. }
+            | KernelEvent::ToolTimeRecorded { .. }
+            | KernelEvent::ModeGranted { .. }
+            | KernelEvent::FollowUpChanged { .. }
+            | KernelEvent::BackgroundStarted { .. }
+            | KernelEvent::BackgroundEnded { .. }
+            | KernelEvent::ModelCalled { .. }
+            | KernelEvent::ExecutionFellBack { .. }
+            // 撤销的回合（session-lifecycle.md §10.54）只给 v5 的界面；TUI 的 `/rewind` 照旧
+            | KernelEvent::FilesRestored { .. }
+            // hook 行（session-lifecycle.md §10.51）、主循环压缩的记录（§10.52）与子代理表（§10.56）只给 v5 的界面；TUI 照旧
+            | KernelEvent::HooksRan { .. }
+            | KernelEvent::CompactionRecorded { .. }
+            | KernelEvent::SubagentRecorded { .. } => {}
             // 终态只进投影（Shell 详情在内核已不认识这条命令时用，tui-panels.md §3.3）。
             KernelEvent::BackgroundWork { work, status } => self.background_ended(work, status),
             KernelEvent::ScheduledFire { at, kind, fold } => {
                 self.fire(Fire { at, kind, fold }, now_ms);
             }
             // 只在实时事件里（不落库，冷加载没有，tui.md §4.2）。
-            KernelEvent::SystemNotice { level, text } => {
+            KernelEvent::SystemNotice { level, text, .. } => {
                 self.push(Body::Notice { level, text }, now_ms);
             }
-            KernelEvent::ModelNotice { notice } => {
+            KernelEvent::ModelNotice { notice, .. } => {
                 if let rust_cli_kernel_api::model::ModelNotice::Retrying {
                     attempt, error, ..
                 } = &notice
@@ -497,7 +539,9 @@ impl Transcript {
                 | TurnOutcome::HookStopped
                 | TurnOutcome::StopHookPrevented => Compaction::Success,
                 TurnOutcome::Interrupted => Compaction::Cancelled,
-                TurnOutcome::Failed { .. } => Compaction::Failed,
+                TurnOutcome::Failed { .. } | TurnOutcome::PromptBlocked { .. } => {
+                    Compaction::Failed
+                }
             };
             self.edit_compact(id, |compact| compact.status = status);
         }
@@ -507,7 +551,10 @@ impl Transcript {
                 (TurnState::Success, None)
             }
             TurnOutcome::Interrupted => (TurnState::Interrupted, None),
-            TurnOutcome::Failed { message } => (TurnState::Failed, Some(message)),
+            // UserPromptSubmit 拦下了开回合的输入：照回合失败显示那句警告（session-lifecycle.md §10.51）。
+            TurnOutcome::Failed { message, .. } | TurnOutcome::PromptBlocked { message } => {
+                (TurnState::Failed, Some(message))
+            }
         };
         if let Some(at) = self
             .rows

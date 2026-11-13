@@ -3,8 +3,8 @@
 //! | 结构 | 内容 | 谁用 |
 //! | --- | --- | --- |
 //! | [`ProcessFacts`] | home、cwd、环境快照、临时目录、时区 | 每个角色（执行器只拿它） |
-//! | [`ControllerFacts`] | 账号与 Provider 配置的位置、凭据的密钥、显式覆盖的端点与模型、输出上限、用户名、运行的平台 | controller（TUI、`-p`、app-server、账号与信任命令） |
-//! | [`TestHooks`] | 只给测试的 12 个 `_ZCODE_ASSUME_*`（只在 debug 构建读） | controller 的组装 |
+//! | [`ControllerFacts`] | 账号与 Provider 配置的位置、凭据的密钥、显式覆盖的端点与模型、输出上限、用户名、运行的平台 | controller（TUI、`-p`、app-server、serve、账号与信任命令） |
+//! | [`TestHooks`] | 只给测试的 13 个 `_ZCODE_ASSUME_*`（只在 debug 构建读） | controller 的组装 |
 //!
 //! 以前三样放在一个 `Startup` 里，执行器也 `capture()`，于是持有 API key 与凭据密钥（与 deployment.md §3.5“执行器不读
 //! 模型凭据”不一致）；测试声明由 5 个函数各读一部分；`startup.explicit` 被移进模型的组装之后就不能再读测试声明，组装的
@@ -27,6 +27,9 @@ use crate::{
 };
 
 /// 每个角色都要的进程事实。
+///
+/// 可以克隆：serve 按每条连接派生一份（home 换成这个用户的数据目录，multi-tenant.md §4）。
+#[derive(Clone)]
 pub(crate) struct ProcessFacts {
     /// Node `os.homedir()`（paths `home_dir_with`，config.md §2.3）：本机存储、`~` 展开、凭据密钥与执行环境的 home
     /// 都用它。F57 之前这里在所有平台先看 `HOME`，凭据密钥另取一份（Windows 上 `USERPROFILE`），Windows 上两者不同。
@@ -81,6 +84,7 @@ impl ProcessFacts {
 }
 
 /// 只有 controller 读的事实：执行器不构造凭据、会话库与模型客户端（deployment.md §3.5）。
+#[derive(Clone)]
 pub(crate) struct ControllerFacts {
     /// 凭据密钥要的用户名（Node `os.userInfo().username`）。
     pub(crate) user_name: String,
@@ -88,8 +92,10 @@ pub(crate) struct ControllerFacts {
     pub(crate) data_base_dir: Option<String>,
     /// `ZCODE_BUILTIN_PROVIDER_CONFIG_FILE`：显式的内置 Provider 配置。
     pub(crate) builtin_provider_config: Option<String>,
-    /// `ZCODE_CREDENTIAL_SECRET`。
+    /// `ZCODE_CREDENTIAL_SECRET` 的原值（不去空白，v2 的受管密钥照 Node 保留原始字节，platform.md §13.2）。
     pub(crate) credential_secret: Option<RedactedString>,
+    /// `ZCODE_CREDENTIAL_SECRET_FILE`（原值）。
+    pub(crate) credential_secret_file: Option<PathBuf>,
     /// 显式覆盖的端点、key 与模型（`ZCODE_*`，model.md §6）。
     pub(crate) explicit: models::Override,
     /// `ZCODE_MAX_OUTPUT_TOKENS` 的有效值：入口读一次，模型端口、平台层、压缩与内核的缺省共用（F58）。
@@ -109,8 +115,11 @@ impl ControllerFacts {
                 .text(env::ZCODE_BUILTIN_PROVIDER_CONFIG_FILE)
                 .map(str::to_owned),
             credential_secret: env
-                .text(env::ZCODE_CREDENTIAL_SECRET)
+                .raw(env::ZCODE_CREDENTIAL_SECRET)
                 .map(RedactedString::new),
+            credential_secret_file: env
+                .raw(env::ZCODE_CREDENTIAL_SECRET_FILE)
+                .map(PathBuf::from),
             // 显式覆盖的名字（修复线 F42，config.md §2.5）：只读 `ZCODE_*`；端点不叫 `ZCODE_BASE_URL`（它是 Node 的 ZCode 服务
             // 地址）。
             explicit: models::Override {
@@ -154,6 +163,8 @@ pub(crate) struct TestHooks {
     pub(crate) assumed_base_url: Option<String>,
     /// 机器清单里的机器经 SSH 时的配置文件、产物与执行器的假注册表。
     pub(crate) machine_ssh: MachineSsh,
+    /// 系统凭据库换成这个文件里的假凭据库（`_ZCODE_ASSUME_KEYRING_FILE`，platform.md §13.8）。
+    pub(crate) keyring_file: Option<PathBuf>,
 }
 
 impl TestHooks {
@@ -164,11 +175,13 @@ impl TestHooks {
             ssh: crate::assemble::options::ssh_assumption(declarations, env),
             assumed_base_url: crate::assemble::options::assumed_base_url(declarations, env),
             machine_ssh: crate::assemble::options::machine_ssh(declarations, env),
+            keyring_file: crate::assemble::options::assumed_keyring_file(declarations, env),
         }
     }
 }
 
 /// controller 的全部启动事实。
+#[derive(Clone)]
 pub(crate) struct Facts {
     pub(crate) process: ProcessFacts,
     pub(crate) controller: ControllerFacts,

@@ -63,9 +63,8 @@ async fn plan_open_switches_to_plan_and_opens_the_plan_file() {
     let session = with_ui(model, setup, |mut ui| async move {
         // 没有会话：只切到 plan。
         ui.submit("/plan open");
-        // 切到 plan 时输入框上方是模式的一句（照 Puffin `mode_line`；以前是 `Enabled plan mode`）。
-        ui.wait_for("Plan mode: it reads and plans").await;
-        ui.wait_for("Plan mode").await;
+        // 切到 plan：状态栏写 `Plan · `（2026-11-12 起输入框上方不再说模式的一句，tui-display.md §4.3）。
+        ui.wait_for("Plan · ").await;
         ui.submit("hello");
         ui.wait("the reply", |s| idle(s, "ok")).await;
         // 已经在 plan，还没有计划。

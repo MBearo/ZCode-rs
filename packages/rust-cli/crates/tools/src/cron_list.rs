@@ -4,6 +4,7 @@
 //! 唤醒）；只有会话任务带 ` [session-only]`。
 
 use async_trait::async_trait;
+use rust_cli_kernel_api::classifier::ClassifierInput;
 use rust_cli_kernel_api::permission::PermissionDecision;
 use rust_cli_kernel_api::tool::{
     PromptContext, Tool, ToolError, ToolOutput, ToolProgress, ToolUseContext,
@@ -31,6 +32,11 @@ struct Row {
 
 #[async_trait]
 impl Tool for CronListTool {
+    fn classifier_input(&self, _input: &Value) -> ClassifierInput {
+        // 没有要判的内容（同对照实现的缺省，auto-classifier.md §15.3）
+        ClassifierInput::Skip
+    }
+
     fn name(&self) -> &str {
         LIST
     }

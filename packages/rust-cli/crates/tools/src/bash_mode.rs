@@ -18,7 +18,9 @@ pub(crate) async fn run(
     match bash.run_typed(command, context, progress).await {
         // 成功：stdout 是 Bash 结果的文字（按 `stderr: ''` 映射），stderr 为空
         // （合流的输出都在 stdout 里）。
-        Ok(Ran::Text(text)) => BashRun::Completed {
+        // bash 模式不转后台（`run_typed` 不许超时转后台）；被用户的转后台键转走时同样只给说明文字。
+        // 只给界面的输出头部不用：bash 模式的结果是给模型的文字（`<persisted-output>` 原样留给模型与界面解析）。
+        Ok(Ran::Text(text, _) | Ran::Launched(text, _)) => BashRun::Completed {
             stdout: if text.starts_with(PERSISTED) {
                 text
             } else {

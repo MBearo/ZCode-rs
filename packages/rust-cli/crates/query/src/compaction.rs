@@ -3,8 +3,9 @@
 //! 把边界、摘要与附件在一个事务里提交，并放进本次运行的历史。
 
 use async_trait::async_trait;
-use rust_cli_kernel_api::compaction::{CompactProgress, prompt_too_long_gap};
+use rust_cli_kernel_api::compaction::{CompactMeter, CompactProgress, prompt_too_long_gap};
 use rust_cli_kernel_api::message::{CompactTrigger, Message};
+use rust_cli_kernel_api::metering::{Metered, ModelCall};
 use rust_cli_kernel_api::model::{ModelSelection, QuerySource};
 use rust_cli_kernel_api::orchestration::{
     AutoCompactOutcome, CompactRequest, CompactResult, CompactTracking, Compactor, QueryError,
@@ -14,8 +15,19 @@ use rust_cli_kernel_api::orchestration::{
 use crate::RunScope;
 use crate::recovery::quiet;
 
-/// 压缩器的进度转给本次运行的输出端（compact.md §4.1）。
+/// 压缩器的进度与摘要请求的计量转给本次运行的输出端（compact.md §4.1；usage.md §2.1.2）。
 struct Progress<'a>(&'a RunScope);
+
+#[async_trait]
+impl CompactMeter for Progress<'_> {
+    /// 同主循环没有消息的请求：经输出端单独一批提交，锚点是当前轮（会话 actor 或子代理的 sink 给）。写不进去只记日志，压缩照常
+    /// （Node 同：观测失败不改变业务语义；标题的计量同一做法）。
+    async fn metered(&self, call: ModelCall) {
+        if let Err(reason) = self.0.sink.commit_metered(None, Metered::Model(call)).await {
+            tracing::warn!(%reason, "the compaction usage was not stored");
+        }
+    }
+}
 
 #[async_trait]
 impl CompactProgress for Progress<'_> {
@@ -35,7 +47,8 @@ pub(crate) struct Compaction {
     reactive_tried: bool,
 }
 
-fn request(
+/// 压缩请求。会话钉住的输入取这一刻的视图（压缩完才重钉，摘要请求的 system 与主线程逐字相同，context.md §15.3）。
+async fn request(
     scope: &RunScope,
     history: &[Message],
     selection: &ModelSelection,
@@ -50,7 +63,12 @@ fn request(
         messages: history.to_vec(),
         mode: Some(scope.mode),
         agent: scope.agent.clone(),
+        // 修 bug（21-request-auth.md §14）：以前子代理里的压缩不带顶层会话，摘要请求与压缩的 hook 经宿主取凭据时找不到会话
+        root: scope.nested_root(),
         initial_token_gap: None,
+        additional_directories: scope.additional_directories.clone(),
+        preferences: scope.preferences,
+        prompt: scope.view().await.prompt,
     }
 }
 
@@ -96,7 +114,7 @@ impl Compaction {
         if !quiet(source) && compactor.should_auto_compact(history, selection) {
             let outcome = compactor
                 .auto_compact_with(
-                    request(scope, history, selection, CompactTrigger::Auto),
+                    request(scope, history, selection, CompactTrigger::Auto).await,
                     &mut self.tracking,
                     scope.abort.token().clone(),
                     &Progress(scope),
@@ -148,12 +166,13 @@ impl Compaction {
         scope.sink.compact_started(CompactTrigger::Reactive).await;
         // 缺陷修复（L25）：原来不带触发它的错误给出的 token 差，压缩核心第一次就转全部摘要时
         // 把整段对话发出去；应从错误取差，作为压缩的初始差，据此裁掉开头。
-        let mut compact = request(scope, history, selection, CompactTrigger::Reactive);
+        let mut compact = request(scope, history, selection, CompactTrigger::Reactive).await;
         compact.initial_token_gap = prompt_too_long_gap(error);
+        // 摘要请求的计量经本次运行的输出端写进用量表（usage.md §2.1.2）。开始已经在上面说过，不经进度端口。
         let compacted = scope
             .parts
             .compactor
-            .compact(compact, scope.abort.token().clone())
+            .compact_metered(compact, scope.abort.token().clone(), &Progress(scope))
             .await;
         match compacted {
             Ok(result) => {

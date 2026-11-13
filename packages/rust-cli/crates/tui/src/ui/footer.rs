@@ -111,7 +111,7 @@ pub fn slot(app: &App) -> Slot {
         return keys(&[("^C", copy_word(app.lang)), ("esc", clear_word(app.lang))]);
     }
     // 2. 刚发生的事（旧界面的临时提示）到时之前替换整个槽：按键提示经组件画，其余是一句说明（fg2，Puffin「刚发生的事」）。
-    if let Some(notice) = app.live_notice() {
+    if let Some(notice) = app.live_notice(std::time::Instant::now()) {
         return if notice.keyed {
             Slot::keyed(super::key_hint::spans(&notice.text, ink))
         } else {
@@ -260,8 +260,12 @@ fn cockpit_hint(app: &App) -> Vec<Span> {
     ]
 }
 
-/// 一对的槽加上驾驶舱的提示：`after` 为真时提示在后（`esc stop  ← …`），否则在前（`← …  ? keys`）。
+/// 一对的槽加上驾驶舱的提示：`after` 为真时提示在后（`esc stop  ← …`），否则在前（`← …  ? keys`）。设置关掉了 ← 打开
+/// 任务列表时不加（tui-cockpit.md §3.6）：这个键不做这件事了。
 fn with_hint(app: &App, slot: Slot, after: bool) -> Slot {
+    if !app.cockpit_left_arrow {
+        return slot;
+    }
     let hint = cockpit_hint(app);
     let gap = Span::new("  ", Style::DEFAULT);
     let spans = if after {
@@ -286,11 +290,13 @@ fn word(lang: Lang, en: &'static str, zh: &'static str) -> &'static str {
 }
 
 fn keys_word(lang: Lang) -> &'static str {
-    word(lang, "keys", "按键")
+    // 中文“快捷键”（用户要求 2026-11-12；以前是“按键”）。
+    word(lang, "keys", "快捷键")
 }
 
 fn cockpit_word(lang: Lang) -> &'static str {
-    word(lang, "agent cockpit", "代理驾驶舱")
+    // 中文“任务列表”（用户要求 2026-11-12：“代理驾驶舱不好，不如叫任务列表”）。
+    word(lang, "agent cockpit", "任务列表")
 }
 
 fn stop_word(lang: Lang) -> &'static str {
@@ -383,7 +389,8 @@ pub fn slot_targets(app: &App, line: &StyledLine) -> Vec<(usize, usize, Target)>
         .iter()
         .map(|span| span.text.as_ref())
         .collect();
-    if let Some(at) = plain.rfind(&text) {
+    // 关掉了 ← 打开任务列表时槽里没有提示，也就没有这个点击处（tui-cockpit.md §3.6）。
+    if let Some(at) = plain.rfind(&text).filter(|_| app.cockpit_left_arrow) {
         out.push((
             string_width(&plain[..at]),
             string_width(&text),
@@ -403,52 +410,36 @@ fn context_span(app: &App) -> Option<Span> {
     Some(Span::new(text, style))
 }
 
-/// 状态栏左边与右边的部分。`bash`：shell 模式（Puffin「Shell 命令（!）」的状态栏：`Shell` 与文件夹，没有模型与 `⇧⇥`）。
+/// 状态栏左边与右边的部分（tui-display.md §2.6）。`bash`：shell 模式（Puffin「Shell 命令（!）」的状态栏：只有 `Shell`，
+/// 没有模型、`⇧⇥` 与机器）。2026-11-12 起不写项目路径，模型与档位在右端。
 fn parts(app: &App, bash: bool) -> (Vec<Part>, Vec<Part>) {
     let theme = &app.ink.theme;
     let shown = app.shown();
-    let cwd = app.workspace_label();
-    // 就绪的远端机器（Puffin `machines_where`）：第一台，不止一台时 ` +N`。
-    let ready: Vec<&str> = app
-        .machines
-        .iter()
-        .filter(|row| row.status == crate::machines::MachineStatus::Ready)
-        .map(|row| row.name.as_str())
-        .collect();
-    let machines = rust_cli_tui_kit::app::widgets::machine_rows::where_(&ready);
+    let motion = &app.status_motion;
     let mut left = Vec::new();
     if bash {
-        // Puffin 的 shell 模式：`Shell` 与文件夹（kit `shell_left`），没有模型、`⇧⇥` 与机器。
-        left.extend(status_bar::shell_left(
-            theme,
-            app.bottom_motion.shell_age(),
-            &cwd,
-        ));
+        left.extend(status_bar::shell_left(theme, app.bottom_motion.shell_age()));
     } else {
-        // 查看子代理时 shift+tab 不生效（F112）：不写 `⇧⇥`。
-        let words = mode_words(app.lang, shown.mode(), shown.plan(), theme);
-        let motion = &app.status_motion;
-        left.extend(status_bar::mode_parts(
-            theme,
-            words,
-            motion.mode_age(),
-            app.viewing.is_none(),
-        ));
+        // 权限模式与 plan 总是主会话的（tui-panels.md §1.7）。修改原因（用户决定 2026-11-12）：
+        // 以前查看子代理时写它派生那一刻落库的模式、不写 `⇧⇥`；子代理其实跟随主会话此刻
+        // 的模式（agents.md §4.1.3），那样写会和它实际用的不一样。查看时 ⇧⇥ 也切换主会话的模式（agents.rs 的 viewing_key）。
+        let words = mode_words(app.lang, app.view.mode(), app.view.plan(), theme);
+        left.extend(status_bar::mode_parts(theme, words, motion.mode_age()));
         // 目标的记号跟着模式（Puffin 状态栏，cards.rs 的会话目标）。
         left.extend(status_bar::goal_parts(
             theme,
             app.goal_status_parts(),
             motion.goal_age(),
         ));
-        let selection = shown.selection();
-        let model = (!selection.model.is_empty()).then(|| {
-            (
-                selection.model.as_str(),
-                selection.reasoning.as_deref().unwrap_or(""),
-                motion.label_age(),
-            )
-        });
-        left.extend(status_bar::rest(theme, model, &cwd, machines.as_deref()));
+        // 就绪的远端机器（Puffin `machines_where`）：第一台，不止一台时 ` +N`。
+        let ready: Vec<&str> = app
+            .machines
+            .iter()
+            .filter(|row| row.status == crate::machines::MachineStatus::Ready)
+            .map(|row| row.name.as_str())
+            .collect();
+        let machines = rust_cli_tui_kit::app::widgets::machine_rows::where_(&ready);
+        left.extend(status_bar::machine_parts(theme, machines.as_deref()));
     }
     let context = shown.context_usage().map(|usage| Window {
         used: usage.used_tokens,
@@ -465,53 +456,65 @@ fn parts(app: &App, bash: bool) -> (Vec<Part>, Vec<Part>) {
         }
         .spans(theme, 0, false)
     } else {
-        app.status_motion.speed_spans(theme)
+        motion.speed_spans(theme)
     };
-    let mut group = Vec::new();
-    group.extend(status_bar::group(
-        theme,
-        context,
-        app.status_motion.context_age(),
+    let (cache_word, context_word) = status_bar::figure_words(app.lang);
+    // 缓存命中率：runner 查的请求统计（存储是唯一来源，footer_stats.rs）；查看子代理时是它的子会话的（F112）。
+    let figures = status_bar::Figures {
         speed,
-    ));
+        cache: app.snapshots.request_stats.stats().cache_hit_rate(),
+        context: context.as_ref(),
+        context_age: motion.context_age(),
+        cache_word,
+        context_word,
+    };
+    let mut group = status_bar::figures(theme, &figures);
     if let Some(span) = context_span(app) {
         group.push(Part {
             right: true,
             ..Part::new("notice", vec![span], 80)
         });
     }
+    let selection = shown.selection();
+    if !bash && !selection.model.is_empty() {
+        group.extend(status_bar::model_parts(
+            theme,
+            &selection.model,
+            selection.reasoning.as_deref().unwrap_or(""),
+            motion.label_age(),
+        ));
+    }
     (left, group)
 }
 
-/// 设置页开着时的状态栏（Puffin `status_line` 的设置分支）：左边照旧，右边只有这一页的键（`keys`），没有数字的那组。
-pub fn settings_status(app: &App, width: usize, height: usize, keys: Vec<Span>) -> Vec<StyledLine> {
+/// 第 1 行右边写键或说明时（页的键、设置页的键、放不下输入行的槽的说明句、搜索模式的键）那一组的部分名与名次。键按对拆开，
+/// 窄时从前面一对一对地走，最后一对（esc）是这个名次、最后走（tui-kit.md §4.0「页的键」，用户决定 2026-11-12；以前整组
+/// 一个部分，窄时一起走，连怎么回去都看不到）。
+const NOTE: &str = "note";
+const NOTE_RANK: i32 = 95;
+
+/// 状态栏的行数（tui-display.md §2.6）：第 1 行是模式与数字，第 2 行是目录、分支与标题，一直两行，高度不跳。
+pub const STATUS_ROWS: usize = 2;
+
+/// 设置页开着时的状态栏（Puffin `status_line` 的设置分支）：第 1 行左边照旧，右边只有这一页的键（`keys`），没有右边的那一组；
+/// 第 2 行照旧。
+pub fn settings_status(app: &App, width: usize, keys: Vec<Span>) -> Vec<StyledLine> {
     let (left, _) = parts(app, false);
-    let note = vec![Part {
-        right: true,
-        ..Part::new("note", keys, 95)
-    }];
-    status_bar::lines(&app.ink.theme, &left, &[], &note, width, height)
+    let note = status_bar::key_parts(NOTE, keys, NOTE_RANK);
+    let mut lines = status_bar::lines(&app.ink.theme, &left, &[], &note, width);
+    lines.push(super::status_place::row(app, width));
+    lines
 }
 
-/// 状态栏（一或两行）。以前右边最前是后台命令的 pill（可点），2026-10-31 起并进任务行（tui-tasks.md §4）。`note` 是放不下输入行的说明句或搜索模式的键，占第 1 行的右端；`height` 是终端的
-/// 行数（少于 20 行时总是一行）。
-pub fn status(
-    app: &App,
-    width: usize,
-    height: usize,
-    note: Vec<Span>,
-    bash: bool,
-) -> Vec<StyledLine> {
+/// 状态栏（两行，tui-display.md §2.6）。以前右边最前是后台命令的 pill（可点），2026-10-31 起并进任务行（tui-tasks.md §4）。
+/// `note` 是放不下输入行的说明句或搜索模式的键：有它时它占第 1 行的右边，右边的那一组不写。第 2 行是目录、分支、改动与
+/// 标题（`status_place.rs`）。
+pub fn status(app: &App, width: usize, note: Vec<Span>, bash: bool) -> Vec<StyledLine> {
     let (left, group) = parts(app, bash);
-    let note: Vec<Part> = if note.is_empty() {
-        Vec::new()
-    } else {
-        vec![Part {
-            right: true,
-            ..Part::new("note", note, 95)
-        }]
-    };
-    status_bar::lines(&app.ink.theme, &left, &group, &note, width, height)
+    let note = status_bar::key_parts(NOTE, note, NOTE_RANK);
+    let mut lines = status_bar::lines(&app.ink.theme, &left, &group, &note, width);
+    lines.push(super::status_place::row(app, width));
+    lines
 }
 
 /// `?` 按键表的列（docs/puffin-tui.md §4.2「按键表（?）」，kit `key_hints::columns` 的三列与标题）：Writing、Typed first 与
@@ -531,7 +534,9 @@ pub fn sheet_columns(lang: Lang, send_now: &str) -> Vec<Vec<Group>> {
                 entry(paste, pick("paste an image", "粘贴图片")),
                 entry("↑ ↓", pick("earlier messages", "之前的消息")),
                 entry("^R", pick("search them", "搜索它们")),
-                entry("^W", pick("cut a word", "剪掉一个词")),
+                // ctrl+⌫ 与 ^W 同样剪掉前一个词（tui-input.md §5，用户决定 2026-11-07 写进表里）；^W 在前：每个终端都分得出
+                // 它，ctrl+⌫ 要终端支持 kitty 键盘协议。
+                entry("^W ^⌫", pick("cut a word", "剪掉一个词")),
                 entry("^K", pick("cut to line end", "剪到行尾")),
                 entry("^Y", pick("put back", "放回")),
                 entry("^_", pick("undo", "撤销")),
@@ -592,8 +597,8 @@ pub fn sheet_columns(lang: Lang, send_now: &str) -> Vec<Vec<Group>> {
                     // ^T 是任务卡（Puffin 工作流卡的键）；↓ 打开同一张卡，条件也相同（输入框为空），写在同一行，表不多一行
                     // （tui-tasks.md §3.1、§3.3）。
                     entry("^T ↓", pick("tasks", "任务")),
-                    entry("←", pick("agent cockpit", "代理驾驶舱")),
-                    entry("^N", pick("back to the end", "回到末尾")),
+                    entry(COCKPIT_KEY, pick("agent cockpit", "任务列表")),
+                    entry("esc", pick("back to the end", "回到末尾")),
                     entry("^Q", pick("quit", "退出")),
                 ],
             ),
@@ -626,12 +631,18 @@ pub fn sheet_columns(lang: Lang, send_now: &str) -> Vec<Vec<Group>> {
 /// `?` 按键表（docs/puffin-tui.md §4.2「按键表（?）」）：输入框的板上、输入行之上，每列 28 格、从第 3 列起，键画成键帽（line
 /// 底、fg2），说明 fg3；没有标题行与边框。
 pub fn sheet(app: &App, width: usize) -> Vec<Element> {
-    key_hints::sheet_of(
-        &app.ink.theme,
-        &sheet_columns(app.lang, app.send_now_key()),
-        width,
-    )
+    let mut columns = sheet_columns(app.lang, app.send_now_key());
+    // 关掉了 ← 打开任务列表（tui-cockpit.md §3.6）：表里不写这个键。
+    if !app.cockpit_left_arrow {
+        for group in columns.iter_mut().flatten() {
+            group.entries.retain(|entry| entry.key != COCKPIT_KEY);
+        }
+    }
+    key_hints::sheet_of(&app.ink.theme, &columns, width)
 }
+
+/// 打开任务列表的键（按键表里那一行的键帽）。
+const COCKPIT_KEY: &str = "←";
 
 /// 状态栏的排版（Puffin 的 `status_line` 与 `stats` 的移植）。
 #[path = "status_bar.rs"]

@@ -115,6 +115,38 @@ fn reasoning_text_and_calls_become_blocks() {
     );
 }
 
+/// 增量按 `item_id` 找输出项（model.md §10.3）：只给 `item_id`、没有 `output_index` 的增量照常进块（Node 用的 SDK 同样只看
+/// `item_id`）。以前这样的增量报 `Protocol`，交出边界之前走非流式回退，回合以错误结束。
+#[test]
+fn deltas_find_their_item_by_item_id() {
+    let events = decode(vec![
+        created(),
+        json!({"type": "response.output_item.added", "output_index": 0, "item": {"id": "rs_1", "type": "reasoning"}}),
+        json!({"type": "response.reasoning_summary_text.delta", "item_id": "rs_1", "summary_index": 0, "delta": "plan"}),
+        json!({"type": "response.output_item.done", "output_index": 0, "item": {"id": "rs_1", "type": "reasoning"}}),
+        json!({"type": "response.output_item.added", "output_index": 1, "item": {"id": "msg_1", "type": "message"}}),
+        json!({"type": "response.output_text.delta", "item_id": "msg_1", "delta": "part"}),
+        json!({"type": "response.output_item.done", "output_index": 1, "item": {"id": "msg_1", "type": "message"}}),
+        completed("incomplete", Some("max_output_tokens")),
+    ])
+    .unwrap();
+    assert!(events.contains(&ModelEvent::BlockDelta {
+        index: 0,
+        delta: BlockDelta::Thinking("plan".to_owned()),
+    }));
+    assert!(events.contains(&ModelEvent::BlockDelta {
+        index: 1,
+        delta: BlockDelta::Text("part".to_owned()),
+    }));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        ModelEvent::MessageDelta {
+            stop_reason: Some(StopReason::MaxTokens),
+            ..
+        }
+    )));
+}
+
 #[test]
 fn items_without_deltas_are_filled_from_the_done_event() {
     let events = decode(vec![
@@ -153,20 +185,27 @@ fn failures_and_violations_end_the_stream() {
     ]);
     assert!(matches!(error, Err(ModelError::RateLimited { .. })));
     let early = decode(vec![
-        json!({"type": "response.output_text.delta", "output_index": 0, "delta": "x"}),
+        json!({"type": "response.output_text.delta", "output_index": 0, "item_id": "msg_1", "delta": "x"}),
     ]);
     assert!(matches!(early, Err(ModelError::Protocol { .. })));
     let unknown = decode(vec![
         created(),
-        json!({"type": "response.output_text.delta", "output_index": 4, "delta": "x"}),
+        json!({"type": "response.output_text.delta", "output_index": 4, "item_id": "msg_4", "delta": "x"}),
     ]);
     assert!(matches!(unknown, Err(ModelError::Protocol { .. })));
     let mismatch = decode(vec![
         created(),
         json!({"type": "response.output_item.added", "output_index": 0, "item": {"id": "rs", "type": "reasoning"}}),
-        json!({"type": "response.output_text.delta", "output_index": 0, "delta": "x"}),
+        json!({"type": "response.output_text.delta", "output_index": 0, "item_id": "rs", "delta": "x"}),
     ]);
     assert!(matches!(mismatch, Err(ModelError::Protocol { .. })));
+    // 增量没有 item_id：找不到是哪一项（官方端点与 Node 用的 SDK 都要这个字段）。
+    let anonymous = decode(vec![
+        created(),
+        json!({"type": "response.output_item.added", "output_index": 0, "item": {"id": "msg_1", "type": "message"}}),
+        json!({"type": "response.output_text.delta", "output_index": 0, "delta": "x"}),
+    ]);
+    assert!(matches!(anonymous, Err(ModelError::Protocol { .. })));
 }
 
 /// 每个 tool_use 块的名字与拼好的参数（InputJson 按块号拼接）；块结束之后再来的参数直接判失败。
@@ -318,20 +357,89 @@ fn the_complete_arguments_win_over_different_deltas() {
     assert_eq!(calls(&events), [("Bash".to_owned(), arguments.to_owned())]);
 }
 
+/// 一个 Bash 调用的 `added`（`arguments` 由参数给出）。
+fn bash_added(arguments: &str) -> Value {
+    json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "function_call",
+        "id": "fc_0", "call_id": "call_0", "name": "Bash", "arguments": arguments}})
+}
+
+fn arguments_delta(delta: &str) -> Value {
+    json!({"type": "response.function_call_arguments.delta", "output_index": 0, "item_id": "fc_0", "delta": delta})
+}
+
+fn input_json(text: &str) -> ModelEvent {
+    ModelEvent::BlockDelta {
+        index: 0,
+        delta: BlockDelta::InputJson(text.to_owned()),
+    }
+}
+
+/// 工作线 F147：参数增量收到就写成 InputJson，不等 `output_item.done`（`-p` 的 partial 消息逐段写 `input_json_delta`）。
+#[test]
+fn argument_deltas_are_written_as_they_arrive() {
+    let events = decode(vec![
+        created(),
+        bash_added(""),
+        arguments_delta(r#"{"command""#),
+        arguments_delta(""),
+        arguments_delta(r#": "ls"}"#),
+    ])
+    .unwrap();
+    assert_eq!(
+        events[1..],
+        [
+            ModelEvent::BlockStart {
+                index: 0,
+                block: ContentBlock::ToolUse {
+                    id: ToolUseId::new("call_0"),
+                    name: "Bash".to_owned(),
+                    input: Value::Object(Map::new()),
+                },
+            },
+            input_json(r#"{"command""#),
+            input_json(r#": "ls"}"#),
+        ]
+    );
+}
+
+#[test]
+fn arguments_in_the_added_item_are_written_at_once() {
+    let events = decode(vec![created(), bash_added(r#"{"command""#)]).unwrap();
+    assert_eq!(events[2..], [input_json(r#"{"command""#)]);
+}
+
+/// 完整参数不以写出的增量开头（不合规的网关把 JSON 重新序列化）：写出的收不回，保留增量，不再写。
+#[test]
+fn diverging_complete_arguments_keep_the_written_deltas() {
+    let streamed = r#"{"command": "ls"}"#;
+    let events = decode(turn(vec![vec![
+        bash_added(""),
+        arguments_delta(streamed),
+        json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "function_call",
+            "id": "fc_0", "call_id": "call_0", "name": "Bash", "arguments": r#"{"command":"ls"}"#, "status": "completed"}}),
+    ]]))
+    .unwrap();
+    assert_eq!(
+        events[2..4],
+        [input_json(streamed), ModelEvent::BlockStop { index: 0 }]
+    );
+    assert_eq!(calls(&events), [("Bash".to_owned(), streamed.to_owned())]);
+}
+
 #[test]
 fn deltas_are_used_when_the_done_event_has_no_arguments() {
     let events = decode(turn(vec![
         vec![
             json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "function_call",
                 "id": "fc_0", "call_id": "call_0", "name": "Read", "arguments": r#"{"file_path""#}}),
-            json!({"type": "response.function_call_arguments.delta", "output_index": 0, "delta": r#": "a.txt"}"#}),
+            json!({"type": "response.function_call_arguments.delta", "output_index": 0, "item_id": "fc_0", "delta": r#": "a.txt"}"#}),
             json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "function_call", "id": "fc_0"}}),
         ],
-        // 到 `response.completed` 还没有 done 的调用：同样用攒下的参数。
+        // 到 `response.completed` 还没有 done 的调用：同样用已经写出的增量。
         vec![
             json!({"type": "response.output_item.added", "output_index": 1, "item": {"type": "function_call",
                 "id": "fc_1", "call_id": "call_1", "name": "Glob", "arguments": ""}}),
-            json!({"type": "response.function_call_arguments.delta", "output_index": 1, "delta": r#"{"pattern": "*.md"}"#}),
+            json!({"type": "response.function_call_arguments.delta", "output_index": 1, "item_id": "fc_1", "delta": r#"{"pattern": "*.md"}"#}),
         ],
     ]))
     .unwrap();

@@ -25,6 +25,8 @@ tokio = { workspace = true, features = ["io-util", "macros"] }
 tokio-util.workspace = true
 
 [dev-dependencies]
+# 测试里包一层会话句柄（kernel-api testing 的 `HandleOverride`）。
+async-trait.workspace = true
 rust-cli-kernel-api = { workspace = true, features = ["testing"] }
 rust-cli-runtime.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }

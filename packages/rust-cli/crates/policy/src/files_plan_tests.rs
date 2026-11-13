@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::test_support::rules;
-use crate::{PolicyGate, PolicyOptions, texts};
+use crate::{PolicyGate, texts};
 
 const PLAN: &str = "/w/.zcode/plans/plan-s1.md";
 
@@ -24,6 +24,13 @@ struct Builtin(&'static str);
 
 #[async_trait]
 impl Tool for Builtin {
+    fn classifier_input(
+        &self,
+        _input: &serde_json::Value,
+    ) -> rust_cli_kernel_api::classifier::ClassifierInput {
+        rust_cli_kernel_api::classifier::ClassifierInput::Skip
+    }
+
     fn name(&self) -> &str {
         self.0
     }
@@ -131,15 +138,14 @@ async fn plan_mode_allows_writing_and_reading_this_sessions_plan_files() {
 
 #[tokio::test]
 async fn other_writes_stay_blocked_in_plan_mode() {
+    // plan 本身的询问在自动语义下也问人（C2，auto-classifier.md §16.2；以前交分类器、不可用时拒绝）
     let gate = PolicyGate::default();
     assert_eq!(
         decide(&gate, "Write", "/w/src/a.rs", PermissionMode::Plan).await,
-        PermissionDecision::Deny {
-            message: texts::CLASSIFIER_UNAVAILABLE.to_owned()
-        }
+        PermissionDecision::ask(texts::file_plan_mode("/w/src/a.rs"), Vec::new())
     );
-    // 别的会话（含子代理的子会话）的计划文件、旧的文件名都不放行：它们在 `.zcode` 下，按安全路径
-    // 询问（不经分类器）。
+    // 别的会话（含子代理的子会话）的计划文件、旧的文件名都不放行：它们在 `.zcode` 下，是安全路径的询问；自动语义下交分类器
+    // （C2 起，auto-classifier.md §16.2；以前问人）。这里的分类器是缺省的“判不了”。
     for path in [
         "/w/.zcode/plans/plan-s2.md",
         "/w/.zcode/plans/plan-sess_subagent_agent_a1.md",
@@ -149,17 +155,18 @@ async fn other_writes_stay_blocked_in_plan_mode() {
     ] {
         assert_eq!(
             decide(&gate, "Write", path, PermissionMode::Plan).await,
-            PermissionDecision::ask(texts::file_sensitive(path), Vec::new()),
+            PermissionDecision::Deny {
+                message: texts::CLASSIFIER_UNAVAILABLE.to_owned()
+            },
             "{path}"
         );
     }
 }
 
 #[tokio::test]
-async fn without_the_classifier_plan_mode_asks_with_the_plan_mode_text() {
-    let gate = PolicyGate::default().with_options(PolicyOptions {
-        auto_in_plan: false,
-    });
+async fn plan_mode_asks_with_the_plan_mode_text() {
+    // plan 本身的写入询问问人，不经分类器（C2 起；D6 时期是因为分类器还没有实现）
+    let gate = PolicyGate::default();
     let decision = decide(&gate, "Write", "/w/src/a.rs", PermissionMode::Plan).await;
     assert_eq!(
         decision,
@@ -172,11 +179,7 @@ async fn without_the_classifier_plan_mode_asks_with_the_plan_mode_text() {
 
 #[tokio::test]
 async fn edit_allow_rules_no_longer_override_plan_mode() {
-    let gate = PolicyGate::new(rules(&[(RuleBehavior::Allow, "Edit(src/**)")])).with_options(
-        PolicyOptions {
-            auto_in_plan: false,
-        },
-    );
+    let gate = PolicyGate::new(rules(&[(RuleBehavior::Allow, "Edit(src/**)")]));
     let path = "/w/src/a.rs";
     assert!(allowed(
         &decide(&gate, "Write", path, PermissionMode::Default).await
@@ -196,11 +199,7 @@ async fn deny_and_ask_rules_still_apply_to_the_plan_file() {
             message: texts::file_edit_denied(PLAN)
         }
     );
-    let asked = PolicyGate::new(rules(&[(RuleBehavior::Ask, "Edit(//w/.zcode/**)")])).with_options(
-        PolicyOptions {
-            auto_in_plan: false,
-        },
-    );
+    let asked = PolicyGate::new(rules(&[(RuleBehavior::Ask, "Edit(//w/.zcode/**)")]));
     assert_eq!(
         decide(&asked, "Write", PLAN, PermissionMode::Plan).await,
         PermissionDecision::ask(texts::file_write_request(PLAN), Vec::new())

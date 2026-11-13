@@ -1,6 +1,7 @@
 //! 取回排队的输入（`Command::Dequeue`，docs/specs/rust-cli/query.md §4.4）：还在队列里的出队、不再发出；
 //! 已经开了回合或并入了回合的拒绝；工具边界领取之后、结局交回之前取回的插话不并入。
 
+use rust_cli_kernel_api::admission::Refusal;
 use rust_cli_kernel_api::hooks::{HookEventName, HookOutcome};
 
 use super::*;
@@ -12,8 +13,9 @@ fn steer(id: &str, text: &str) -> CommandEnvelope {
         id: CommandId::new(id),
         command: Command::Submit {
             text: text.to_owned(),
-            attachments: Vec::new(),
+            extras: Default::default(),
             delivery: Delivery::Steer,
+            target: None,
         },
     }
 }
@@ -93,6 +95,7 @@ async fn an_input_that_already_went_out_cannot_be_taken_back() {
     assert_eq!(
         session.send(dequeue("c2", "c1")).await,
         Ack::Rejected {
+            refusal: Refusal::NotFound,
             reason: ALREADY_SENT.to_owned()
         }
     );
@@ -100,6 +103,7 @@ async fn an_input_that_already_went_out_cannot_be_taken_back() {
     assert_eq!(
         session.send(dequeue("c3", "nope")).await,
         Ack::Rejected {
+            refusal: Refusal::NotFound,
             reason: ALREADY_SENT.to_owned()
         }
     );

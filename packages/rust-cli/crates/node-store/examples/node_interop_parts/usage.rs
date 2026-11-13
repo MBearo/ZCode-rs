@@ -2,6 +2,10 @@
 //!
 //! - `usage-write <storage-dir>`：写一个会话：两次请求（第一次带一个工具调用）、一次工具调用、回合结束，以及一个
 //!   子代理子会话里的一次请求（没有消息）；输出会话 id 与写入时用的时刻和值；
+//! - `usage-compact <storage-dir>`：一轮里一次压缩摘要的请求与一次主请求，之后这一轮结束（SMALL-FIXES，usage.md §2.1.2）；输出会话 id、
+//!   写入时用的时刻与消息 id；
+//! - `usage-manual-compact <storage-dir>`：一轮结束之后一次手动 `/compact`：它的摘要请求与回合结束记在压缩回合上（工作线 HOOKS，
+//!   usage.md §2.1.3）；输出会话 id、写入时用的时刻、压缩回合与消息 id；
 //! - `usage-side <storage-dir>`：另一个会话里会话标题的旁路请求（没有消息，工作线 F71；F73 起按产品的写法：单独一批、锚在
 //!   首条输入、没有首字时间），之后这一轮结束；输出会话 id、写入时用的时刻与输入、请求的 id；
 //! - `metering <storage-dir> <session>`：`SessionStore::metering` 的结果；
@@ -133,18 +137,21 @@ pub(super) async fn write(dir: &str) -> Result<()> {
     // 子代理：子会话里一次没有消息的请求（计量单独一批）。
     let (_, child) = ids().subagent();
     store
-        .create(SessionMeta {
-            id: child.clone(),
-            kind: SessionKind::Subagent,
-            parent: Some(session.clone()),
-            workspace: WorkspaceRef {
-                environment: EnvironmentId::new(LOCAL_ENVIRONMENT),
-                root: EnvPath::new(WORKSPACE),
+        .create(
+            SessionMeta {
+                id: child.clone(),
+                kind: SessionKind::Subagent,
+                parent: Some(session.clone()),
+                workspace: WorkspaceRef {
+                    environment: EnvironmentId::new(LOCAL_ENVIRONMENT),
+                    root: EnvPath::new(WORKSPACE),
+                },
+                title: String::new(),
+                trace: TraceId::new(child.as_str()),
+                created_at_ms: now_ms(),
             },
-            title: String::new(),
-            trace: TraceId::new(child.as_str()),
-            created_at_ms: now_ms(),
-        })
+            crate::empty(),
+        )
         .await?;
     let (cu, ca) = (message_id(), message_id());
     let mut child_turn = None;
@@ -213,6 +220,116 @@ pub(super) async fn side(dir: &str) -> Result<()> {
         "session": session.as_str(),
         "base": base,
         "messages": {"user": user_id.as_str(), "title": title.as_str()},
+    }))
+}
+
+/// 压缩摘要的行（SMALL-FIXES，usage.md §2.1.2）：一轮里先是一次压缩摘要的请求（`compact`，没有消息、没有首字，按主循环的
+/// 写法单独一批、锚在这一轮的输入），再是一次带回复的主请求，之后这一轮结束：回合用量数这两次请求。
+pub(super) async fn compact(dir: &str) -> Result<()> {
+    let store = store(dir)?;
+    let base = now_ms() - 60_000;
+    let session = create(&store).await?;
+    let (user_id, summary, answer) = (message_id(), message_id(), message_id());
+    let mut turn = None;
+    store
+        .commit(
+            &session,
+            anchored(
+                &mut turn,
+                vec![user(&user_id, "Go on after the window filled")],
+            ),
+        )
+        .await?;
+    let call = Fact::ModelCalled {
+        call: ModelCall {
+            stop_reason: Some(StopReason::EndTurn),
+            usage: Some(usage()),
+            ..ModelCall::new(
+                summary.clone(),
+                QuerySource::Compact,
+                requested(),
+                base,
+                base + 400,
+                CallStatus::Completed,
+            )
+        },
+    };
+    store
+        .commit(&session, anchored(&mut turn, vec![call]))
+        .await?;
+    let facts = vec![
+        reply(&answer, vec![text("Done.")], StopReason::EndTurn),
+        model(
+            &answer,
+            QuerySource::MainThread,
+            (base + 500, base + 700, base + 900),
+            StopReason::EndTurn,
+        ),
+    ];
+    store.commit(&session, anchored(&mut turn, facts)).await?;
+    let ended = Fact::TurnEnded {
+        status: CallStatus::Completed,
+    };
+    store
+        .commit(&session, anchored(&mut turn, vec![ended]))
+        .await?;
+    print(&json!({
+        "session": session.as_str(),
+        "base": base,
+        "messages": {"user": user_id.as_str(), "summary": summary.as_str(), "answer": answer.as_str()},
+    }))
+}
+
+/// 手动 `/compact` 是自己的一轮（工作线 HOOKS，usage.md §2.1.3）：一轮（输入、结束）之后，压缩回合里一次摘要请求（`compact`，没有消息、
+/// 没有首字），再是压缩回合结束。之前那一轮不数它。
+pub(super) async fn manual_compact(dir: &str) -> Result<()> {
+    let store = store(dir)?;
+    let base = now_ms() - 60_000;
+    let session = create(&store).await?;
+    let (user_id, summary) = (message_id(), message_id());
+    // 压缩回合的 id 与会话 actor 起压缩时的一样由 `Ids::turn` 生成。
+    let compaction = ids().turn();
+    let mut turn = None;
+    store
+        .commit(&session, anchored(&mut turn, vec![user(&user_id, "Hello")]))
+        .await?;
+    let ended = Fact::TurnEnded {
+        status: CallStatus::Completed,
+    };
+    store
+        .commit(&session, anchored(&mut turn, vec![ended]))
+        .await?;
+    let call = Fact::CompactionCalled {
+        call: ModelCall {
+            stop_reason: Some(StopReason::EndTurn),
+            usage: Some(usage()),
+            ..ModelCall::new(
+                summary.clone(),
+                QuerySource::Compact,
+                requested(),
+                base,
+                base + 400,
+                CallStatus::Completed,
+            )
+        },
+        turn: compaction.clone(),
+    };
+    store
+        .commit(&session, anchored(&mut turn, vec![call]))
+        .await?;
+    let ended = Fact::CompactionEnded {
+        turn: compaction.clone(),
+        started_at_ms: base,
+        status: CallStatus::Completed,
+    };
+    store
+        .commit(&session, anchored(&mut turn, vec![ended]))
+        .await?;
+    print(&json!({
+        "session": session.as_str(),
+        "base": base,
+        "turn": compaction.as_str(),
+        "messages": {"user": user_id.as_str(), "summary": summary.as_str()},
     }))
 }
 

@@ -9,6 +9,8 @@
 //! 换上新的 LocalSettings 层；进程里所有会话共用一份权限上下文）。这里不做 IO：cwd、home 与命令
 //! 输出目录都从执行环境的端口取。Bash 解析与只读判定复制自 `apps/zcode-cli-rust/crates/{bash-parse,bash}`。
 
+mod auto;
+mod auto_rules;
 mod bash;
 mod bash_cd;
 mod bash_inline;
@@ -54,30 +56,19 @@ use serde_json::Value;
 
 // 对外只有判决链与几个纯函数（F125 的 T6）：tools 用 shell 分析（解析、只读判定、去包装）与询问的种子（F133）；询问文字
 // 与预批准域名是公开的模块（`texts`、`web_preapproved`）。
-pub use local_rules::LocalRulesSource;
+pub use local_rules::{LocalRulesSource, SessionRulesSource};
 pub use shell::parse::{Analysis, Invocation, analyze};
 pub use shell::readonly::is_read_only;
 pub use shell::strip::strip_safe_wrappers;
 pub use suggest_seed::ask_rule_seed;
 
+use crate::auto::Auto;
 use crate::chain::{Call, Outer};
 use crate::check::Inputs;
-use crate::classifier::{AutoClassifier, Unavailable};
+use crate::classifier::NoClassifier;
 use crate::paths::PathContext;
 use crate::rules::Rules;
-
-/// 判决链的开关。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PolicyOptions {
-    /// plan 模式按自动模式的语义走分类器（缺省开启）。
-    pub(crate) auto_in_plan: bool,
-}
-
-impl Default for PolicyOptions {
-    fn default() -> Self {
-        Self { auto_in_plan: true }
-    }
-}
+use rust_cli_kernel_api::classifier::{AutoClassifier, ClassifyRequest, UserRules};
 
 /// 通用权限判决链。
 ///
@@ -89,10 +80,12 @@ pub struct PolicyGate {
     /// Node 群协作会话（`permission.scope = session`）自己的规则集：判决时代替快照里的本机项目规则集
     /// （LocalSettings）。会话 actor 打开这种会话时由 runtime 放进来（修复线 F2）。
     scoped: Mutex<HashMap<SessionId, Vec<rust_cli_kernel_api::permission::SourcedRule>>>,
+    /// 自动语义下交判的分类器（docs/specs/rust-cli/auto-classifier.md §16）；没有注入时是“判不了”。
     classifier: Arc<dyn AutoClassifier>,
-    options: PolicyOptions,
     /// 本机项目规则集的来源（“总是允许”落库后读回，[`local_rules`]）；没有接上时不读回。
     local: Option<Arc<dyn LocalRulesSource>>,
+    /// 会话规则的现读来源（只在云端接上，[`local_rules`]）；接上时每次判决前读一次。
+    session_source: Option<Arc<dyn SessionRulesSource>>,
 }
 
 impl Default for PolicyGate {
@@ -106,25 +99,17 @@ impl PolicyGate {
         Self {
             rules: RwLock::new(Arc::new(rules)),
             scoped: Mutex::default(),
-            classifier: Arc::new(Unavailable),
-            options: PolicyOptions::default(),
+            classifier: Arc::new(NoClassifier),
             local: None,
+            session_source: None,
         }
     }
 
-    /// 换上分类器（自动模式，shell-permissions.md §4.7）。产品里还没有实现，缺省是 [`Unavailable`]；现在只有测试用。
-    #[cfg(test)]
+    /// 换上自动语义下交判的分类器（auto-classifier.md §16.9）：runtime 组装判决链时注入 classifier crate 的实现；没有注入时是
+    /// [`NoClassifier`]（“判不了”，拦下）。
     #[must_use]
-    pub(crate) fn with_classifier(mut self, classifier: Arc<dyn AutoClassifier>) -> Self {
+    pub fn with_classifier(mut self, classifier: Arc<dyn AutoClassifier>) -> Self {
         self.classifier = classifier;
-        self
-    }
-
-    /// 换上判决链的开关（plan 不走分类器的写法，shell-permissions.md §4.6）。产品里用缺省值；现在只有测试用。
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn with_options(mut self, options: PolicyOptions) -> Self {
-        self.options = options;
         self
     }
 
@@ -177,7 +162,7 @@ impl PolicyGate {
     /// 从执行环境取路径事实：cwd 取会话的 shell cwd（会话的当前目录，取不到时用工作区根；与文件工具的
     /// `env_shell::current_dir` 同一来源，tools-files.md §3.3），命令输出目录取同一份 shell 状态。一次判决取一次；
     /// “只批准这一次”随判决给出（`PermissionDecision::Ask.once`，工作线 F137），不再为它另取路径风格。
-    async fn path_context(&self, base: &PermissionRules, context: &ToolUseContext) -> PathContext {
+    async fn path_context(&self, context: &ToolUseContext) -> PathContext {
         let workspace = &context.workspace;
         let shell = context
             .machine
@@ -192,10 +177,12 @@ impl PolicyGate {
             .as_ref()
             .and_then(|facts| PlanFiles::in_workspace(facts, &workspace.root, &context.session));
         let mut roots = vec![workspace.root.as_str().to_owned()];
-        // 远端机器的允许范围只有它的工作目录：本机的附加目录不带过去（R3，暂定，remote-exec.md §20.8）。
+        // 远端机器的允许范围只有它的工作目录：本机的附加目录不带过去（R3，暂定，remote-exec.md §20.8）。附加目录是会话的
+        // 状态，随调用上下文来（session-dirs.md §3.3；以前是规则快照里入口给的一份，不随会话变）。
         if context.machine.is_primary() {
             roots.extend(
-                base.additional_directories
+                context
+                    .additional_directories
                     .iter()
                     .map(|dir| dir.as_str().to_owned()),
             );
@@ -232,12 +219,19 @@ impl ScopedGate for PolicyGate {
         context: &ToolUseContext,
         allowed: &[PermissionRule],
     ) -> PermissionDecision {
+        if let Some(denied) = self.refresh_session(&context.session).await {
+            return denied;
+        }
         let base = self.snapshot_for(&context.session);
+        // 模式可能自动时读一次会话（执行状态、主模型、拒绝计数），自动语义生效时危险的 allow 规则不生效（auto-classifier.md §16.2）。
+        let auto = Auto::read(context, &base.auto_mode).await;
         let rules = Rules {
             base: &base,
-            session: allowed,
+            layer: &context.session_rules,
+            allowed,
+            stripped: auto.stripped(&base.auto_mode),
         };
-        let paths = self.path_context(&base, context).await;
+        let paths = self.path_context(context).await;
         let root = context.workspace.root.as_str();
         let own = tool.check_permissions(input, context).await;
         let subject = tool.permission_subject(input);
@@ -253,24 +247,34 @@ impl ScopedGate for PolicyGate {
                 full_access: mode == PermissionMode::BypassPermissions,
             };
             let (check, updated) = chain::own(subject.as_ref(), own.clone(), &inputs);
+            let check = chain::plan_floor(tool, input, mode, check);
             chain::inner(name, check, updated, &inputs)
         };
         let result = evaluate(context.mode);
         let call = Call {
             tool: name,
-            input,
-            session: &context.session,
             mode: context.mode,
         };
+        let deny = rules.deny_texts();
+        let request = ClassifyRequest {
+            tool,
+            input,
+            context,
+            rules: UserRules {
+                auto_mode: &base.auto_mode.rules,
+                deny: &deny,
+            },
+        };
         let options = Outer {
-            auto_in_plan: self.options.auto_in_plan,
             avoid_prompts: base.avoid_prompts,
+            auto,
+            settings: &base.auto_mode,
         };
         chain::outer(
             &call,
             result,
             || evaluate(PermissionMode::AcceptEdits),
-            self.classifier.as_ref(),
+            (self.classifier.as_ref(), request),
             options,
         )
         .await
@@ -298,6 +302,10 @@ impl PermissionGate for PolicyGate {
         self.reload_local(workspace).await;
     }
 
+    async fn session_rules_committed(&self, session: &SessionId, workspace: &WorkspaceRef) {
+        self.reload_session(session, workspace).await;
+    }
+
     /// hook 放行或询问时仍然生效的检查（不可绕过的权限关卡，
     /// docs/specs/rust-cli/hooks.md §6）：按 bypassPermissions 跑内层判决链，仍然拒绝或询问的就是
     /// deny / ask 规则、工具检查的拒绝与规则 / 安全检查的询问（敏感文件也算）。
@@ -307,12 +315,17 @@ impl PermissionGate for PolicyGate {
         input: &Value,
         context: &ToolUseContext,
     ) -> Option<PermissionDecision> {
+        if let Some(denied) = self.refresh_session(&context.session).await {
+            return Some(denied);
+        }
         let base = self.snapshot_for(&context.session);
         let rules = Rules {
             base: &base,
-            session: &[],
+            layer: &context.session_rules,
+            allowed: &[],
+            stripped: None,
         };
-        let paths = self.path_context(&base, context).await;
+        let paths = self.path_context(context).await;
         // guarded 按 guarded 跑：hook 放行时危险命令仍然询问（Node user-once 不让 hook 替用户批准，修复线 F20）。
         let mode = match context.mode {
             PermissionMode::Guarded => PermissionMode::Guarded,

@@ -176,7 +176,7 @@ impl Guards {
                     return Outcome::Retry {
                         fate: Fate::Keep,
                         nudge: texts::OUTPUT_LIMIT_NUDGE,
-                        source: "max_output_tokens_recovery",
+                        source: rust_cli_kernel_api::message::OUTPUT_LIMIT_RESUME_SOURCE,
                     };
                 }
                 let message = if reason == StopReason::MaxTokens {

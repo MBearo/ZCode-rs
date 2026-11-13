@@ -33,6 +33,9 @@ fn started(app: &mut App) {
         KernelEvent::TurnStarted {
             turn: TurnId::new("turn_1"),
             command: None,
+            origin: rust_cli_kernel_api::session_api::TurnOrigin::Input,
+            started_at: 0,
+            works: Vec::new(),
         },
     );
 }
@@ -45,6 +48,11 @@ fn finished(app: &mut App, outcome: TurnOutcome, seen: bool) {
             turn: TurnId::new("turn_1"),
             outcome,
             usage: None,
+            time: rust_cli_kernel_api::session_api::TurnTime {
+                ended_at: 0,
+                active_ms: 0,
+            },
+            files: Vec::new(),
         },
     );
     if seen {
@@ -62,6 +70,7 @@ fn bash() -> InteractionRequest {
         suggestions: Vec::new(),
         rule_seed: None,
         asked_by: None,
+        once: false,
     }
 }
 
@@ -179,6 +188,7 @@ fn the_root_follows_asks_turns_and_seen_outcomes() {
         &mut app,
         TurnOutcome::Failed {
             message: "quota exhausted\nretry later".into(),
+            cause: None,
         },
         true,
     );
@@ -196,6 +206,7 @@ fn asks_name_what_they_wait_for() {
         InteractionRequest::Question {
             tool_use: ToolUseId::new("tu1"),
             questions: json!([]),
+            asked_by: None,
         },
     );
     assert_eq!(
@@ -211,6 +222,7 @@ fn asks_name_what_they_wait_for() {
         InteractionRequest::PlanApproval {
             tool_use: ToolUseId::new("tu1"),
             plan: "1. do it".into(),
+            asked_by: None,
         },
     );
     assert_eq!(root(&plan).state, State::Blocked(Kind::Permission));
@@ -229,6 +241,7 @@ fn an_outcome_not_seen_is_idle() {
         &mut failed,
         TurnOutcome::Failed {
             message: "boom".into(),
+            cause: None,
         },
         true,
     );

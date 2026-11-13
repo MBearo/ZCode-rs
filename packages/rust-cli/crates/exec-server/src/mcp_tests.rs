@@ -53,6 +53,15 @@ impl FakeMcp {
         links[index].0 = mpsc::unbounded_channel().0;
     }
 
+    /// 传输说请求 `id` 的回复不会来了（流续不上，ext.md §3.10.6）。
+    fn lose(&self, index: usize, id: Value) {
+        let links = self.links.lock().unwrap();
+        let _ = links[index].0.send(McpTransportEvent::ReplyLost {
+            id,
+            reason: "MCP response stream ended before the reply".to_owned(),
+        });
+    }
+
     fn index(connection: &McpConnectionId) -> usize {
         connection
             .as_str()
@@ -251,6 +260,60 @@ async fn a_server_connects_takes_messages_and_streams_its_events() {
         }
     ));
     assert_eq!(event(&mut client).await.item, StreamItem::End);
+}
+
+/// v5r-mcp3（remote-exec.md §18.3、§22.4）：`reply_lost` 只送给 hello 里报告了 `mcp_reply_lost` 的客户端。旧客户端解不开
+/// 它（会断开整条连接），所以不送；它照常收到之后的消息。
+#[tokio::test]
+async fn a_lost_reply_reaches_only_clients_that_report_it() {
+    for (capabilities, knows) in [
+        (Capabilities::client(), true),
+        (Capabilities::ports(), false),
+    ] {
+        let fake = Arc::new(FakeMcp::default());
+        let server = mcp_server(fake.clone(), with_mcp()).await;
+        let (mut client, _task) = connect(&server);
+        let hello = Hello {
+            capabilities,
+            ..hello(1)
+        };
+        client.send(Kind::Hello, &hello, &Body::empty()).await;
+        client.frame().await.unwrap();
+        let connection = connected(&mut client).await;
+        let events = Request::McpEvents {
+            connection: connection.clone(),
+        };
+        client.request(2, events, &Body::empty()).await;
+        fake.lose(0, json!(5));
+        let send = Request::McpSend {
+            connection,
+            message: json!({"jsonrpc": "2.0", "id": 6, "method": "ping"}),
+        };
+        client.request(3, send, &Body::empty()).await;
+        let lost = StreamItem::Mcp {
+            event: McpEvent::ReplyLost {
+                id: json!(5),
+                reason: "MCP response stream ended before the reply".to_owned(),
+            },
+        };
+        let reply = StreamItem::Mcp {
+            event: McpEvent::Message {
+                message: json!({"jsonrpc": "2.0", "id": 6, "result": {"echo": "ping"}}),
+            },
+        };
+        let expected = if knows {
+            vec![lost, reply]
+        } else {
+            vec![reply]
+        };
+        let mut got = Vec::new();
+        for _ in &expected {
+            let item = event(&mut client).await;
+            got.push((item.seq, item.item));
+        }
+        let want: Vec<(u64, StreamItem)> = (1..).zip(expected).collect();
+        assert_eq!(got, want, "knows reply_lost: {knows}");
+    }
 }
 
 #[tokio::test]

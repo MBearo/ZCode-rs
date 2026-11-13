@@ -43,11 +43,48 @@ pub(crate) struct MessageFlags {
     pub(crate) per_turn: bool,
     /// 有块的 `cache_control` 带 `scope`。
     pub(crate) cache_scope: bool,
-    /// tool_result 里有 PDF 的 document 块（工作线 F64：兼容端点照 Node 发 `pdfs`）。
+    /// user 内容或 tool_result 里有 PDF 的 document 块（工作线 F64：兼容端点照 Node 发 `pdfs`）。
     pub(crate) pdf: bool,
 }
 
+/// 前缀的特性位（request-prefix.md §6：随已编码的前缀保存，拼前缀时与尾部的特性求或）。
+const SYSTEM: u32 = 1;
+const PER_TURN: u32 = 1 << 1;
+const CACHE_SCOPE: u32 = 1 << 2;
+const PDF_BIT: u32 = 1 << 3;
+
 impl MessageFlags {
+    /// 两段消息合起来的特性。
+    pub(crate) fn or(self, other: Self) -> Self {
+        Self {
+            system: self.system || other.system,
+            per_turn: self.per_turn || other.per_turn,
+            cache_scope: self.cache_scope || other.cache_scope,
+            pdf: self.pdf || other.pdf,
+        }
+    }
+
+    pub(crate) fn bits(self) -> u32 {
+        [
+            (self.system, SYSTEM),
+            (self.per_turn, PER_TURN),
+            (self.cache_scope, CACHE_SCOPE),
+            (self.pdf, PDF_BIT),
+        ]
+        .into_iter()
+        .filter(|(on, _)| *on)
+        .fold(0, |bits, (_, bit)| bits | bit)
+    }
+
+    pub(crate) fn from_bits(bits: u32) -> Self {
+        Self {
+            system: bits & SYSTEM != 0,
+            per_turn: bits & PER_TURN != 0,
+            cache_scope: bits & CACHE_SCOPE != 0,
+            pdf: bits & PDF_BIT != 0,
+        }
+    }
+
     pub(crate) fn of(messages: &[ApiMessage]) -> Self {
         Self {
             system: messages.iter().any(|m| m.role == ApiRole::System),
@@ -89,17 +126,22 @@ impl MessageFlags {
     }
 }
 
+fn pdf_source(source: &ImageSource) -> bool {
+    let (ImageSource::Base64 { media_type, .. } | ImageSource::Artifact { media_type, .. }) =
+        source;
+    media_type == PDF
+}
+
+/// user 内容或 tool_result 里有 PDF 的 document 块（用户附上的 PDF 在 user 内容里，session-lifecycle.md §10.41）。
 fn has_pdf(block: &ContentBlock) -> bool {
-    let ContentBlock::ToolResult { content, .. } = block else {
-        return false;
-    };
-    content.iter().any(|item| match item {
-        ToolResultContent::Document {
-            source:
-                ImageSource::Base64 { media_type, .. } | ImageSource::Artifact { media_type, .. },
-        } => media_type == PDF,
+    match block {
+        ContentBlock::Document { source, .. } => pdf_source(source),
+        ContentBlock::ToolResult { content, .. } => content.iter().any(|item| match item {
+            ToolResultContent::Document { source } => pdf_source(source),
+            _ => false,
+        }),
         _ => false,
-    })
+    }
 }
 
 fn is_pdf(item: &Value) -> bool {

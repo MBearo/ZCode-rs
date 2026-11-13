@@ -8,7 +8,9 @@
 //! 读取：有合法 layout 时按它重建块；否则 completed 读 `output`，error 读 `metadata.modelContent`
 //! （没有时读 `error`），与 Node `hydrateMessageHistoryFromSession` 相同。
 use rust_cli_base::proto::mime;
-use rust_cli_kernel_api::message::{ImageSource, ToolResultContent, tool_reference_text};
+use rust_cli_kernel_api::message::{
+    ImageSource, MediaOrigin, ToolResultContent, tool_reference_text,
+};
 use rust_cli_kernel_api::store::ArtifactRef;
 use serde_json::{Value, json};
 
@@ -29,26 +31,88 @@ fn placeholder(media_type: &str) -> String {
 
 /// 一张图片 → Node `FilePart`（键序同 Node）。内联图片的 url 是 data URL（Node 没有 artifact store
 /// 时的写法）；Artifact 引用的 url 是 `zcode-artifact://`，引用本身记在 `metadata.rustCli`。
-pub fn file_part(id: String, (session, message): (&str, &str), source: &ImageSource) -> Value {
+pub fn file_part(id: String, owner: (&str, &str), source: &ImageSource) -> Value {
+    part(id, owner, source, None)
+}
+
+/// 用户附上的媒体照 Node 的 file part 记下是哪个文件（docs/specs/rust-cli/node-store.md §4.4.2，session-lifecycle.md §10.47）：本机附上的
+/// 写 `filename`、`source`、`metadata.originalUrl`；上传的 PDF 写 `filename`；上传的图片不写（Node 的上传图片 part 没有文件名）。
+pub fn user_file_part(
+    id: String,
+    owner: (&str, &str),
+    source: &ImageSource,
+    origin: Option<&MediaOrigin>,
+    document: bool,
+) -> Value {
+    let shown = origin.map(|origin| Shown {
+        file_name: origin
+            .file_name
+            .as_deref()
+            .filter(|_| origin.path.is_some() || document),
+        path: origin.path.as_deref(),
+    });
+    part(id, owner, source, shown)
+}
+
+/// file part 里写的文件名与本机路径。
+struct Shown<'a> {
+    file_name: Option<&'a str>,
+    path: Option<&'a str>,
+}
+
+/// 键的位置同 Node（`message-persistence.ts`：mime、filename、url、source、metadata）。
+fn part(
+    id: String,
+    (session, message): (&str, &str),
+    source: &ImageSource,
+    shown: Option<Shown<'_>>,
+) -> Value {
+    let (file_name, path) = shown.map_or((None, None), |shown| (shown.file_name, shown.path));
     let mut out = json!({"id": id, "messageID": message, "sessionID": session, "type": "file"});
-    match source {
-        ImageSource::Base64 { media_type, data } => {
-            out["mime"] = media_type.as_str().into();
-            out["url"] = format!("data:{media_type};base64,{data}").into();
-            out["metadata"] = json!({"recoverability": "provider_ready", "storageKind": "inline"});
-        }
+    let (media_type, url, mut metadata) = match source {
+        ImageSource::Base64 { media_type, data } => (
+            media_type,
+            format!("data:{media_type};base64,{data}"),
+            json!({"recoverability": "provider_ready", "storageKind": "inline"}),
+        ),
         ImageSource::Artifact {
             media_type,
             artifact,
         } => {
             let uri = artifacts::uri(artifact);
-            out["mime"] = media_type.as_str().into();
-            out["url"] = uri.as_str().into();
-            out["metadata"] = json!({"artifactUri": uri, "storageKind": "artifact",
+            let metadata = json!({"artifactUri": uri, "storageKind": "artifact",
                 "sizeBytes": artifact.size, RUST_CLI: {"artifact": artifact}});
+            (media_type, uri, metadata)
         }
+    };
+    out["mime"] = media_type.as_str().into();
+    if let Some(name) = file_name {
+        out["filename"] = name.into();
     }
+    out["url"] = url.into();
+    if let Some(path) = path {
+        // Node `FilePartSource.text`：界面给的原文与它在 JS 里的长度（UTF-16 单元）
+        out["source"] = json!({"type": "file", "path": path,
+            "text": {"value": path, "start": 0, "end": path.encode_utf16().count()}});
+        metadata["originalUrl"] = path.into();
+    }
+    out["metadata"] = metadata;
     out
+}
+
+/// file part 记下的是哪个文件（[`user_file_part`] 的反面，Node 写的同样读）：`source.text.value` 是界面给的路径，`filename` 是文件名。
+pub fn origin_of(part: &Value) -> Option<MediaOrigin> {
+    let text = |value: &Value| {
+        value
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    };
+    let path = (part["source"]["type"] == "file")
+        .then(|| text(&part["source"]["text"]["value"]))
+        .flatten();
+    let file_name = text(&part["filename"]);
+    (path.is_some() || file_name.is_some()).then_some(MediaOrigin { file_name, path })
 }
 
 pub fn store(

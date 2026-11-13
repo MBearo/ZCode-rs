@@ -14,6 +14,7 @@ pub(crate) fn request(messages: Vec<ApiMessage>) -> ModelRequest {
         tools: Vec::new(),
         tool_choice: None,
         max_tokens: 32_000,
+        stop_sequences: Vec::new(),
         thinking: None,
         temperature: None,
         betas: Vec::new(),

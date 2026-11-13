@@ -7,11 +7,7 @@ use super::*;
 use crate::peers::PeerItem;
 
 fn input(command: &str, text: &str, delivery: Delivery) -> QueuedInput {
-    QueuedInput {
-        command: CommandId::new(command),
-        text: text.to_owned(),
-        delivery,
-    }
+    QueuedInput::new(CommandId::new(command), text.to_owned(), delivery)
 }
 
 fn event(text: &str) -> Waiting {
@@ -69,15 +65,31 @@ fn a_batch_takes_steered_inputs_first_then_later_ones_and_stops_at_a_notice() {
     inbox.push_input(input("s1", "steer one", Delivery::Steer), InputKind::Text);
     inbox.push_notice(event("n1"));
     inbox.push_input(input("q2", "later two", Delivery::Queue), InputKind::Text);
-    let first = inbox.take_batched().unwrap();
+    let first = inbox.take_batched(&TurnConfig::default()).unwrap();
     assert_eq!(first.input.command.as_str(), "s1");
     // 通道头是通知：不成批。
-    assert!(inbox.take_batched().is_none());
+    assert!(inbox.take_batched(&TurnConfig::default()).is_none());
     assert!(matches!(inbox.pop_lane_front(), Some(Item::Notice(_))));
     // 通道空了：later 输入按顺序。
-    assert_eq!(inbox.take_batched().unwrap().input.command.as_str(), "q1");
-    assert_eq!(inbox.take_batched().unwrap().input.command.as_str(), "q2");
-    assert!(inbox.take_batched().is_none());
+    assert_eq!(
+        inbox
+            .take_batched(&TurnConfig::default())
+            .unwrap()
+            .input
+            .command
+            .as_str(),
+        "q1"
+    );
+    assert_eq!(
+        inbox
+            .take_batched(&TurnConfig::default())
+            .unwrap()
+            .input
+            .command
+            .as_str(),
+        "q2"
+    );
+    assert!(inbox.take_batched(&TurnConfig::default()).is_none());
 }
 
 #[test]
@@ -89,9 +101,31 @@ fn a_batch_stops_at_slash_commands_mentions_and_bash() {
     ] {
         let mut inbox = Inbox::default();
         inbox.push_input(input("q1", text, Delivery::Queue), kind);
-        assert!(inbox.take_batched().is_none(), "{text}");
+        assert!(
+            inbox.take_batched(&TurnConfig::default()).is_none(),
+            "{text}"
+        );
         assert!(inbox.has_inputs());
     }
+}
+
+/// 带正文之外事实的输入不成批（session-lifecycle.md §10.14）：它自己开一轮。
+#[test]
+fn a_batch_stops_at_an_input_with_extras() {
+    let mut inbox = Inbox::default();
+    let mut with_file = input("q1", "see this", Delivery::Queue);
+    with_file
+        .extras
+        .files
+        .push(rust_cli_kernel_api::input_extras::AttachedFile {
+            path: "/Users/dev/a.md".to_owned(),
+            name: "a.md".to_owned(),
+            media_type: "text/markdown".to_owned(),
+            size: 1,
+        });
+    inbox.push_input(with_file, InputKind::Text);
+    assert!(inbox.take_batched(&TurnConfig::default()).is_none());
+    assert!(inbox.has_inputs());
 }
 
 #[test]
@@ -143,4 +177,72 @@ fn an_absorbed_notice_is_taken_by_its_attachment_id() {
         })
         .collect();
     assert_eq!(left, [keys[0]]);
+}
+
+/// 改正文之后，插话在工具边界跑过的 UserPromptSubmit 结果作废（session-lifecycle.md §10.21）：那是对旧正文的结论。
+#[test]
+fn editing_drops_the_screening_of_the_old_text() {
+    let mut inbox = Inbox::default();
+    inbox.push_input(input("s1", "old", Delivery::Steer), InputKind::Text);
+    inbox.hold(
+        &CommandId::new("s1"),
+        Some(Box::new(rust_cli_kernel_api::hooks::HookOutcome::default())),
+    );
+    inbox.edit(
+        &CommandId::new("s1"),
+        &rust_cli_kernel_api::session_api::QueuedEdit::text("new"),
+    );
+    let queued = inbox.remove_input(&CommandId::new("s1")).unwrap();
+    assert_eq!(queued.input.text, "new");
+    assert!(queued.screened().is_none());
+}
+
+/// 「完全访问」只换带执行配置的输入的模式（§10.25）；排队的压缩只带模型，不消费模式，不改（§10.30）。
+#[test]
+fn full_access_leaves_a_queued_compaction_alone() {
+    use rust_cli_kernel_api::input_extras::{InputExtras, TurnConfig};
+    use rust_cli_kernel_api::model::ModelSelection;
+    let mut inbox = Inbox::default();
+    let config = TurnConfig {
+        selection: Some(Box::new(ModelSelection::new(
+            "p".to_owned(),
+            "m".to_owned(),
+        ))),
+        ..TurnConfig::default()
+    };
+    let mut configured = input("q1", "q1", Delivery::Queue);
+    configured.extras = InputExtras {
+        config: TurnConfig {
+            mode: Some(PermissionMode::Default),
+            ..config.clone()
+        },
+        ..InputExtras::default()
+    };
+    inbox.push_input(configured, InputKind::Text);
+    inbox.push_compaction(CommandId::new("k1"), config.clone());
+    assert!(inbox.grant_mode(PermissionMode::BypassPermissions));
+    let queued = inbox.queued();
+    assert_eq!(
+        queued[0].extras.config.mode,
+        Some(PermissionMode::BypassPermissions)
+    );
+    assert_eq!(queued[1].extras.config, config);
+}
+
+/// 重排只动这一项在序列里的位置（session-lifecycle.md §10.21）；挪到最后排在全部项之后。
+#[test]
+fn moving_an_input_keeps_the_others_in_order() {
+    let mut inbox = Inbox::default();
+    for id in ["q1", "q2", "q3"] {
+        inbox.push_input(input(id, id, Delivery::Queue), InputKind::Text);
+    }
+    inbox.move_before(&CommandId::new("q3"), Some(&CommandId::new("q1")));
+    assert_eq!(commands(&inbox), ["q3", "q1", "q2"]);
+    inbox.move_before(&CommandId::new("q3"), None);
+    assert_eq!(commands(&inbox), ["q1", "q2", "q3"]);
+    // 前端看到的这一项是整项，没有位置（§10.30）：挪动别的项不改它
+    assert_eq!(
+        inbox.queued_input(&CommandId::new("q2")),
+        Some(&input("q2", "q2", Delivery::Queue))
+    );
 }

@@ -4,6 +4,7 @@
 //! 路径相对工作目录。默认配置下不暴露这个工具（tools-files.md §1.1）。
 
 use async_trait::async_trait;
+use rust_cli_kernel_api::classifier::ClassifierInput;
 use rust_cli_kernel_api::env::EnvPath;
 use rust_cli_kernel_api::env_files::{FileKind, GlobFiles, PathStyle};
 use rust_cli_kernel_api::machine_param::MachineParam;
@@ -123,6 +124,10 @@ fn truncation_note(shown: usize, total: usize) -> String {
 
 #[async_trait]
 impl Tool for GlobTool {
+    fn classifier_input(&self, input: &Value) -> ClassifierInput {
+        ClassifierInput::field(input, "pattern")
+    }
+
     fn name(&self) -> &str {
         NAME
     }

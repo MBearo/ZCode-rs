@@ -82,6 +82,7 @@ mod denied_tools {
                 search_tools: false,
                 task_tools: None,
                 limits: Default::default(),
+                additional_directories: Vec::new(),
             },
         );
         kernel.replace_permission_rules(denied(&["Bash", "Edit", "TaskStop"]));
@@ -95,6 +96,9 @@ mod denied_tools {
                 selection: selection(),
                 mode: PermissionMode::DontAsk,
                 plan: false,
+                persistence: rust_cli_kernel_api::session_api::Persistence::Immediate,
+                additional_directories: Vec::new(),
+                preferences: Default::default(),
             })
             .await
             .unwrap();
@@ -105,8 +109,9 @@ mod denied_tools {
                 id: CommandId::new("c1"),
                 command: Command::Submit {
                     text: "Run the scripted agent checks.".to_owned(),
-                    attachments: Vec::new(),
+                    extras: Default::default(),
                     delivery: Delivery::Queue,
+                    target: None,
                 },
             })
             .await;

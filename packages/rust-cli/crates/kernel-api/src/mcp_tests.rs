@@ -39,6 +39,10 @@ fn transport_types_round_trip() {
     round_trip(&McpTransportEvent::Message {
         message: json!({"jsonrpc": "2.0", "id": 0, "result": {}}),
     });
+    round_trip(&McpTransportEvent::ReplyLost {
+        id: json!(7),
+        reason: "MCP response stream could not be resumed: HTTP 409: ".to_owned(),
+    });
     round_trip(&McpTransportEvent::Closed {
         reason: Some("exited".to_owned()),
         session_expired: false,

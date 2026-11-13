@@ -21,11 +21,12 @@ fn frame(ui: &Ui) -> Shot {
     ui.frame()
 }
 
-/// 输入行（` › ` 与占位文字那一行）与板上面写描述的那一行（S2 的输入框，板的上沿在两者之间；tui-kit.md §4.3）。
+/// 输入行（` › ` 与占位文字那一行）与写描述的那一行：2026-11-12 起是状态栏第 2 行（板的下沿与状态栏第 1 行在两者之间，
+/// tui-display.md §2.6）；以前是板上面那一行。
 fn input_rows(screen: &str, placeholder: &str) -> (u16, u16) {
     let row = row_of(screen, placeholder)
         .unwrap_or_else(|| panic!("no input row with {placeholder}:\n{screen}"));
-    (row - 2, row)
+    (row + 3, row)
 }
 
 fn tall() -> Setup {

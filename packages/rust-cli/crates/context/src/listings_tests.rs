@@ -1,6 +1,6 @@
 use rust_cli_base::models::{DEEPSEEK_V4_PRO, GLM_5_3, HAIKU_3_5_DATED};
 use rust_cli_kernel_api::ids::MessageId;
-use rust_cli_kernel_api::listing::ListingEntry;
+use rust_cli_kernel_api::listing::{DynamicSkillDir, ListingEntry};
 use rust_cli_kernel_api::message::{AttachmentMessage, Message};
 use serde_json::Value;
 
@@ -189,4 +189,30 @@ fn connecting_servers_are_announced_only_with_tool_search_and_a_snapshot() {
         pending_servers(&request(DEEPSEEK_V4_PRO, &["ToolSearch"], Some(view))).unwrap(),
         ["alpha", "zeta"]
     );
+}
+
+#[test]
+fn dynamic_skill_dirs_are_announced_once_each() {
+    // ext.md §2.6.1：每个目录一条；宣布过的目录不再宣布；有尖括号的名字不列。
+    let dir = |path: &str, names: &[&str]| DynamicSkillDir {
+        dir: format!("/Users/dev/project/{path}"),
+        display: path.to_owned(),
+        names: names.iter().map(|name| (*name).to_owned()).collect(),
+    };
+    let current = [
+        dir("pkg/.zcode/skills", &["pkg:top", "nested"]),
+        dir("lib/.agents/skills", &["<bad>"]),
+    ];
+    let first = dynamic_skills(&[], &current);
+    assert_eq!(first.len(), 1);
+    assert_eq!(
+        first[0].0,
+        "New skills discovered in pkg/.zcode/skills, now available via the Skill tool:\n- pkg:top\n- nested"
+    );
+    assert_eq!(
+        first[0].1["skillDir"],
+        "/Users/dev/project/pkg/.zcode/skills"
+    );
+    let history = [recorded(DYNAMIC_SKILL, first[0].clone())];
+    assert!(dynamic_skills(&history, &current).is_empty());
 }

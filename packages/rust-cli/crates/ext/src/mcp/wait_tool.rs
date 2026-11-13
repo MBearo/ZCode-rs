@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::sync::Weak;
 
 use async_trait::async_trait;
+use rust_cli_kernel_api::classifier::ClassifierInput;
 use rust_cli_kernel_api::manage::McpServerState;
 use rust_cli_kernel_api::mcp_state::{McpConnections, McpServerView, McpView, normalize_name};
 use rust_cli_kernel_api::message::ToolResultContent;
@@ -17,19 +18,18 @@ use rust_cli_kernel_api::tool_names::WAIT_FOR_MCP_SERVERS;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use super::McpManager;
-
 /// 最多等多久（与 ToolSearch 共用，只定义在 kernel-api）。
 const WAIT_MS: u64 = rust_cli_kernel_api::mcp_state::MCP_WAIT_MS;
 /// 结果的字符上限。
 const MAX_RESULT_CHARS: usize = 10_000;
 
 pub(crate) struct WaitForMcpServers {
-    manager: Weak<McpManager>,
+    /// 这次运行看得到的连接（内核级的，有时加上顶层会话自己的，工作线 F145）。
+    manager: Weak<dyn McpConnections>,
 }
 
 impl WaitForMcpServers {
-    pub(crate) fn new(manager: Weak<McpManager>) -> Self {
+    pub(crate) fn new(manager: Weak<dyn McpConnections>) -> Self {
         Self { manager }
     }
 }
@@ -77,6 +77,8 @@ struct Outcome {
     connected: Vec<String>,
     failed: Vec<String>,
     pending: Vec<String>,
+    /// 要授权的（OAuth，ext.md §3.12.7）。
+    needs_auth: Vec<String>,
     disabled: Vec<String>,
     unknown: Vec<String>,
 }
@@ -92,6 +94,7 @@ impl Outcome {
                 McpServerState::Failed => &mut outcome.failed,
                 McpServerState::Pending => &mut outcome.pending,
                 McpServerState::Disabled => &mut outcome.disabled,
+                McpServerState::NeedsAuth => &mut outcome.needs_auth,
             };
             list.push(server.name.clone());
         }
@@ -107,6 +110,7 @@ impl Outcome {
     fn ready(&self) -> bool {
         self.failed.is_empty()
             && self.pending.is_empty()
+            && self.needs_auth.is_empty()
             && self.disabled.is_empty()
             && self.unknown.is_empty()
     }
@@ -127,6 +131,10 @@ impl Outcome {
                 "Still connecting (try again or proceed without)",
                 &self.pending,
             ),
+            line(
+                "Needs authentication (ask the user to run /mcp)",
+                &self.needs_auth,
+            ),
             line("Disabled (ask the user to enable via /mcp)", &self.disabled),
             line(
                 "Unknown (no MCP server with this name is configured)",
@@ -139,6 +147,11 @@ impl Outcome {
 
 #[async_trait]
 impl Tool for WaitForMcpServers {
+    fn classifier_input(&self, _input: &Value) -> ClassifierInput {
+        // 没有要判的内容（同对照实现的缺省，auto-classifier.md §15.3）
+        ClassifierInput::Skip
+    }
+
     fn name(&self) -> &str {
         WAIT_FOR_MCP_SERVERS
     }

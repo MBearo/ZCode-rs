@@ -60,6 +60,11 @@ pub(super) enum ProjectsDone {
     },
     /// 信任记录写完（失败只记日志，同启动时，workspace-trust.md §2.3）。
     Accepted,
+    /// 偏好写不成（`preferences.rs`）。
+    Unsaved {
+        pref: crate::ui::preferences::Pref,
+        reason: String,
+    },
 }
 
 impl Loop<'_> {
@@ -130,7 +135,7 @@ impl Loop<'_> {
             Request::GoTo(place) => self.cockpit_go_to(place),
             Request::Replies(ids) => self.cockpit_load_replies(ids),
             Request::Seen(id) => self.mark_seen(id),
-            Request::RememberGrouping(by_folder) => self.cockpit_remember(by_folder),
+            Request::RememberCockpit(pref) => self.cockpit_remember(pref),
         }
     }
 
@@ -333,6 +338,7 @@ impl Loop<'_> {
                 Some(prompt) => self.app.ask_trust(prompt, root, then),
             },
             ProjectsDone::Accepted => {}
+            ProjectsDone::Unsaved { pref, reason } => self.app.preference_unsaved(pref, &reason),
         }
     }
 

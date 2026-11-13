@@ -5,11 +5,12 @@
 
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
+use rust_cli_kernel_api::background::BackgroundChange;
 use rust_cli_kernel_api::env_shell::BackgroundStatus;
 use rust_cli_kernel_api::ids::{AgentId, SessionId};
 use rust_cli_kernel_api::manage::{BackgroundEntry, BackgroundKind};
 use rust_cli_kernel_api::panels::{SubagentEntry, SubagentStatus, TasksSnapshot};
-use rust_cli_kernel_api::session_api::{KernelError, SessionView};
+use rust_cli_kernel_api::session_api::{KernelError, Running, SessionView};
 
 use crate::Core;
 use crate::live::{AgentState, Live, LiveAgent};
@@ -22,7 +23,7 @@ fn status(agent: &LiveAgent) -> SubagentStatus {
         AgentState::Parked { .. } => SubagentStatus::Completed,
         AgentState::Finished(Ending::Completed) => SubagentStatus::Completed,
         AgentState::Finished(Ending::Failed) => SubagentStatus::Failed,
-        AgentState::Finished(Ending::Killed | Ending::KilledParked) => SubagentStatus::Killed,
+        AgentState::Finished(Ending::Killed(_) | Ending::KilledParked(_)) => SubagentStatus::Killed,
     }
 }
 
@@ -52,6 +53,9 @@ fn entry(agent: &LiveAgent, now: u64) -> SubagentEntry {
         parked: matches!(agent.state, AgentState::Parked { .. }),
         // 子代理的缺省机器（远端执行 R4，remote-exec.md §21.6）。
         machine: agent.machine.clone(),
+        tool_use: agent.tool_use.clone(),
+        started_at_ms: shown.started_ms,
+        ended_at_ms: shown.ended_ms,
     }
 }
 
@@ -72,6 +76,17 @@ pub(crate) fn background_entry(agent: &LiveAgent) -> BackgroundEntry {
             agent.description.clone(),
             BackgroundStatus::Running,
         )
+    }
+}
+
+/// 这个子代理作为一项后台工作开始（K-W1，docs/specs/rust-cli/session-lifecycle.md §10.28）：后台派生、停放转后台与续跑的
+/// 工具结果写它，同 `/tasks` 的一行（[`background_entry`]）。
+pub(crate) fn background_launch(agent: &LiveAgent) -> BackgroundChange {
+    BackgroundChange::Launched {
+        id: agent.agent.to_string(),
+        kind: BackgroundKind::Agent,
+        description: agent.description.clone(),
+        child: Some(agent.child.clone()),
     }
 }
 
@@ -99,7 +114,8 @@ pub(crate) fn changes(live: &Live) -> BoxStream<'static, ()> {
     .boxed()
 }
 
-/// 只读快照：子会话里已提交的消息；`running` 是它是否在跑。子代理不属于 `root` 时按找不到处理。
+/// 只读快照：子会话里已提交的消息；`running` 是它是否在跑（子循环不开内核的回合，只给 `Running::Subagent`，
+/// session-lifecycle.md §10.35）。子代理不属于 `root` 时按找不到处理。
 pub(crate) async fn view(
     core: &Core,
     root: &SessionId,
@@ -134,14 +150,16 @@ pub(crate) async fn view(
         .unwrap_or_default();
     Ok(SessionView {
         plan: execution.plan,
-        running: matches!(found.state, AgentState::Running { .. }),
+        running: matches!(found.state, AgentState::Running { .. }).then_some(Running::Subagent),
         context_usage,
         context_notice,
         // 最近一个完成的子代理请求的速度（F112；修前子代理的快照不带 footer 的统计，写死空）。
         output_speed: found.shown.speed,
         ..SessionView::new(
             loaded.meta, // 显示用的历史：压缩点之前只供显示的消息接上模型侧的历史（工作线 F102，compact.md §5.1）。
-            [loaded.earlier, loaded.messages].concat(),
+            // 缺陷修复（MEM-V5，performance.md §13）：以前 `concat` 把整份历史（带工具的全文）复制一份，打开长会话时与读出的那份同时在内存里；
+            // 两段都是这里拥有的，接上即可
+            loaded.earlier.into_iter().chain(loaded.messages).collect(),
             selection,
             execution.mode,
         )

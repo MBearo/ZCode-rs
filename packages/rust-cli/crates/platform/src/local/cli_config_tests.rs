@@ -155,27 +155,60 @@ async fn mcp_enabled_is_set_in_place_and_the_legacy_field_goes() {
         r#"{"mcp":{"servers":{"docs":{"command":"d","enable":false,"enabled":true,"x":1},"other":{"url":"u"}}},"ui":{}}"#,
     )
     .await;
-    write_mcp_enabled(&paths, "docs", false).await.unwrap();
+    write_mcp_enabled(&paths, McpTable::Config, "docs", false)
+        .await
+        .unwrap();
     assert_eq!(
         crate::test_support::read_text(&file).await.unwrap(),
         "{\n  \"mcp\": {\n    \"servers\": {\n      \"docs\": {\n        \"command\": \"d\",\n        \"enabled\": false,\n        \"x\": 1\n      },\n      \"other\": {\n        \"url\": \"u\"\n      }\n    }\n  },\n  \"ui\": {}\n}\n"
     );
-    write_mcp_enabled(&paths, "other", true).await.unwrap();
+    write_mcp_enabled(&paths, McpTable::Config, "other", true)
+        .await
+        .unwrap();
     assert!(
         crate::test_support::read_text(&file)
             .await
             .unwrap()
             .contains("\"url\": \"u\",\n        \"enabled\": true")
     );
-    let error = write_mcp_enabled(&paths, "nope", true).await.unwrap_err();
+    let error = write_mcp_enabled(&paths, McpTable::Config, "nope", true)
+        .await
+        .unwrap_err();
     assert!(
         matches!(error, ConfigWriteError::NoMcpServer(..)),
         "{error}"
     );
     assert!(matches!(
-        mcp_enabled_text(None, "/x", "docs", true),
+        mcp_enabled_text(None, "/x", McpTable::Config, "docs", true),
         Err(ConfigWriteError::NoMcpServer(..))
     ));
+}
+
+/// 用户级的 `~/.agents/mcp.json`（ext.md §3.1）：读它；`/mcp enable/disable` 写它的 `mcpServers.<名字>.enabled`，用户级配置不动。
+#[tokio::test]
+async fn the_user_agents_file_is_read_and_written_in_its_own_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = StoragePaths::resolve(&Default::default(), dir.path(), dir.path());
+    assert_eq!(read_user_agents_mcp(&paths).await, ConfigFile::Missing);
+    let file = dir.path().join(".agents/mcp.json");
+    write(&file, r#"{"mcpServers":{"probe":{"command":"p"}}}"#).await;
+    assert!(matches!(
+        read_user_agents_mcp(&paths).await,
+        ConfigFile::Loaded(object) if object.contains_key("mcpServers")
+    ));
+    let written = write_mcp_enabled(&paths, McpTable::Agents, "probe", false)
+        .await
+        .unwrap();
+    assert_eq!(written.as_path(), file.as_path());
+    assert_eq!(
+        crate::test_support::read_text(&file).await.unwrap(),
+        "{\n  \"mcpServers\": {\n    \"probe\": {\n      \"command\": \"p\",\n      \"enabled\": false\n    }\n  }\n}\n"
+    );
+    let user_config = dir.path().join(".zcode/cli/config.json");
+    assert_eq!(
+        rust_cli_fs::read_optional(&user_config).await.unwrap(),
+        None
+    );
 }
 
 /// 缺陷 R2-12：`ui.locale`、`ui.theme` 与 `/mcp enable/disable` 原来各自读改写、不加锁；TUI 里这些写回并发
@@ -205,7 +238,7 @@ async fn concurrent_writes_keep_each_other() {
         let enabled = round % 2 == 1;
         let (a, b, c) = tokio::join!(
             write_ui_theme(&paths, theme),
-            write_mcp_enabled(&paths, "a", enabled),
+            write_mcp_enabled(&paths, McpTable::Config, "a", enabled),
             write_ui_locale(&paths, locale),
         );
         a.unwrap();
@@ -270,4 +303,47 @@ async fn the_compact_threshold_is_set_and_removed() {
         compact_at_text(Some(b"[]"), "/x", Some(1)),
         Err(ConfigWriteError::NotObject(..))
     ));
+}
+
+/// 插件段的写回（plugin-store.md §4、§10）：持 `config.json.lock/` 读改写；没改不写；不是对象时不写。
+mod config_object {
+    use super::*;
+    use crate::test_support::read_text;
+
+    #[tokio::test]
+    async fn edits_write_only_when_changed_and_keep_other_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("work/.zcode/config.json");
+        let path = file.as_path();
+        // 文件不在：从空对象开始，父目录按需建。
+        update_config_object(path, |object| {
+            object.insert(
+                "plugins".into(),
+                serde_json::json!({"enabledPlugins": {"a@m": true}}),
+            );
+            true
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            read_text(&file).await.unwrap(),
+            "{\n  \"plugins\": {\n    \"enabledPlugins\": {\n      \"a@m\": true\n    }\n  }\n}\n"
+        );
+        write(&file, "{ \"ui\": {\"locale\": \"zh-CN\"} }").await;
+        update_config_object(path, |_| false).await.unwrap();
+        assert_eq!(
+            read_text(&file).await.unwrap(),
+            "{ \"ui\": {\"locale\": \"zh-CN\"} }"
+        );
+        write(&file, "[1]").await;
+        assert!(matches!(
+            update_config_object(path, |_| true).await,
+            Err(ConfigWriteError::NotObject(_))
+        ));
+        assert!(
+            read_text(&dir.path().join("work/.zcode/config.json.lock/x"))
+                .await
+                .is_none()
+        );
+    }
 }

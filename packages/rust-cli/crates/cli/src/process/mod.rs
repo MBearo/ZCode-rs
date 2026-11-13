@@ -38,10 +38,15 @@ pub(crate) enum Job {
     Executor(ExecutorCommand),
     /// `zcode app-server --stdio`（app-protocol.md §3.7）。
     AppServer(app_server::Parsed),
+    /// `zcode serve --listen …`（multi-tenant.md §4）：常驻进程，一条 WS 连接跑一轮。只在 `cloud` 特性下有。
+    #[cfg(feature = "cloud")]
+    Serve(crate::frontends::serve::Parsed),
     /// `zcode login` / `zcode logout`。
     Account(login::Command),
     /// `zcode hooks trust …`（config.md §4.3）。
     Trust(hooks_trust::TrustCommand),
+    /// `zcode plugin …`（plugin-store.md §13）。
+    Plugin(crate::plugin_admin::command::PluginCommand),
     /// `zcode update`（update.md §9，F48）。
     Update(update::Command),
     /// `zcode app [folder]`（cli-args.md §16）。
@@ -51,6 +56,11 @@ pub(crate) enum Job {
     /// `-p`（headless.md）。
     Print(Box<Invocation>),
 }
+
+/// 这个构建没有 `serve`（没开 `cloud` 特性）。
+#[cfg(not(feature = "cloud"))]
+const NO_SERVE: &str =
+    "error: this build does not include `serve`: build zcode-rs with the `cloud` feature";
 
 /// 运行时怎样收尾。
 enum Shutdown {
@@ -65,7 +75,7 @@ enum Shutdown {
 
 impl Job {
     /// 按参数选；用法错误、`--version` 与 `--help` 当场写完，返回退出码。分派的顺序：`executor`、`app-server`、
-    /// `login` / `logout`、`hooks trust`、`update`、`app`，其余是常规的命令行。
+    /// `login` / `logout`、`hooks trust`、`plugin`、`update`、`app`，其余是常规的命令行。
     pub(crate) fn parse(args: &[String]) -> Result<Self, ExitCode> {
         if let Some(parsed) = executor::parse(args) {
             return match parsed {
@@ -79,6 +89,18 @@ impl Job {
                 Err(usage) => Err(usage_error(&usage)),
             };
         }
+        #[cfg(feature = "cloud")]
+        if let Some(parsed) = crate::frontends::serve::parse(args) {
+            return match parsed {
+                Ok(parsed) => Ok(Self::Serve(parsed)),
+                Err(usage) => Err(usage_error(&usage)),
+            };
+        }
+        // 缺省构建不带 serve：照样认这个子命令（两种构建的命令行语法相同），说明原因后退出，不把它当成一句提示词。
+        #[cfg(not(feature = "cloud"))]
+        if args.first().is_some_and(|arg| arg == "serve") {
+            return Err(usage_error(NO_SERVE));
+        }
         // 登录与退出（Node：用法错误也是 `Error: …`、退出码 1）。
         if let Some(parsed) = login::parse(args) {
             return match parsed {
@@ -89,6 +111,16 @@ impl Job {
         if let Some(parsed) = hooks_trust::parse(args) {
             return match parsed {
                 Ok(command) => Ok(Self::Trust(command)),
+                Err(text) => {
+                    eprint_raw(&text);
+                    Err(ExitCode::FAILURE)
+                }
+            };
+        }
+        // `zcode plugin` / `plugins`（plugin-store.md §13）：用法错误原样写 stderr，退出码 1。
+        if let Some(parsed) = crate::plugin_admin::command::parse(args) {
+            return match parsed {
+                Ok(command) => Ok(Self::Plugin(command)),
                 Err(text) => {
                     eprint_raw(&text);
                     Err(ExitCode::FAILURE)
@@ -151,10 +183,13 @@ impl Job {
             | Self::AppServer(_)
             | Self::Account(_)
             | Self::Trust(_)
+            | Self::Plugin(_)
             | Self::Update(_)
             | Self::App(_)
             | Self::Tui(_)
             | Self::Print(_) => Shutdown::Wait,
+            #[cfg(feature = "cloud")]
+            Self::Serve(_) => Shutdown::Wait,
         }
     }
 
@@ -164,13 +199,12 @@ impl Job {
             // 执行器自己写失败（`zcode executor: …`），返回退出码。
             Self::Executor(command) => return crate::commands::executor_run::run(command).await,
             Self::AppServer(parsed) => app_server::run(parsed).await,
+            #[cfg(feature = "cloud")]
+            Self::Serve(parsed) => crate::frontends::serve::run(parsed).await,
             Self::Account(command) => crate::assemble::setup::account(command).await,
             Self::Trust(command) => crate::assemble::setup::trust(command).await,
-            Self::Update(command) => {
-                let env =
-                    rust_cli_base::secret::EnvSnapshot::from(crate::assemble::setup::process_env());
-                update::command(command, &env, &mut std::io::stdout()).await
-            }
+            Self::Plugin(command) => crate::assemble::setup::plugin(command).await,
+            Self::Update(command) => crate::assemble::setup::update(command).await,
             Self::App(command) => {
                 let env =
                     rust_cli_base::secret::EnvSnapshot::from(crate::assemble::setup::process_env());

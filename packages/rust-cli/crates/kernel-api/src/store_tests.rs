@@ -100,9 +100,7 @@ fn store_errors_become_kernel_errors() {
         KernelError::from(StoreError::NotFound {
             session: session.clone()
         }),
-        KernelError::NotFound {
-            session: session.clone()
-        }
+        KernelError::NotFound { session }
     );
     assert_eq!(
         KernelError::from(StoreError::Unsupported {
@@ -110,12 +108,6 @@ fn store_errors_become_kernel_errors() {
         }),
         KernelError::Unsupported {
             what: "fork".to_owned()
-        }
-    );
-    assert_eq!(
-        KernelError::from(StoreError::StaleOwner { session }),
-        KernelError::Failed {
-            message: "stale owner epoch for sess_1".to_owned()
         }
     );
     assert_eq!(

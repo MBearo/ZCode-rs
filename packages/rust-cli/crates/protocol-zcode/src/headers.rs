@@ -8,7 +8,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use rust_cli_base::secret::RedactedString;
 use rust_cli_kernel_api::model::ModelError;
-use rust_cli_kernel_api::provider::{HeaderRequest, HeaderSource, SuppliedAuth};
+use rust_cli_kernel_api::provider::{
+    HeaderRequest, HeaderSource, RejectedCredential, SuppliedAuth,
+};
 use serde_json::{Value, json};
 
 use crate::context::Context;
@@ -53,6 +55,10 @@ fn failed(message: impl Into<String>) -> ModelError {
 #[async_trait]
 impl HeaderSource for HostHeaders {
     async fn request_auth(&self, request: HeaderRequest) -> Result<SuppliedAuth, ModelError> {
+        // 拒绝访问之后再问（platform.md §5.3）：v4 的 Host 没有这条路，不发请求；调用方交出原来的拒绝（与以前相同）
+        if request.denied.is_some() {
+            return Err(failed("the v4 host does not answer access denials"));
+        }
         let session = request
             .session
             .as_ref()
@@ -77,8 +83,17 @@ impl HeaderSource for HostHeaders {
                 "mode": request.mode, "entitled": true},
             "reason": "model-request",
         });
-        if let Some(fingerprint) = &request.rejected_fingerprint {
+        if let Some(RejectedCredential {
+            fingerprint,
+            binding,
+        }) = &request.rejected
+        {
             params["rejectedProjectTokenFingerprint"] = json!(fingerprint);
+            // 修 bug：以前只发指纹，Host 见「有指纹、没有期望范围」一律判 project_token_scope_invalidated，401 重取总是失败。
+            // 范围是上次应答的 requestAuth.accountScope（跟着凭据走的 binding），原样带回，Host 据它核对账号没变。
+            if let Some(scope) = binding {
+                params["expectedAccountScope"] = json!(scope);
+            }
         }
         let mut pending = Pending {
             context: self.context.clone(),
@@ -119,6 +134,8 @@ impl HeaderSource for HostHeaders {
         Ok(SuppliedAuth {
             api_key: auth["apiKey"].as_str().map(RedactedString::new),
             headers,
+            binding: auth["accountScope"].as_str().map(str::to_owned),
+            single_use: false,
         })
     }
 }

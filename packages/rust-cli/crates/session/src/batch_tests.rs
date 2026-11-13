@@ -19,8 +19,9 @@ fn queued(
         id,
         Command::Submit {
             text: text.to_owned(),
-            attachments: Vec::new(),
+            extras: Default::default(),
             delivery,
+            target: None,
         },
     )
 }

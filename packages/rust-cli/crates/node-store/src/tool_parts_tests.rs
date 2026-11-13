@@ -480,3 +480,223 @@ async fn a_tool_use_error_keeps_the_bare_message_for_the_app() {
     let loaded = t.store.load(&sid()).await.unwrap();
     assert_eq!(loaded.messages, messages(&facts));
 }
+
+fn output_head(call: &str, head: &str) -> rust_cli_kernel_api::command_output::ToolOutputHead {
+    rust_cli_kernel_api::command_output::ToolOutputHead {
+        tool_use: ToolUseId::new(call),
+        head: rust_cli_kernel_api::command_output::CommandOutputHead {
+            head: head.into(),
+            output_file: format!("/tmp/zcode-1000/sess_1/tasks/{call}.output"),
+        },
+    }
+}
+
+/// 调用的输出头部（PROJ-GAPS，node-store.md §4.6 第 7 条）：与结果同批、排在结果之后，写进 completed 与 error 的 part 的
+/// `state.metadata`（Node `completedToolPartMetadata` 的 display 与它要的 `schemaVersion`）；冷读取读回 `output_heads`，消息不变。
+/// 以前不写，冷读没有头部。Node 写的 display 在同一个键，同样读回；不是 `bash_output` 的不读。
+#[tokio::test]
+async fn output_heads_are_stored_in_the_part_metadata_and_read_back() {
+    let t = TestStore::new();
+    started(&t, "sess_1").await;
+    t.source.at(2000);
+    let facts = vec![
+        user("msg_ru_u1", "Print a lot"),
+        calls(
+            "msg_rv_a1",
+            vec![
+                call("toolu_ok", "Bash", json!({"command": "seq 100000"})),
+                call(
+                    "toolu_fail",
+                    "Bash",
+                    json!({"command": "seq 100000; exit 3"}),
+                ),
+                call("toolu_node", "Bash", json!({"command": "seq 100000"})),
+            ],
+        ),
+    ];
+    commit_each(&t, &facts).await;
+    let ok = result(
+        "msg_rw_r1",
+        "msg_rv_a1",
+        "toolu_ok",
+        vec![said("<persisted-output>")],
+        false,
+    );
+    let fail = result(
+        "msg_rx_r2",
+        "msg_rv_a1",
+        "toolu_fail",
+        vec![said("Exit code 3\n1")],
+        true,
+    );
+    let node = result(
+        "msg_ry_r3",
+        "msg_rv_a1",
+        "toolu_node",
+        vec![said("<persisted-output>")],
+        false,
+    );
+    for (fact, head) in [
+        (ok.clone(), Some(output_head("toolu_ok", "1\n2"))),
+        (fail.clone(), Some(output_head("toolu_fail", "1"))),
+        (node.clone(), None),
+    ] {
+        let mut batch_facts = vec![fact];
+        batch_facts.extend(head.map(|head| Fact::OutputHead { head }));
+        t.store
+            .commit(&sid(), batch(None, batch_facts))
+            .await
+            .unwrap();
+    }
+    let display = |call: &str, head: &str| {
+        json!({"kind": "bash_output", "output": head, "truncated": true,
+            "outputPath": format!("/tmp/zcode-1000/sess_1/tasks/{call}.output")})
+    };
+    let metadata = t.rows(
+        "select json_extract(data, '$.callID'), json_extract(data, '$.state.metadata')
+         from part where json_extract(data, '$.type') = 'tool' order by json_extract(data, '$.declarationIndex')",
+    );
+    assert_eq!(
+        metadata,
+        vec![
+            vec![
+                Value::from("toolu_ok"),
+                Value::from(stringify(
+                    &json!({"schemaVersion": 1, "display": display("toolu_ok", "1\n2")})
+                )),
+            ],
+            vec![
+                Value::from("toolu_fail"),
+                Value::from(stringify(
+                    &json!({"modelContent": "Exit code 3\n1", "schemaVersion": 1,
+                    "display": display("toolu_fail", "1")})
+                )),
+            ],
+            vec![
+                Value::from("toolu_node"),
+                Value::from(stringify(&json!({"schemaVersion": 1}))),
+            ],
+        ]
+    );
+    // Node 写的 display（同一个键、Node 的形状）与别的种类
+    let conn = t.connection();
+    conn.execute(
+        "update part set data = json_set(data, '$.state.metadata.display', json(?))
+         where json_extract(data, '$.callID') = 'toolu_node'",
+        [stringify(&display("toolu_node", "from node"))],
+    )
+    .unwrap();
+    let loaded = t.store.load(&sid()).await.unwrap();
+    let mut all = facts.clone();
+    all.extend([ok, fail, node]);
+    assert_eq!(loaded.messages, messages(&all));
+    assert_eq!(
+        loaded.output_heads,
+        vec![
+            output_head("toolu_ok", "1\n2"),
+            output_head("toolu_fail", "1"),
+            output_head("toolu_node", "from node"),
+        ]
+    );
+    conn.execute(
+        "update part set data = json_set(data, '$.state.metadata.display', json('{\"kind\":\"file_diff\"}'))
+         where json_extract(data, '$.callID') = 'toolu_node'",
+        [],
+    )
+    .unwrap();
+    let loaded = t.store.load(&sid()).await.unwrap();
+    assert_eq!(loaded.output_heads.len(), 2);
+}
+
+/// TOOL-TIME（session-lifecycle.md §10.37）：`time` 的起止都取同批计量的 `ToolCall::time`（Node 的 `end` 是 `result.completedAt`）。以前
+/// `time.end` 是结果消息的创建时间（这里是 1005、1006），与内核给前端的结束不是同一个值。同批没有计量时照旧（开始是 assistant 的创建时间 1003，
+/// 结束是结果消息的创建时间 1007）。冷读的 `tool_times` 按存储顺序读回 completed 与 error 的 part（Node 写的同一个键），pending 的不给。
+#[tokio::test]
+async fn the_tool_time_is_the_metered_start_and_end_and_reads_back() {
+    use rust_cli_kernel_api::metering::{CallStatus, ToolCall, ToolTime};
+
+    let t = TestStore::new();
+    started(&t, "sess_1").await;
+    t.source.at(2000);
+    let read = |id: &str| call(id, "Read", json!({"file_path": format!("/w/{id}")}));
+    let facts = vec![
+        user("msg_ru_u1", "Go"),
+        calls(
+            "msg_rv_a1",
+            vec![
+                read("toolu_ok"),
+                read("toolu_fail"),
+                read("toolu_node"),
+                read("toolu_open"),
+            ],
+        ),
+    ];
+    commit_each(&t, &facts).await;
+    let metered = |call: &str, started_at_ms, completed_at_ms| Fact::ToolCalled {
+        call: ToolCall {
+            tool_use: ToolUseId::new(call),
+            name: "Read".into(),
+            started_at_ms,
+            completed_at_ms,
+            status: CallStatus::Completed,
+            output_bytes: 1,
+        },
+    };
+    let ok = result("msg_rx_r1", "msg_rv_a1", "toolu_ok", vec![said("a")], false);
+    let fail = result(
+        "msg_ry_r2",
+        "msg_rv_a1",
+        "toolu_fail",
+        vec![said("no such file")],
+        true,
+    );
+    let node = result(
+        "msg_rz_r3",
+        "msg_rv_a1",
+        "toolu_node",
+        vec![said("c")],
+        false,
+    );
+    for facts in [
+        vec![ok, metered("toolu_ok", 1004, 1010)],
+        vec![fail, metered("toolu_fail", 1004, 1020)],
+        vec![node],
+    ] {
+        t.store.commit(&sid(), batch(None, facts)).await.unwrap();
+    }
+    let times = t.rows(
+        "select json_extract(data, '$.state.time') from part
+         where json_extract(data, '$.type') = 'tool' order by json_extract(data, '$.declarationIndex')",
+    );
+    assert_eq!(
+        times,
+        vec![
+            vec![Value::from(r#"{"start":1004,"end":1010}"#)],
+            vec![Value::from(r#"{"start":1004,"end":1020}"#)],
+            vec![Value::from(r#"{"start":1003,"end":1007}"#)],
+            vec![Value::Null],
+        ]
+    );
+    // Node 写的起止（同一个键）
+    t.connection()
+        .execute(
+            "update part set data = json_set(data, '$.state.time', json('{\"start\":1100,\"end\":1150}'))
+             where json_extract(data, '$.callID') = 'toolu_node'",
+            [],
+        )
+        .unwrap();
+    let time = |call: &str, started_at, ended_at| ToolTime {
+        tool_use: ToolUseId::new(call),
+        started_at,
+        ended_at,
+    };
+    let loaded = t.store.load(&sid()).await.unwrap();
+    assert_eq!(
+        loaded.tool_times,
+        vec![
+            time("toolu_ok", 1004, 1010),
+            time("toolu_fail", 1004, 1020),
+            time("toolu_node", 1100, 1150),
+        ]
+    );
+}

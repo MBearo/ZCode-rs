@@ -18,7 +18,7 @@ pub fn prefix(purpose: &Purpose) -> Option<&'static str> {
         Purpose::Permissions => Some("/mode "),
         Purpose::Theme => Some("/theme "),
         Purpose::Export => Some(super::export::EXPORT_DRAFT),
-        Purpose::Info => None,
+        Purpose::Info | Purpose::AddDirectory => None,
     }
 }
 

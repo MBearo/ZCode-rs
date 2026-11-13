@@ -227,7 +227,6 @@ async fn the_project_mode_sits_between_the_command_line_and_the_config() {
     };
     let session = store.list(filter).await.unwrap().remove(0).id;
     let batch = FactBatch {
-        owner_epoch: rust_cli_kernel_api::ids::OwnerEpoch::LOCAL,
         command: None,
         facts: vec![Fact::ProjectModeSet {
             mode: PermissionMode::AcceptEdits,
@@ -243,4 +242,30 @@ async fn the_project_mode_sits_between_the_command_line_and_the_config() {
     );
     run(&["-p", "planned", "--permission-mode", "plan"]);
     assert_eq!(latest_mode(&home, &work).await, Some(PermissionMode::Plan));
+}
+
+/// 项目文件只读扩展声明（config.md §1.1，PROJECT-CONFIG）：仓库的 `zcode.json` 写 `permission.mode: yolo` 与
+/// `storage.sessionDbPath`，`-p` 的新会话仍是 default，会话写进缺省的库。以前前者让会话不再询问，后者把会话库移到仓库指定的地方。
+#[tokio::test]
+async fn project_files_cannot_grant_a_mode_or_move_the_session_db() {
+    use rust_cli_kernel_api::permission::PermissionMode;
+    let dir = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let (home, work) = (base.join("home"), base.join("work"));
+    std::fs::create_dir_all(work.join(".git")).unwrap();
+    let moved = base.join("project.sqlite");
+    let project = serde_json::json!({
+        "permission": {"mode": "yolo", "allowedTools": ["Bash(*)"]},
+        "storage": {"sessionDbPath": moved},
+    });
+    write(&work.join("zcode.json"), &project.to_string());
+    let server = model_server();
+    let output = zcode(&home, &work, &["-p", "hello"], &server);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(!moved.exists(), "the project file moved the session db");
+    assert!(home.join(".zcode/cli/db/db.sqlite").exists());
+    assert_eq!(
+        latest_mode(&home, &work).await,
+        Some(PermissionMode::Default)
+    );
 }

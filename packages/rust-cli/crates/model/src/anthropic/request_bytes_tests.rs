@@ -20,7 +20,9 @@ mod reference {
     };
     use serde_json::{Map, Value};
 
-    use super::super::{context_edit, server_tool, system_block, thinking, tool, tool_choice};
+    use super::super::{
+        context_edit, server_tool, strings, system_block, thinking, tool, tool_choice,
+    };
     use crate::anthropic::betas::{
         ADVANCED_TOOL_USE, CACHE_DIAGNOSIS, CONTEXT_MANAGEMENT, EFFORT, INTERLEAVED_THINKING,
         MID_CONVERSATION_SYSTEM, PER_TURN_CONTROL, PROMPT_CACHING_SCOPE, STRUCTURED_OUTPUTS,
@@ -41,6 +43,7 @@ mod reference {
             tools,
             tool_choice,
             max_tokens,
+            stop_sequences,
             thinking,
             temperature,
             betas: _,
@@ -77,6 +80,9 @@ mod reference {
             body.insert("metadata".into(), Value::Object(metadata));
         }
         body.insert("max_tokens".into(), Value::from(max_tokens));
+        if !stop_sequences.is_empty() {
+            body.insert("stop_sequences".into(), strings(stop_sequences));
+        }
         if let Some(thinking) = thinking {
             body.insert("thinking".into(), self::thinking(thinking));
         }
@@ -162,9 +168,13 @@ mod reference {
             ContentBlock::Text { text: body } => {
                 object([("type", text("text")), ("text", Value::String(body))])
             }
-            ContentBlock::Image { source } => {
+            ContentBlock::Image { source, .. } => {
                 object([("type", text("image")), ("source", image_source(source)?)])
             }
+            ContentBlock::Document { source, .. } => object([
+                ("type", text("document")),
+                ("source", image_source(source)?),
+            ]),
             ContentBlock::Thinking {
                 thinking,
                 signature,
@@ -399,7 +409,24 @@ fn shapes() -> Vec<ApiMessage> {
                     },
                     None,
                 ),
-                item(ContentBlock::Image { source: image() }, cache(None, None)),
+                item(
+                    ContentBlock::Image {
+                        source: image(),
+                        origin: None,
+                    },
+                    cache(None, None),
+                ),
+                // 用户附上的 PDF（model.md §10.6）
+                item(
+                    ContentBlock::Document {
+                        source: ImageSource::Base64 {
+                            media_type: "application/pdf".into(),
+                            data: "JVBERi0=".into(),
+                        },
+                        origin: None,
+                    },
+                    None,
+                ),
             ],
             None,
         ),
@@ -570,7 +597,13 @@ fn unmaterialized_images_fail_the_same_way() {
     };
     let request = request(vec![message(
         ApiRole::User,
-        vec![item(ContentBlock::Image { source: artifact }, None)],
+        vec![item(
+            ContentBlock::Image {
+                source: artifact,
+                origin: None,
+            },
+            None,
+        )],
         None,
     )]);
     let old = reference::body_value(request.clone(), false, &[]).unwrap_err();

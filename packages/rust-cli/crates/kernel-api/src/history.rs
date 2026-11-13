@@ -92,6 +92,15 @@ pub fn touched_file<'a>(name: &str, input: &'a Value) -> Option<&'a str> {
         .filter(|path| !path.is_empty())
 }
 
+/// 最近一次压缩边界之后的历史（条件 skill 的激活、嵌套目录的 skill 与 context 的当步窗口共用，ext.md §2.6）。
+pub fn since_boundary(history: &[Message]) -> &[Message] {
+    let start = history
+        .iter()
+        .rposition(|message| matches!(message, Message::System(SystemMessage::CompactBoundary(_))))
+        .map_or(0, |index| index + 1);
+    &history[start..]
+}
+
 /// `history` 里成功的 Read / Write / Edit 调用碰过的文件：结果也在 `history` 里、不是错误。原始路径，按调用顺序，
 /// 不去重。
 pub fn touched_files(history: &[Message]) -> Vec<&str> {

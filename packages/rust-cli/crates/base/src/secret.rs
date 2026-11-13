@@ -59,10 +59,10 @@ impl<'de> Deserialize<'de> for RedactedString {
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct EnvSnapshot(Vec<(String, String)>);
 
-/// 开关的真值（不分大小写）。
-const TRUE_WORDS: [&str; 4] = ["1", "true", "yes", "on"];
+/// 开关的真值（不分大小写）。frontmatter 的真假（[`crate::frontmatter::Value::flag`]）用同一组词。
+pub(crate) const TRUE_WORDS: [&str; 4] = ["1", "true", "yes", "on"];
 /// 开关的假值（不分大小写）。
-const FALSE_WORDS: [&str; 4] = ["0", "false", "no", "off"];
+pub(crate) const FALSE_WORDS: [&str; 4] = ["0", "false", "no", "off"];
 
 impl EnvSnapshot {
     /// 原值（不去空白；空串也是值），名字的比较见 [`same_env_name`]（本机平台）。

@@ -161,6 +161,11 @@ pub struct RequestOptions {
     /// 算出 `metadata.user_id`（只对 Anthropic 协议，工作线 F52b）。子代理是子会话。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<crate::ids::SessionId>,
+    /// 这次请求属于的顶层会话（docs/specs/rust-cli/platform.md §5.3）：子代理里的请求（主循环、旁路请求、压缩）是启动它的会话；None 是
+    /// `session_id` 自己（同 [`crate::orchestration::QueryRequest::root`] 的约定）。经宿主取账号凭据的来源按它找会话与工作区；
+    /// 模型适配器只原样交给取端点。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<crate::ids::SessionId>,
     /// 发这次请求的回合（主循环的一次运行，工作线 F64，docs/specs/rust-cli/model.md §2.4）：模型适配器据此写
     /// `x-query-id`（Node 的 query id）。没有回合的请求（`/rename` 起名）为 None。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -175,6 +180,26 @@ pub struct RequestOptions {
     /// titles.md §3）；没有补丁的端点（显式覆盖）不看它。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_max_output_tokens: Option<u32>,
+    /// 发请求的会话在这次运行之前已经完成过回合（主循环按运行开始时的历史给：有 assistant 消息；docs/specs/rust-cli/
+    /// provider-errors.md §5.3.2）。模型适配器据此决定账号套餐的准入繁忙能不能短等重试：会话的第一轮不重试。旁路请求为假。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prior_turns: bool,
+    /// 这一轮执行覆盖的凭据引用（不透明，docs/specs/rust-cli/session-lifecycle.md §10.39）：取端点时原样交给平台层
+    /// （[`crate::provider::EndpointQuery::execution`]），续期时同样带上。只有执行覆盖的请求给。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<String>,
+    /// 这次请求重试次数的上限（docs/specs/rust-cli/model.md §5.2）：有值时盖过路由的配置。自动模式的分类器给它自己的次数
+    /// （auto-classifier.md §15.6.3）；其余请求为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_retries: Option<u32>,
+    /// 这一轮执行覆盖的退回规则（docs/specs/rust-cli/model.md §5.2）：有它时请求单次尝试，交出内容之前的失败按规则判，
+    /// 命中时模型端口返回 [`ModelError::ExecutionFellBack`]，由主循环换成会话的模型重发这一步。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<crate::turn_execution::ExecutionFallback>,
+    /// 主线程请求的前缀计划（docs/specs/rust-cli/request-prefix.md）：有它时 `messages` 是前缀之后的那一段，模型端口按这次
+    /// 端点拼上已编码的前缀，或经计划整段重建。只在内存，不序列化；只有组装根打开了前缀的主循环给。
+    #[serde(skip)]
+    pub prefix: Option<crate::request_prefix::PlanRef>,
 }
 
 /// 模型输出的格式约束（Anthropic `output_config.format`）。
@@ -248,6 +273,13 @@ impl ModelSelection {
             connection: None,
         }
     }
+
+    /// 同一个选择：provider、模型、推理档位相同（账号连接由目录项给出、跟着 provider 走，不算用户的选择）。
+    pub fn same_choice(&self, other: &Self) -> bool {
+        self.provider == other.provider
+            && self.model == other.model
+            && self.reasoning == other.reasoning
+    }
 }
 
 /// 账号 provider 下的一个连接：Team Plan 的团队项目（App `ProviderFamilyConnectionSelection` 的团队变体去掉
@@ -268,6 +300,36 @@ pub fn small_fast_model(main: &ModelSelection) -> ModelSelection {
     main.clone()
 }
 
+/// effort 意图（`--effort`、Agent 的 `effort`、agent 定义的 `effort`）里要退到 [`HIGH_EFFORT`] 的两档。
+const ABOVE_HIGH_EFFORTS: [&str; 2] = ["xhigh", "max"];
+/// provider 没有 [`ABOVE_HIGH_EFFORTS`] 时退到的档位（模型不支持 xhigh / max 时退到 high）。
+const HIGH_EFFORT: &str = "high";
+
+/// effort 意图（`--effort`、Agent 的 `effort`、agent 定义的 `effort`）对到 provider 的档位（docs/specs/rust-cli/model-options.md §4.4、§12.2；cli-args.md §1.4）。`offered`
+/// 是这个选择可选的档位（[`ModelPort::reasoning_levels`]）：答不出（None）时原样；有时取同名的那一档（不分大小写，写法照
+/// provider）；没有同名、意图是 xhigh / max 而有 high 时取 high；仍没有时 None，调用方不改选择的档位。
+///
+/// 修 bug（D3）：子代理以前把 Agent 的 `effort` 原样写进选择，glm-5.1（`disabled`、`enabled`）上 `effort: high` 让子代理的
+/// 请求报 `reasoning level high is not offered`。`--effort` 原来就按这条规则（在 cli 里），两处现在共用它。
+pub fn effort_level(intent: &str, offered: Option<&[String]>) -> Option<String> {
+    let Some(offered) = offered else {
+        return Some(intent.to_owned());
+    };
+    let named = |name: &str| {
+        offered
+            .iter()
+            .find(|known| known.eq_ignore_ascii_case(name))
+            .cloned()
+    };
+    named(intent).or_else(|| {
+        ABOVE_HIGH_EFFORTS
+            .iter()
+            .any(|above| above.eq_ignore_ascii_case(intent))
+            .then(|| named(HIGH_EFFORT))
+            .flatten()
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelRequest {
     pub selection: ModelSelection,
@@ -277,6 +339,9 @@ pub struct ModelRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<ToolChoice>,
     pub max_tokens: u32,
+    /// 停止序列（Anthropic `stop_sequences`）：现在只有自动模式分类器的第一阶段给（auto-classifier.md §15.6.3）。为空时不发。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stop_sequences: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<ThinkingConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -361,6 +426,13 @@ pub enum ModelError {
     },
     #[error("not implemented: {what}")]
     Unsupported { what: String },
+    /// 带退回规则的请求（[`RequestOptions::fallback`]）在交出内容之前失败、命中了一条规则（或者取端点时这个选择不可用）：`reason`
+    /// 是规则的原因，`error` 是原来的错误（计量按它记）。主循环换成会话的模型重发这一步，只退一次（docs/specs/rust-cli/model.md §5.2）。
+    #[error("{error}")]
+    ExecutionFellBack {
+        reason: String,
+        error: Box<ModelError>,
+    },
     /// 流开始之后，超过空闲上限没有收到数据，适配器中止了这次流（流空闲看门狗，
     /// docs/specs/rust-cli/stall-visibility.md §2）。`idle_ms` 是触发的那个上限。文字固定。
     #[error("Stream idle timeout - no chunks received")]
@@ -444,4 +516,17 @@ pub trait ModelPort: Send + Sync {
     ) -> futures_util::future::BoxFuture<'static, Option<crate::provider::ModelCapabilities>> {
         Box::pin(async { None })
     }
+
+    /// 这个选择可选的推理档位：生效配置的 `optionSpecs.reasoningLevel.values`，按配置顺序（docs/specs/rust-cli/model-options.md
+    /// §12.2）。不取凭据。默认答不出（测试替身）：effort 意图原样写（[`effort_level`]），旁路请求照会话的档位。
+    fn reasoning_levels(
+        &self,
+        _selection: &ModelSelection,
+    ) -> futures_util::future::BoxFuture<'static, Option<Vec<String>>> {
+        Box::pin(async { None })
+    }
 }
+
+#[cfg(test)]
+#[path = "model_tests.rs"]
+mod tests;

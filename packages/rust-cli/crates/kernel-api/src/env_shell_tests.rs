@@ -174,8 +174,11 @@ fn permission_rules_round_trip() {
                 content: Some("git status:*".to_owned()),
             },
         }],
-        additional_directories: vec![path("/extra")],
         avoid_prompts: true,
+        auto_mode: crate::permission::auto_mode::AutoModeSettings {
+            classify_all_shell: true,
+            ..Default::default()
+        },
     });
 }
 

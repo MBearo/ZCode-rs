@@ -242,7 +242,12 @@ impl Actor {
             PeerSignal::Message(message) => self.on_peer_message(message).await,
             PeerSignal::Receipt(receipt) => self.on_peer_receipt(receipt).await,
             PeerSignal::Stop { seq } => {
-                let _ = self.interrupt().await;
+                // 同 TUI 的 Esc（不指名回合，§10.4 的准入）。
+                let admission = rust_cli_kernel_api::admission::admit(
+                    &self.admission(),
+                    &rust_cli_kernel_api::session_api::Command::Interrupt { target: None },
+                );
+                let _ = self.interrupt(None, admission).await;
                 self.deps.peers.port.ack(&self.meta.id, seq).await;
             }
         }

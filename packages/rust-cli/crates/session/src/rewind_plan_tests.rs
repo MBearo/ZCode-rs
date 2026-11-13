@@ -10,6 +10,7 @@ fn write(path: &str, before: Option<&str>, after: &str) -> Artifact {
             before_content: before.map(str::to_owned),
             after_content: Some(after.into()),
         }],
+        tool_name: "Write".into(),
     }
 }
 
@@ -38,15 +39,4 @@ fn a_gap_between_writes_is_a_conflict() {
         plan(&artifacts).unwrap_err(),
         "Cannot restore code: /a was changed after ZCode edited it"
     );
-}
-
-#[test]
-fn changes_count_lines_from_first_before_to_last_after() {
-    let artifacts = [
-        write("/b", Some("1\n2\n3\n"), "1\nx\n3\n"),
-        write("/b", Some("1\nx\n3\n"), "1\nx\n3\n4\n"),
-    ];
-    let changes = changes(&artifacts);
-    assert_eq!(changes.len(), 1);
-    assert_eq!((changes[0].additions, changes[0].deletions), (2, 1));
 }

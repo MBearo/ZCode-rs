@@ -30,6 +30,7 @@ fn config(name: &str, always_load: bool, remote: bool) -> McpServer {
         options: McpServerOptions {
             timeout_ms: None,
             always_load,
+            ..Default::default()
         },
         machine: Default::default(),
     }

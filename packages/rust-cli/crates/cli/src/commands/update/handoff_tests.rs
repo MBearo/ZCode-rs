@@ -35,7 +35,6 @@ fn the_route_follows_the_handoff_variable_then_the_platform() {
 #[test]
 fn the_handoff_file_holds_only_the_version() {
     assert_eq!(render("0.1.55"), "{\"version\":\"0.1.55\"}\n");
-    assert_eq!(render(LATEST), "{\"version\":\"latest\"}\n");
     // 引号与反斜杠照 JSON 转义：写的是数据，启动器不会把它当命令。
     assert_eq!(render("1\" & x"), "{\"version\":\"1\\\" & x\"}\n");
 }
@@ -57,7 +56,7 @@ async fn the_handoff_is_written_atomically_into_an_existing_directory() {
     assert_eq!(names, ["zcode-update-1.json"]);
     // 目录不存在时报错，不替启动器建目录。
     let missing = dir.path().join("missing").join("handoff.json");
-    assert!(write(&missing, LATEST).await.is_err());
+    assert!(write(&missing, "0.1.55").await.is_err());
     assert!(!dir.path().join("missing").exists());
 }
 

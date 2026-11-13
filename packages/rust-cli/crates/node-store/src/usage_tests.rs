@@ -176,7 +176,7 @@ async fn a_failed_request_without_a_message_still_writes_its_row() {
         got,
         json!({
             "assistant_message_id": null, "status": "error", "finish_reason": null,
-            "retry_count": 2, "retryable": 1, "error_type": "server", "error_code": "529",
+            "retry_count": 2, "retryable": 1, "error_type": "server_error", "error_code": "529",
             "error_message": "server error 529: overloaded", "raw_usage_json": null,
             "input_tokens": 0, "provider_total_tokens": null, "first_token_at": null,
             "time_to_first_token_ms": null,
@@ -207,6 +207,83 @@ async fn an_interrupted_or_too_long_request_sets_its_flags() {
             vec![json!("error"), json!(0), json!(1), json!(0)],
         ]
     );
+}
+
+/// `error_type` 写 Node 的取值（usage.md §2.2 与 D5，主会话审定 2026-11-06）：db.sqlite 与 Node 共用，同一种失败两边要是同一个
+/// 词。以前写 `ModelError` 的 serde 名（超窗是 `prompt_too_long`，Node 是 `context_exceeded`）。
+#[tokio::test]
+async fn the_error_type_uses_the_node_words() {
+    let message = || "x".to_owned();
+    let cases = [
+        (
+            ModelError::PromptTooLong { message: message() },
+            "context_exceeded",
+        ),
+        (
+            ModelError::RateLimited {
+                message: message(),
+                retry_after_ms: None,
+            },
+            "rate_limited",
+        ),
+        (
+            ModelError::QuotaExhausted { message: message() },
+            "rate_limited",
+        ),
+        (
+            ModelError::Overloaded { message: message() },
+            "provider_overloaded",
+        ),
+        (
+            ModelError::FallbackTriggered {
+                original_model: message(),
+                fallback_model: message(),
+            },
+            "provider_overloaded",
+        ),
+        (
+            ModelError::Server {
+                status: 500,
+                message: message(),
+            },
+            "server_error",
+        ),
+        (ModelError::Network { message: message() }, "network_error"),
+        (ModelError::StreamIdle { idle_ms: 1 }, "stream_idle_timeout"),
+        (
+            ModelError::Authentication { message: message() },
+            "auth_failed",
+        ),
+        (
+            ModelError::InvalidRequest { message: message() },
+            "invalid_request",
+        ),
+        (
+            ModelError::RequestTooLarge { message: message() },
+            "invalid_request",
+        ),
+        (
+            ModelError::Unsupported { what: message() },
+            "invalid_request",
+        ),
+        (ModelError::Cancelled, "cancelled"),
+        (ModelError::Protocol { message: message() }, "unknown"),
+        (
+            ModelError::ContentBlocked { message: message() },
+            "model_error",
+        ),
+    ];
+    let t = TestStore::new();
+    started(&t, "sess_1").await;
+    commit(&t, &sid(), vec![user("msg_u1", "hi")]).await;
+    for (index, (error, _)) in cases.iter().enumerate() {
+        let mut failed = call(&format!("msg_e{index:02}"), CallStatus::Error);
+        failed.error = Some(error.clone());
+        commit(&t, &sid(), vec![Fact::ModelCalled { call: failed }]).await;
+    }
+    let written = t.rows("select error_type from model_usage order by logical_request_id");
+    let expected: Vec<_> = cases.iter().map(|(_, word)| vec![json!(word)]).collect();
+    assert_eq!(written, expected);
 }
 
 /// 旁路请求的 `query_source` 与行 ID 用 Node 的名字（工作线 F71，usage.md §2.1）：标题 `session_title`、WebFetch 摘要
@@ -405,6 +482,57 @@ async fn title_rows_do_not_count_in_the_turn() {
     );
 }
 
+/// 修 bug（usage.md §2.1.2、§2.4，SMALL-FIXES）：压缩摘要的请求是这一轮的行（`compact`，没有消息、没有首字），回合用量数它的请求与
+/// token（Node 的压缩在回合的事件列表里，`recordTurnUsageFact` 数全部 `ModelRequest` 与 `ModelComplete`）；回合的首字仍是主请求的。
+/// 以前只数主循环的三种来源，压缩的 token 不进这一轮的合计。
+#[tokio::test]
+async fn compaction_rows_count_in_the_turn() {
+    let t = TestStore::new();
+    started(&t, "sess_1").await;
+    commit(
+        &t,
+        &sid(),
+        vec![user("msg_u1", "go on after the window filled")],
+    )
+    .await;
+    let mut summary = call("msg_s1", CallStatus::Completed);
+    summary.source = QuerySource::Compact;
+    summary.started_at_ms = 1_500;
+    summary.first_token_at_ms = None;
+    summary.tool_calls = 0;
+    commit(&t, &sid(), vec![Fact::ModelCalled { call: summary }]).await;
+    let main = call("msg_a1", CallStatus::Completed);
+    commit(&t, &sid(), vec![Fact::ModelCalled { call: main }]).await;
+    commit(
+        &t,
+        &sid(),
+        vec![Fact::TurnEnded {
+            status: CallStatus::Completed,
+        }],
+    )
+    .await;
+    assert_eq!(
+        t.rows(
+            "select id, query_source, turn_id, assistant_message_id, first_token_at
+               from model_usage where query_source = 'compact'"
+        ),
+        vec![vec![
+            json!("usage_model_compact_msg_s1_0"),
+            json!("compact"),
+            turn_of(&t, "msg_u1"),
+            json!(null),
+            json!(null)
+        ]]
+    );
+    assert_eq!(
+        t.rows(
+            "select model_request_count, first_model_start_at, first_token_at, input_tokens, output_tokens
+               from turn_usage"
+        ),
+        vec![vec![json!(2), json!(1_500), json!(2_300), json!(30), json!(10)]]
+    );
+}
+
 #[tokio::test]
 async fn a_turn_without_a_real_user_input_is_not_written() {
     let t = TestStore::new();
@@ -427,7 +555,10 @@ async fn subagent_rows_go_to_the_child_session() {
     let mut child = meta("sess_subagent_agent_1", "/w", "");
     child.kind = SessionKind::Subagent;
     child.parent = Some(sid());
-    t.store.create(child).await.unwrap();
+    t.store
+        .create(child, crate::tests::batch(None, vec![]))
+        .await
+        .unwrap();
     let child = SessionId::new("sess_subagent_agent_1");
     commit(&t, &child, vec![user("msg_u1", "explore")]).await;
     let mut model = call("msg_a1", CallStatus::Completed);

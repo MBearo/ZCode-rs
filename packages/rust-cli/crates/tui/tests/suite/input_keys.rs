@@ -1,5 +1,5 @@
 //! 快捷键（docs/specs/rust-cli/tui-input.md §5）：ctrl+enter 低延迟投递（不中断，修复线 L-A）、
-//! ctrl+l 清空输入、ctrl+s 暂存与发送后放回、meta+p 打开模型选择、`/help` 的快捷键一节。
+//! ctrl+l 清空输入、ctrl+s 暂存与发送后放回、meta+p 打开模型选择、`/help` 的快捷键一节、按词删除与移动。
 use crossterm::event::{KeyCode, KeyModifiers};
 use rust_cli_kernel_api::testing::text_response;
 
@@ -104,4 +104,32 @@ async fn meta_p_opens_the_model_picker_and_help_lists_shortcuts() {
         }
     })
     .await;
+}
+
+/// 按词删除与移动（tui-input.md §5）：alt+⌫ 删前一个词，ctrl+← 按词左移，ctrl+delete 删后一个词；模型收到删过的文字。
+/// 修前这三个键各只动一个字符。
+#[tokio::test(flavor = "multi_thread")]
+async fn word_keys_edit_the_draft_before_sending() {
+    let model = GatedModel::scripted(vec![text_response(&["done"])]);
+    with_ui(model.clone(), Setup::default(), |mut ui| async move {
+        ui.wait_for("Ask before changes").await;
+        ui.type_text("please say hi there");
+        ui.wait_for("please say hi there").await;
+        ui.press(KeyCode::Backspace, KeyModifiers::ALT);
+        ui.press(KeyCode::Left, KeyModifiers::CONTROL);
+        ui.press(KeyCode::Left, KeyModifiers::CONTROL);
+        ui.press(KeyCode::Delete, KeyModifiers::CONTROL);
+        ui.type_text("sing");
+        ui.wait_for("please sing hi").await;
+        ui.key(KeyCode::Enter);
+        ui.wait("the reply", |s| {
+            s.contains("done") && !s.contains("esc stop")
+        })
+        .await;
+    })
+    .await;
+    let requests = model.requests();
+    let sent = request_text(&requests[0]);
+    assert!(sent.contains("please sing hi"), "{sent}");
+    assert!(!sent.contains("there") && !sent.contains("say"), "{sent}");
 }

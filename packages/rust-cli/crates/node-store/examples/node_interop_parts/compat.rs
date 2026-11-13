@@ -217,18 +217,21 @@ async fn subagent(store: &NodeStore) -> Result<(SessionId, SessionId)> {
     let agent = ids().subagent().0.to_string();
     let child = SessionId::new(format!("sess_subagent_{agent}"));
     store
-        .create(SessionMeta {
-            id: child.clone(),
-            kind: SessionKind::Subagent,
-            parent: Some(id.clone()),
-            workspace: WorkspaceRef {
-                environment: EnvironmentId::new(LOCAL_ENVIRONMENT),
-                root: EnvPath::new(WORKSPACE),
+        .create(
+            SessionMeta {
+                id: child.clone(),
+                kind: SessionKind::Subagent,
+                parent: Some(id.clone()),
+                workspace: WorkspaceRef {
+                    environment: EnvironmentId::new(LOCAL_ENVIRONMENT),
+                    root: EnvPath::new(WORKSPACE),
+                },
+                title: "Look around".into(),
+                trace: TraceId::new(id.as_str()),
+                created_at_ms: now_ms(),
             },
-            title: "Look around".into(),
-            trace: TraceId::new(id.as_str()),
-            created_at_ms: now_ms(),
-        })
+            crate::empty(),
+        )
         .await?;
     let handback = "Here is the report:\n  main.rs is the entry point.";
     let mut facts = vec![result(&a1, "toolu_agent", vec![said(handback)], false)];

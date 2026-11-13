@@ -11,8 +11,8 @@ use crate::render::{Span, Style, StyledLine, attr};
 use crate::theme::theme::Theme;
 
 use super::{
-    Applies, Ink, LABEL_MAX, NAME_MAX, Part, Row, SECTIONS, chosen_style, clip_spans, part_style,
-    spans, take_right_cells, wrap,
+    Applies, Ink, LABEL_MAX, NAME_MAX, Part, Row, SettingsWords, chosen_style, clip_spans,
+    part_style, spans, take_right_cells, wrap,
 };
 use super::{INDEX_WIDTH, NARROW};
 
@@ -40,6 +40,8 @@ pub enum Mode<'a> {
 /// 页画的时候要的：主题、编辑器的名字、页在做的、登录与测试，与每一行的值变了多久（按下标；-1 是没变过）。
 pub struct PageCtx<'a> {
     pub theme: &'a Theme,
+    /// 页上 kit 写的字（英文 [`super::SETTINGS_WORDS`]，壳按界面语言传，tui-kit.md §4.5「语言」）。
+    pub words: &'a SettingsWords,
     pub editor: &'a str,
     pub mode: Mode<'a>,
     /// 在浏览器里等的登录的地址（可以是 ""）；没有登录时 `None`。
@@ -50,12 +52,12 @@ pub struct PageCtx<'a> {
 }
 
 /// 一行的值。
-pub fn value_parts(row: &Row<'_>) -> Vec<Part> {
+pub fn value_parts(row: &Row<'_>, w: &SettingsWords) -> Vec<Part> {
     match row {
         Row::Switch { on, .. } => vec![if *on {
-            Part::new("on", Ink::Fg)
+            Part::new(w.on, Ink::Fg)
         } else {
-            Part::new("off", Ink::Fg3)
+            Part::new(w.off, Ink::Fg3)
         }],
         Row::Choice {
             options,
@@ -72,13 +74,19 @@ pub fn value_parts(row: &Row<'_>) -> Vec<Part> {
             };
             let mut out = vec![Part::new(label, Ink::Fg)];
             if !default.is_empty() && current == default {
-                out.push(Part::new("  default", Ink::Fg3));
+                out.push(Part::new(format!("  {}", w.default), Ink::Fg3));
             }
             out
         }
         Row::Text(t) => {
             if t.value.is_empty() {
-                let mut out = vec![Part::italic(t.empty, Ink::Fg3)];
+                // 没给空时的说法：`not set`（按语言）。
+                let empty = if t.empty.is_empty() {
+                    w.not_set
+                } else {
+                    t.empty
+                };
+                let mut out = vec![Part::italic(empty, Ink::Fg3)];
                 if !t.note.is_empty() {
                     out.push(Part::new(format!("  {}", t.note), Ink::Fg3));
                 }
@@ -98,7 +106,7 @@ pub fn value_parts(row: &Row<'_>) -> Vec<Part> {
             }
         }
         Row::Picker { value, .. } => match value {
-            None => vec![Part::italic("not set", Ink::Fg3)],
+            None => vec![Part::italic(w.not_set, Ink::Fg3)],
             Some((model, effort)) => {
                 let mut out = vec![Part::new(*model, Ink::Fg)];
                 if !effort.is_empty() {
@@ -223,6 +231,7 @@ pub fn page_lines(
                     out.push(line(vec![Span::new(t, theme.fg3.with_attr(attr::ITALIC))]));
                 }
             }
+            Row::Lines(lines) => out.extend(lines.iter().cloned()),
             _ => {
                 if r.selectable() {
                     sel = Some(sel.map_or(0, |s| s + 1));
@@ -322,7 +331,7 @@ pub fn page_lines(
                         } else {
                             name_ink
                         };
-                        let parts = value_parts(r)
+                        let parts = value_parts(r, ctx.words)
                             .iter()
                             .filter(|p| !p.text.is_empty())
                             .map(|p| (p.text.clone(), part_style(theme, p)))
@@ -390,7 +399,7 @@ pub fn under(at: usize, r: &Row<'_>, w: usize, ctx: &PageCtx<'_>, out: &mut Vec<
                 let mut spans = vec![Span::new(pad(&o.label, ow), name_style), said];
                 if o.value == *current {
                     let gap = if !o.desc.is_empty() || off { "  " } else { "" };
-                    spans.push(Span::new(format!("{gap}current"), theme.fg3));
+                    spans.push(Span::new(format!("{gap}{}", ctx.words.current), theme.fg3));
                 }
                 sub(spans);
             }
@@ -405,7 +414,7 @@ pub fn under(at: usize, r: &Row<'_>, w: usize, ctx: &PageCtx<'_>, out: &mut Vec<
             _,
         ) if row == at => {
             sub(vec![Span::new(note.to_owned(), theme.fg3)]);
-            for (i, x) in [label, "Keep it"].into_iter().enumerate() {
+            for (i, x) in [label, ctx.words.keep_it].into_iter().enumerate() {
                 let style = if i == pick {
                     if i == 0 {
                         Style::fg(theme.err)
@@ -422,10 +431,7 @@ pub fn under(at: usize, r: &Row<'_>, w: usize, ctx: &PageCtx<'_>, out: &mut Vec<
             let url = ctx.sign_in.unwrap_or_default();
             sub(vec![
                 Span::new("│", theme.line),
-                Span::new(
-                    " Opened the sign-in page in your browser. Sign in there.",
-                    theme.fg2,
-                ),
+                Span::new(format!(" {}", ctx.words.signing_in), theme.fg2),
             ]);
             if !url.is_empty() {
                 sub(vec![
@@ -441,20 +447,20 @@ pub fn under(at: usize, r: &Row<'_>, w: usize, ctx: &PageCtx<'_>, out: &mut Vec<
                 Span::new("│", theme.line),
                 Span::new(" ", Style::DEFAULT),
                 Span::new("○", theme.fg3),
-                Span::new(" Waiting for you to sign in", theme.fg3),
+                Span::new(format!(" {}", ctx.words.waiting), theme.fg3),
             ]);
         }
         (_, Row::Action(_)) if ctx.test.is_some_and(|(row, _)| row == at) => {
             match ctx.test.and_then(|(_, r)| r) {
                 None => sub(vec![
                     Span::new("○", theme.fg3),
-                    Span::new(" Testing…", theme.fg3),
+                    Span::new(format!(" {}", ctx.words.testing), theme.fg3),
                 ]),
                 Some(Ok(ms)) => sub(vec![
                     Span::new("✓", Style::fg(theme.ok)),
                     Span::new(" ", Style::DEFAULT),
-                    Span::new("Connected", theme.fg2),
-                    Span::new(format!(" · answered in {:.1} s", ms / 1000.0), theme.fg3),
+                    Span::new(ctx.words.connected, theme.fg2),
+                    Span::new((ctx.words.answered)(ms / 1000.0), theme.fg3),
                 ]),
                 Some(Err(why)) => sub(vec![
                     Span::new("✗", Style::fg(theme.err)),
@@ -465,17 +471,13 @@ pub fn under(at: usize, r: &Row<'_>, w: usize, ctx: &PageCtx<'_>, out: &mut Vec<
         }
         (_, Row::Item(it)) if !it.detail.is_empty() => sub(spans(theme, it.detail)),
         (_, Row::Editor { .. }) => {
-            let text = if ctx.editor.is_empty() {
-                "⏎ opens it in your editor.".to_owned()
-            } else {
-                format!("⏎ opens it in {}.", ctx.editor)
-            };
+            let text = (ctx.words.opens_in)(ctx.editor);
             sub(vec![Span::new(text, theme.fg3)]);
         }
         _ => {
             let when = applies(r)
                 .filter(|a| *a != Applies::Form)
-                .map_or("", Applies::short);
+                .map_or("", ctx.words.applies);
             let text: Vec<&str> = [desc(r), when]
                 .into_iter()
                 .filter(|s| !s.is_empty())
@@ -493,6 +495,7 @@ pub fn under(at: usize, r: &Row<'_>, w: usize, ctx: &PageCtx<'_>, out: &mut Vec<
 /// `lines` 上一个 `h` 行的窗口，让 `focus` … `end` 看得见，截掉的边上是 `↑ n more` / `↓ n more`。
 pub fn windowed(
     theme: &Theme,
+    words: &SettingsWords,
     lines: Vec<StyledLine>,
     h: usize,
     focus: i64,
@@ -511,23 +514,93 @@ pub fn windowed(
     let below = n - (from + h);
     let mut shown: Vec<StyledLine> = lines[from as usize..(from + h) as usize].to_vec();
     if from > 0 {
-        shown[0] = line(vec![Span::new(format!("↑ {from} more"), theme.fg3)]);
+        shown[0] = line(vec![Span::new((words.above)(from as usize), theme.fg3)]);
     }
     if below > 0
         && let Some(last) = shown.last_mut()
     {
-        *last = line(vec![Span::new(format!("↓ {} more", below + 1), theme.fg3)]);
+        *last = line(vec![Span::new(
+            (words.below)(below as usize + 1),
+            theme.fg3,
+        )]);
     }
     shown
 }
 
-/// 一页：面包屑（段名之后的各级）、说明与行。`section` 是段在 [`SECTIONS`] 里的位置。
+/// 一页：面包屑（段名之后的各级）、说明与行。`section` 是段在 [`super::SECTIONS`] 里的位置。`top`：页按这个顶行滚（只读的段，
+/// 内容是 [`Row::Lines`]），不跟着选中的行；画的时候夹到最后一屏。
 #[derive(Clone, Copy, Debug)]
 pub struct Page<'a> {
     pub section: usize,
     pub crumbs: &'a [String],
     pub desc: &'a str,
     pub rows: &'a [Row<'a>],
+    pub top: Option<usize>,
+}
+
+/// 页的左边距（段目录与窄时的窗格都从这一列起）。
+const LEAD: usize = 3;
+/// 窗格右边留的列。
+const PANE_MARGIN: usize = 2;
+/// 窗格的宽至少、至多这么多列。
+const PANE_MIN: usize = 10;
+const PANE_MAX: usize = 84;
+/// body 的头几行（空行、面包屑、空行），之后是目录与窗格。
+const HEAD_ROWS: usize = 3;
+
+/// 窗格从第几列起：目录之后（窄于 [`NARROW`] 时没有目录，从左边距起）。
+fn pane_col(width: usize) -> usize {
+    if width < NARROW {
+        LEAD
+    } else {
+        LEAD + INDEX_WIDTH
+    }
+}
+
+/// 窗格的宽：屏宽减去目录与两边，至多 [`PANE_MAX`] 列。壳按它排 [`Row::Lines`]。
+pub fn pane_width(width: usize) -> usize {
+    width
+        .saturating_sub(pane_col(width) + PANE_MARGIN)
+        .clamp(PANE_MIN, PANE_MAX)
+}
+
+/// 窗格在页的行之前写的行数：说明折成的行与一个空行（没有说明时 0）。壳按它与行数算最后一屏的顶行。
+pub fn lead_rows(desc: &str, w: usize) -> usize {
+    if desc.is_empty() {
+        0
+    } else {
+        wrap(desc, w).len() + 1
+    }
+}
+
+/// 正文里窗格能放的行数（`h` 是 body 的高：头几行之后）。
+pub fn pane_rows(h: usize) -> usize {
+    h.saturating_sub(HEAD_ROWS)
+}
+
+/// `lines` 从第 `top` 行起的 `h` 行（夹到最后一屏），截掉的边上是 `↑ n more` / `↓ n more`（同 [`windowed`]）。
+pub fn windowed_from(
+    theme: &Theme,
+    words: &SettingsWords,
+    lines: Vec<StyledLine>,
+    h: usize,
+    top: usize,
+) -> Vec<StyledLine> {
+    if lines.len() <= h || h == 0 {
+        return lines.into_iter().take(h).collect();
+    }
+    let from = top.min(lines.len() - h);
+    let below = lines.len() - (from + h);
+    let mut shown: Vec<StyledLine> = lines[from..from + h].to_vec();
+    if from > 0 {
+        shown[0] = line(vec![Span::new((words.above)(from), theme.fg3)]);
+    }
+    if below > 0
+        && let Some(last) = shown.last_mut()
+    {
+        *last = line(vec![Span::new((words.below)(below + 1), theme.fg3)]);
+    }
+    shown
 }
 
 /// 在搜索：打的词与各段的命中数（按段的 id）。
@@ -550,8 +623,8 @@ pub fn body(
 ) -> Vec<StyledLine> {
     let theme = ctx.theme;
     let narrow = width < NARROW;
-    let pane_col = if narrow { 3 } else { 3 + INDEX_WIDTH };
-    let w = width.saturating_sub(pane_col + 2).clamp(10, 84);
+    let pane_col = pane_col(width);
+    let w = pane_width(width);
     let (pl, chosen_line, chosen_end) = page_lines(page.rows, chosen, w, ctx);
     let mut pane: Vec<StyledLine> = Vec::new();
     if !page.desc.is_empty() {
@@ -566,7 +639,7 @@ pub fn body(
     pane.extend(pl);
     let mut head = vec![
         Span::new("   ", Style::DEFAULT),
-        Span::new("Settings", Style::BOLD),
+        Span::new(ctx.words.title, Style::BOLD),
     ];
     let hit_counts = search.map(|s| s.hits);
     match search {
@@ -574,13 +647,16 @@ pub fn body(
             let n: usize = s.hits.values().sum();
             head.push(Span::new("  ›  ", theme.line));
             head.push(Span::new(format!("“{}”", s.word.trim()), Style::DEFAULT));
-            let word = if n == 1 { "match" } else { "matches" };
-            head.push(Span::new(format!("  {n} {word}"), theme.fg3));
+            head.push(Span::new(
+                format!("  {}", (ctx.words.matches)(n)),
+                theme.fg3,
+            ));
         }
         None => {
             // 子页的 crumbs 已含它上面的各级（如模型页是 provider 与模型）；与段名重复的去掉。
+            let sections = ctx.words.sections;
             let mut crumbs: Vec<String> = vec![
-                SECTIONS[page.section.min(SECTIONS.len() - 1)]
+                sections[page.section.min(sections.len() - 1)]
                     .name
                     .to_owned(),
             ];
@@ -599,15 +675,19 @@ pub fn body(
             }
         }
     }
-    let avail = h.saturating_sub(3);
+    let avail = pane_rows(h);
     // 没有选中的行时是 −1 + lead（Scala 的写法）。
     let focus = chosen_line.map_or(-1, |c| c as i64) + lead as i64;
     let end = chosen_end.map_or(-1, |e| e as i64) + lead as i64;
-    let shown = windowed(theme, pane, avail, focus, end);
+    let shown = match page.top {
+        Some(top) => windowed_from(theme, ctx.words, pane, avail, top),
+        None => windowed(theme, ctx.words, pane, avail, focus, end),
+    };
     let mut index: Vec<Vec<Span>> = Vec::new();
     if !narrow {
-        for (i, s) in SECTIONS.iter().enumerate() {
-            if i > 0 && SECTIONS[i - 1].group != s.group {
+        let sections = ctx.words.sections;
+        for (i, s) in sections.iter().enumerate() {
+            if i > 0 && sections[i - 1].group != s.group {
                 index.push(Vec::new());
             }
             let n = hit_counts.and_then(|c| c.get(s.id)).copied().unwrap_or(0);

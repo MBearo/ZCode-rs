@@ -60,11 +60,17 @@ impl StepTools {
             mcp: self.mcp.clone(),
             // 远端执行 F98（remote-exec.md §25.2.1）：机器清单提醒按这次运行的缺省机器写（子代理可能缺省在远端）。
             default_machine: scope.default_machine.clone(),
+            // 延迟工具清单按顶层会话的工具视图找名字（工作线 F145）。
+            root: Some(scope.root.clone()),
+            additional_directories: view.additional_directories,
+            preferences: scope.preferences,
+            // 会话钉住的输入（context.md §15.3）：与模式、工作区同一个快照，压缩之后重钉的那一份在这里生效。
+            prompt: view.prompt,
             ..ContextRequest::new(
                 scope.session.clone(),
                 view.workspace,
                 source.clone(),
-                view.mode,
+                view.execution.effective(),
                 selection.clone(),
             )
         }

@@ -114,6 +114,12 @@ impl ToolRegistry for BuiltinTools {
     fn mcp(&self) -> Option<Arc<dyn McpConnections>> {
         None
     }
+
+    /// 内置工具不按会话变：视图就是自己。ToolSearch 要找的会话级 MCP 工具在它调用上下文里这次运行的工具里（那是顶层会话的
+    /// 视图，tools-more.md §3.5）；以前视图里的 ToolSearch 换成只看顶层会话的目录（工作线 F145），由它取代。
+    fn view(self: Arc<Self>, _root: &SessionId) -> Arc<dyn ToolRegistry> {
+        self
+    }
 }
 
 #[cfg(test)]

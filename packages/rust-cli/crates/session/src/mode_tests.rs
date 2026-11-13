@@ -27,11 +27,21 @@ use serde_json::{Value, json};
 
 use crate::{Opened, Session, SessionDeps, SessionState};
 
-/// 输入里有 `plan` 时请求打开 plan；结果总是调用时看到的模式。
-struct ModeTool;
+/// 输入里有 `plan` 时请求打开 plan；结果总是调用时看到的模式。每次调用记下会话的 `live_mode` 入口（agents.md §4.1.3）。
+#[derive(Default)]
+struct ModeTool {
+    kept: std::sync::Mutex<Option<Arc<dyn rust_cli_kernel_api::session_ops::LiveMode>>>,
+}
 
 #[async_trait::async_trait]
 impl Tool for ModeTool {
+    fn classifier_input(
+        &self,
+        _input: &serde_json::Value,
+    ) -> rust_cli_kernel_api::classifier::ClassifierInput {
+        rust_cli_kernel_api::classifier::ClassifierInput::Skip
+    }
+
     fn name(&self) -> &str {
         "Mode"
     }
@@ -51,10 +61,12 @@ impl Tool for ModeTool {
         _progress: tokio::sync::mpsc::Sender<ToolProgress>,
     ) -> Result<ToolOutput, ToolError> {
         let seen = format!("{:?}", context.mode);
+        *rust_cli_base::sync::LockUnpoisoned::lock_unpoisoned(&self.kept) =
+            context.session_ops.live_mode();
         if input.get("plan").is_some() {
             context
                 .session_ops
-                .set_plan(true)
+                .set_plan(true, &context.tool_use)
                 .await
                 .map_err(|error| ToolError::Failed {
                     message: error.to_string(),
@@ -90,12 +102,22 @@ fn spawn(
     model: &Arc<ScriptedModel>,
     mode: PermissionMode,
 ) -> Session {
+    spawn_with(scope, store, model, mode, Arc::new(ModeTool::default()))
+}
+
+fn spawn_with(
+    scope: &TaskScope,
+    store: &Arc<MemoryStore>,
+    model: &Arc<ScriptedModel>,
+    mode: PermissionMode,
+    tool: Arc<ModeTool>,
+) -> Session {
     let ids = Arc::new(SequentialIds::default());
     let env = Arc::new(UnusedEnvironment);
     let runner = Arc::new(QueryLoop::new(QueryParts {
         model: model.clone(),
         context: Arc::new(FixedContext(Vec::new())),
-        tools: Arc::new(ListTools(vec![Arc::new(ModeTool)])),
+        tools: Arc::new(ListTools(vec![tool])),
         executor: Arc::new(DirectExecutor),
         compactor: Arc::new(NeverCompact),
         hooks: Arc::new(NoHooks),
@@ -106,10 +128,13 @@ fn spawn(
         operations: rust_cli_kernel_api::env::Operations::new(Generation::new("g1"), ids.clone()),
         non_interactive: false,
         limits: rust_cli_query::RequestLimits::default(),
+        prefixes: None,
     }));
     let env = Arc::new(UnusedEnvironment);
     Session::spawn(
         SessionDeps {
+            journal: Arc::new(rust_cli_kernel_api::input_journal::NoJournal),
+            policy: rust_cli_kernel_api::session_policy::SessionPolicy::default(),
             agents: Arc::new(rust_cli_kernel_api::agents::NoAgentSignals),
             cron: Arc::new(rust_cli_kernel_api::cron::NoCron),
             store: store.clone(),
@@ -117,6 +142,7 @@ fn spawn(
             runner,
             compactor: Arc::new(NeverCompact),
             machines: rust_cli_kernel_api::testing::environments(env),
+            tools: Arc::new(rust_cli_kernel_api::testing::NoTools),
             max_turns: None,
             hooks: Arc::new(NoHooks),
             commands: Arc::new(rust_cli_kernel_api::user_command::NoUserCommands),
@@ -132,17 +158,33 @@ fn spawn(
             directory_rules: Arc::new(rust_cli_kernel_api::orchestration::NoDirectoryRules),
             peers: crate::PeerDeps::off(),
             detached: None,
+            hold_queue: false,
+            forks: Arc::default(),
+            frontend_prompt: None,
         },
         SessionState {
+            pending_inputs: Vec::new(),
             meta: meta(),
             messages: Vec::new(),
             earlier: Vec::new(),
             selection: selection(),
             mode: mode.into(),
             checkpoints: Vec::new(),
+            reverted: Vec::new(),
             start: StartSource::Startup,
             turn: None,
             last_turn_failed: false,
+            turns: Vec::new(),
+            inputs: Vec::new(),
+            sources: Vec::new(),
+            output_heads: Vec::new(),
+            tool_times: Vec::new(),
+            plans: Vec::new(),
+            draft: None,
+            additional_directories: Vec::new(),
+            preferences: Default::default(),
+            session_rules: Vec::new(),
+            prompt: crate::PromptPin::created(Default::default()),
         },
         Opened::Created,
     )
@@ -152,7 +194,10 @@ fn spawn(
 async fn a_tool_changes_the_mode_for_the_rest_of_the_turn() {
     let scope = TaskScope::root("test", |_| {});
     let store = Arc::new(MemoryStore::default());
-    store.create(meta()).await.unwrap();
+    store
+        .create(meta(), rust_cli_kernel_api::testing::no_facts())
+        .await
+        .unwrap();
     let model = Arc::new(ScriptedModel::new(vec![
         tool_use_response("toolu_1", "Mode", &json!({"plan": true})),
         tool_use_response("toolu_2", "Mode", &json!({})),
@@ -165,8 +210,9 @@ async fn a_tool_changes_the_mode_for_the_rest_of_the_turn() {
             id: CommandId::new("c1"),
             command: Command::Submit {
                 text: "plan it".to_owned(),
-                attachments: Vec::new(),
+                extras: Default::default(),
                 delivery: Delivery::Queue,
+                target: None,
             },
         })
         .await;
@@ -186,7 +232,7 @@ async fn a_tool_changes_the_mode_for_the_rest_of_the_turn() {
     // 修复线 F20：只打开 plan；权限模式不变，事件是 PlanChanged。
     assert!(
         seen.iter()
-            .any(|event| matches!(event, KernelEvent::PlanChanged { enabled: true }))
+            .any(|event| matches!(event, KernelEvent::PlanChanged { enabled: true, .. }))
     );
     assert!(
         !seen
@@ -220,7 +266,10 @@ async fn a_tool_changes_the_mode_for_the_rest_of_the_turn() {
 async fn user_mode_switches_write_the_project_mode() {
     let scope = TaskScope::root("test", |_| {});
     let store = Arc::new(MemoryStore::default());
-    store.create(meta()).await.unwrap();
+    store
+        .create(meta(), rust_cli_kernel_api::testing::no_facts())
+        .await
+        .unwrap();
     let model = Arc::new(ScriptedModel::new(Vec::new()));
     let session = spawn(&scope, &store, &model, PermissionMode::Default);
     let switches = [
@@ -281,4 +330,67 @@ async fn user_mode_switches_write_the_project_mode() {
     );
     let view = session.view().await.unwrap();
     assert_eq!((view.mode, view.plan), (PermissionMode::DontAsk, false));
+}
+
+/// 会话级的模式入口（agents.md §4.1.3）：工具调用时拿到的 `live_mode` 在回合结束之后照样能问，`SetMode` 之后读到新模式；
+/// 子代理派生时拿走它，跟随父会话此刻的模式。修 bug 之前没有这个入口，子代理的模式在派生时定下。
+#[tokio::test]
+async fn the_live_mode_follows_the_session_after_the_turn_ends() {
+    let scope = TaskScope::root("test", |_| {});
+    let store = Arc::new(MemoryStore::default());
+    store
+        .create(meta(), rust_cli_kernel_api::testing::no_facts())
+        .await
+        .unwrap();
+    let model = Arc::new(ScriptedModel::new(vec![
+        tool_use_response("toolu_1", "Mode", &json!({})),
+        text_response(&["done"]),
+    ]));
+    let tool = Arc::new(ModeTool::default());
+    let session = spawn_with(
+        &scope,
+        &store,
+        &model,
+        PermissionMode::AcceptEdits,
+        tool.clone(),
+    );
+    let mut events = session.subscribe(Some(0));
+    let submit = |id: &str, command: Command| CommandEnvelope {
+        id: CommandId::new(id),
+        command,
+    };
+    session
+        .send(submit(
+            "c1",
+            Command::Submit {
+                text: "go".to_owned(),
+                extras: Default::default(),
+                delivery: Delivery::Queue,
+                target: None,
+            },
+        ))
+        .await;
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(5), events.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .event;
+        if matches!(event, KernelEvent::TurnFinished { .. }) {
+            break;
+        }
+    }
+    let live = rust_cli_base::sync::LockUnpoisoned::lock_unpoisoned(&tool.kept)
+        .clone()
+        .expect("the tool call got a live mode");
+    assert_eq!(live.mode().await, Some(PermissionMode::AcceptEdits));
+    session
+        .send(submit(
+            "c2",
+            Command::SetMode {
+                mode: PermissionMode::BypassPermissions,
+            },
+        ))
+        .await;
+    assert_eq!(live.mode().await, Some(PermissionMode::BypassPermissions));
 }

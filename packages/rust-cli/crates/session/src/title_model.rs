@@ -129,6 +129,8 @@ impl TitleModel {
                 session: session.clone(),
                 run: run.cloned(),
                 agent: None,
+                // 标题只给顶层会话起
+                root: None,
             },
         );
         // 修 bug（工作线 F97，titles.md §3）：目录模型的 Provider 补丁以配置的上限改写 max_tokens，这次请求自己的

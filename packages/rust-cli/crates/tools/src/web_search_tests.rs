@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use rust_cli_base::models::GLM_5_3;
+use rust_cli_base::models::{GLM_5_3, OPUS_5_5};
 use rust_cli_kernel_api::message::{StopReason, Usage};
 use rust_cli_kernel_api::model::{BlockDelta, ModelEvent, QuerySource};
 use rust_cli_kernel_api::side_request::SideSource;
@@ -64,6 +64,29 @@ fn search_response() -> Vec<Result<ModelEvent, rust_cli_kernel_api::model::Model
         }),
         Ok(ModelEvent::MessageStop),
     ]
+}
+
+/// 子代理里的 WebSearch 的旁路请求带顶层会话（21 §14）：经宿主取账号凭据的来源按它找会话；以前只带子会话，子代理里取不到凭据。
+#[tokio::test]
+async fn a_side_request_in_a_subagent_names_the_root_session() {
+    let model = Arc::new(ScriptedModel::new(vec![search_response()]));
+    let tool = WebSearchTool::new(SideModel {
+        model: model.clone(),
+        selection: selection().into(),
+    });
+    let (progress, _) = mpsc::channel(1);
+    let context = ToolUseContext {
+        agent: Some(rust_cli_kernel_api::ids::AgentId::new("agent_1")),
+        root: Some(rust_cli_kernel_api::ids::SessionId::new("sess_root")),
+        ..Ctx::new(Arc::new(ScriptedInteractions::default())).build()
+    };
+    tool.call(json!({"query": "rust lang"}), context, progress)
+        .await
+        .unwrap();
+    assert_eq!(
+        model.requests()[0].options.root,
+        Some(rust_cli_kernel_api::ids::SessionId::new("sess_root"))
+    );
 }
 
 #[tokio::test]
@@ -225,27 +248,30 @@ async fn the_side_request_uses_the_current_main_model() {
     assert_eq!(model.requests()[0].selection, current);
 }
 
-/// 有卡片形状时（GLM 按 opus，工作线 F121）effort 取卡片（现在的卡片是 medium）；max_tokens 不取卡片，照 Node 是
-/// 4096（工作线 F90，修改：以前取卡片的 128000）。
+/// 有自己卡片的模型（卡片路）effort 取卡片（现在的卡片是 medium）；max_tokens 不取卡片，照 Node 是 4096（工作线 F90，
+/// 修改：以前取卡片的 128000）。MO-1（model-options.md §4.2）：GLM 没有自己的卡片（配置路），不写 effort——F121 时借
+/// opus 的卡片写 medium。
 #[tokio::test]
 async fn the_side_request_takes_the_effort_from_the_model_card() {
-    let model = Arc::new(ScriptedModel::new(vec![search_response()]));
-    let tool = WebSearchTool::new(SideModel {
-        model: model.clone(),
-        selection: rust_cli_kernel_api::model::ModelSelection::new(
-            "anthropic".to_owned(),
-            GLM_5_3.to_owned(),
-        )
-        .into(),
-    });
-    let (progress, _) = mpsc::channel(1);
-    let context = Ctx::new(Arc::new(ScriptedInteractions::default())).build();
-    tool.call(json!({"query": "q"}), context, progress)
-        .await
-        .unwrap();
-    let request = &model.requests()[0];
-    assert_eq!(request.max_tokens, 4096);
-    assert_eq!(request.options.effort.as_deref(), Some("medium"));
+    for (model_id, effort) in [(OPUS_5_5, Some("medium")), (GLM_5_3, None)] {
+        let model = Arc::new(ScriptedModel::new(vec![search_response()]));
+        let tool = WebSearchTool::new(SideModel {
+            model: model.clone(),
+            selection: rust_cli_kernel_api::model::ModelSelection::new(
+                "anthropic".to_owned(),
+                model_id.to_owned(),
+            )
+            .into(),
+        });
+        let (progress, _) = mpsc::channel(1);
+        let context = Ctx::new(Arc::new(ScriptedInteractions::default())).build();
+        tool.call(json!({"query": "q"}), context, progress)
+            .await
+            .unwrap();
+        let request = &model.requests()[0];
+        assert_eq!(request.max_tokens, 4096, "{model_id}");
+        assert_eq!(request.options.effort.as_deref(), effort, "{model_id}");
+    }
 }
 
 /// 修复线 F23：WebSearch 只在生效配置 `supportsNativeWebSearch` 为真时发给模型（主循环按它去掉，tools-more.md §5）；
@@ -350,4 +376,43 @@ async fn the_side_request_caps_max_tokens_at_the_configured_output_limit() {
     assert_eq!(run(Some(true), Some(4096)).await, 4096);
     assert_eq!(run(Some(true), None).await, 4096);
     assert_eq!(run(None, None).await, 4096);
+}
+
+/// MO-2（model-options.md §4.4、§12.2，D5）：配置路（没有自己的卡片）的旁路请求取 provider 的第一档（Node 的辅助调用），补丁按
+/// 它求值；卡片路照会话的档位。修改：以前都用会话的档位。
+#[tokio::test]
+async fn the_side_request_takes_the_first_level_on_the_config_path() {
+    let levels = |names: &[&str]| Some(names.iter().map(|name| (*name).to_owned()).collect());
+    for (model_id, offered, expected) in [
+        (GLM_5_3, levels(&["low", "high", "max"]), "low"),
+        (
+            OPUS_5_5,
+            levels(&["low", "medium", "high", "xhigh", "max"]),
+            "max",
+        ),
+    ] {
+        let model = Arc::new(ScriptedModel::new(vec![search_response()]).levels(offered));
+        let tool = WebSearchTool::new(SideModel {
+            model: model.clone(),
+            selection: rust_cli_kernel_api::model::ModelSelection {
+                reasoning: Some("max".to_owned()),
+                ..rust_cli_kernel_api::model::ModelSelection::new(
+                    "zai".to_owned(),
+                    model_id.to_owned(),
+                )
+            }
+            .into(),
+        });
+        let (progress, _) = mpsc::channel(1);
+        let context = Ctx::new(Arc::new(ScriptedInteractions::default())).build();
+        tool.call(json!({"query": "q"}), context, progress)
+            .await
+            .unwrap();
+        let request = &model.requests()[0];
+        assert_eq!(
+            request.selection.reasoning.as_deref(),
+            Some(expected),
+            "{model_id}"
+        );
+    }
 }

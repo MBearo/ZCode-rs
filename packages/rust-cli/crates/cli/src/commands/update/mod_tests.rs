@@ -286,12 +286,28 @@ fn the_update_command_is_parsed_like_commander() {
     assert_eq!(parse(&args(&["login"])), None);
 }
 
+/// `zcode update` 的查询（[`Lookup`]）：注册表的根是 `url`。
+async fn run_command(
+    command_: Command,
+    env: &rust_cli_base::secret::EnvSnapshot,
+    url: &str,
+    out: &mut Vec<u8>,
+) -> Result<u8> {
+    let egress = egress().await;
+    let lookup = Lookup {
+        egress: &egress,
+        registry: url,
+    };
+    command(command_, env, "0.1.46", lookup, out).await
+}
+
 #[tokio::test]
 async fn the_update_command_without_a_marker_asks_for_a_manual_update() {
     let mut out = Vec::new();
-    let error = command(
+    let error = run_command(
         Command::Run,
         &rust_cli_base::secret::EnvSnapshot::default(),
+        "http://127.0.0.1:9",
         &mut out,
     )
     .await
@@ -303,9 +319,10 @@ async fn the_update_command_without_a_marker_asks_for_a_manual_update() {
     assert!(out.is_empty());
     let mut help = Vec::new();
     assert_eq!(
-        command(
+        run_command(
             Command::Help,
             &rust_cli_base::secret::EnvSnapshot::default(),
+            "http://127.0.0.1:9",
             &mut help
         )
         .await
@@ -318,21 +335,61 @@ async fn the_update_command_without_a_marker_asks_for_a_manual_update() {
     );
 }
 
-/// 交接变量（update.md §8.1，F66）：`zcode update` 写 `latest`；选择屏的 Update now 写选择屏上的最新版本。都以 0 返回、
-/// 不起包管理器（标记里的 npm 不在 PATH 上，真起了会报错）。
+/// `zcode update` 先查最新版本（update.md §9）：不比在跑的新时说已是最新、不装（交接文件也不写）；查不到时报错、不装。
 #[tokio::test]
-async fn the_handoff_carries_latest_for_the_command_and_the_prompted_version_for_update_now() {
+async fn the_update_command_checks_the_latest_version_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let handoff_path = dir.path().join("zcode-update-1.json");
+    let env = marked().with_var(handoff::VARIABLE, &handoff_path.display().to_string());
+    let same = registry("0.1.46");
+    let mut out = Vec::new();
+    assert_eq!(
+        run_command(Command::Run, &env, &same.url, &mut out)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "ZCode is up to date (0.1.46).\n"
+    );
+    assert!(!handoff_path.exists());
+    let mut out = Vec::new();
+    let error = run_command(Command::Run, &env, "http://127.0.0.1:9", &mut out)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .starts_with("Error: Could not check the latest version: "),
+        "{error}"
+    );
+    assert!(out.is_empty());
+    assert!(!handoff_path.exists());
+}
+
+/// 交接变量（update.md §8.1，F66）：`zcode update` 写查到的最新版本（以前写 `latest`）；选择屏的 Update now 写选择屏上的
+/// 最新版本。都以 0 返回、不起包管理器（标记里的 npm 不在 PATH 上，真起了会报错）。
+#[tokio::test]
+async fn the_handoff_carries_the_checked_version_for_the_command_and_the_prompted_version_for_update_now()
+ {
     let dir = tempfile::tempdir().unwrap();
     let handoff_path = dir.path().join("zcode-update-1.json");
     let env = marked()
         .with_var(handoff::VARIABLE, &handoff_path.display().to_string())
         .with_var("PATH", &dir.path().display().to_string());
+    let newer = registry("0.1.48");
     let mut out = Vec::new();
-    assert_eq!(command(Command::Run, &env, &mut out).await.unwrap(), 0);
+    assert_eq!(
+        run_command(Command::Run, &env, &newer.url, &mut out)
+            .await
+            .unwrap(),
+        0
+    );
     assert!(out.is_empty());
     assert_eq!(
         std::fs::read_to_string(&handoff_path).unwrap(),
-        "{\"version\":\"latest\"}\n"
+        "{\"version\":\"0.1.48\"}\n"
     );
     std::fs::remove_file(&handoff_path).unwrap();
 

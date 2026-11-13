@@ -9,8 +9,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::env::EnvPath;
 use crate::env_files::{PathFacts, PathStyle};
-use crate::ids::{AgentId, SessionId};
+use crate::ids::{AgentId, SessionId, ToolUseId};
 use crate::permission::PermissionMode;
+use crate::store::{Fact, entry_kinds};
+use crate::tool::ToolOutput;
 
 /// `plan_mode_reentry` attachment 的来源（context 产生、会话 actor 提交时清标志，同一个名字）。
 pub const REENTRY_SOURCE: &str = "plan_mode_reentry";
@@ -184,6 +186,71 @@ impl PlanFiles {
                     || (name.starts_with(&format!("{session}-agent-")) && name.ends_with(".md"))
             }
         }
+    }
+}
+
+/// 工具结果的 `display` 里 ExitPlanMode 拿给用户批准的计划的键（docs/specs/rust-cli/session-lifecycle.md §10.43）。
+pub const DISPLAY_KEY: &str = "plan";
+
+/// ExitPlanMode 拿给用户批准的计划（session-lifecycle.md §10.43）：这次调用读到的计划文件的内容与位置。活会话里它在 `ToolDone` 的
+/// `output.display`；与这次调用的结果同批落成本工程的 entry（`rust-cli/plan`，键是调用 id），冷读由 [`crate::store::LoadedSession::plans`]
+/// 还原，会话的视图带上（[`crate::session_api::SessionView::plans`]）。计划文件之后会被改写，所以冷读不再读它。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShownPlan {
+    pub tool_use: ToolUseId,
+    /// 计划文件的内容。
+    pub plan: String,
+    /// 计划文件的位置。
+    pub path: String,
+}
+
+/// display 与 entry 里的写法：调用 id 不重复写（display 属于这次调用，entry 的键就是它）。
+#[derive(Serialize, Deserialize)]
+struct Shown {
+    plan: String,
+    path: String,
+}
+
+impl ShownPlan {
+    /// 写进 ExitPlanMode 的结果的 `display`（保留别的键）。
+    pub fn attach(plan: String, path: String, mut output: ToolOutput) -> ToolOutput {
+        output.display[DISPLAY_KEY] =
+            serde_json::to_value(Shown { plan, path }).unwrap_or_default();
+        output
+    }
+
+    /// 这次调用的结果里的计划；没有时为 None。同批落库的事实（[`Self::fact`]）与会话的视图（工具结束时记下）都取它。
+    pub fn of(tool_use: &ToolUseId, output: &ToolOutput) -> Option<Self> {
+        let Shown { plan, path } =
+            serde_json::from_value(output.display.get(DISPLAY_KEY)?.clone()).ok()?;
+        Some(Self {
+            tool_use: tool_use.clone(),
+            plan,
+            path,
+        })
+    }
+
+    /// 与这次调用的结果同批提交的 entry（`RunLedger` 在工具结束时取出）。
+    pub fn fact(&self) -> Fact {
+        Fact::Entry {
+            kind: entry_kinds::PLAN.to_owned(),
+            id: self.tool_use.as_str().to_owned(),
+            data: serde_json::to_value(Shown {
+                plan: self.plan.clone(),
+                path: self.path.clone(),
+            })
+            .unwrap_or_default(),
+        }
+    }
+
+    /// 读回 [`Self::fact`] 写的 entry（`SessionStore::entries` 的一项）；形状不对时为 None。
+    pub fn from_entry(id: &str, data: &serde_json::Value) -> Option<Self> {
+        let Shown { plan, path } = serde_json::from_value(data.clone()).ok()?;
+        Some(Self {
+            tool_use: ToolUseId::new(id),
+            plan,
+            path,
+        })
     }
 }
 

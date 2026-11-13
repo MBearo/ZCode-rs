@@ -10,6 +10,8 @@ import { pathToFileURL } from "node:url";
 
 /** 快照覆盖的 trait：文件 → trait 名。 */
 export const PORT_TRAITS = {
+  "crates/kernel-api/src/store.rs": ["SessionStore", "ArtifactStore"],
+  "crates/kernel-api/src/input_journal.rs": ["InputJournal"],
   "crates/kernel-api/src/machine.rs": [
     "EnvInfo",
     "Files",
@@ -24,7 +26,13 @@ export const PORT_TRAITS = {
   "crates/kernel-api/src/mcp.rs": ["McpTransport"],
   "crates/kernel-api/src/controller_services.rs": ["Fetch"],
   "crates/kernel-api/src/env_registry.rs": ["EnvironmentRegistry"],
-  "crates/exec-transport/src/link.rs": ["FrameSink", "FrameSource", "Link", "Listener", "Connector"],
+  "crates/exec-transport/src/link.rs": [
+    "FrameSink",
+    "FrameSource",
+    "Link",
+    "Listener",
+    "Connector",
+  ],
   // F128（remote-exec.md §15.3）：部署器从 exec-transport 移到 machines。
   "crates/machines/src/provision.rs": ["Provisioner"],
   // F100（remote-exec.md §26.7）：执行器产物的来源，cli 实现、ssh-connect 用。

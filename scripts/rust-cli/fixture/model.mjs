@@ -11,9 +11,9 @@ import { EventEmitter, once } from "node:events";
 // ── 脚本一侧的模型 ID 与主机（工作线 F121，docs/specs/rust-cli/README.md §4.1 第 6 条）：与 Rust 的 base `models`、
 // `hosts` 同值；边界检查只许它们出现在这里。──
 
-/** 第一方的缺省模型（同 base `models::GLM_5_3`）：GLM 按 opus 的卡片形状发请求（model.md §11.1）。 */
+/** 第一方的缺省模型（同 base `models::GLM_5_3`）：推理字段只照配置，内核行为借 opus 的卡片（model.md §11.1）。 */
 export const GLM_5_3 = "glm-5.3";
-/** 有卡片的模型（同 base `models::OPUS_5_5`）：只有测这张卡片自己的值（身份、上限）时用它。 */
+/** 有卡片的模型（同 base `models::OPUS_5_5`）：只有测这张卡片自己的值（身份、上限、卡片路的请求参数）时用它。 */
 export const OPUS_5_5 = "claude-opus-5-5";
 /** 同 base `models` 里的同名常量：GLM 的别的 ID、账号 provider 里大写的写法、Provider 夹具里的模型。 */
 export const GLM_5 = "glm-5";
@@ -91,14 +91,19 @@ export const COMPACT_PROMPT = "CRITICAL: Respond with TEXT ONLY. Do NOT call any
 export const SUBAGENT_AUTHORITY = "Messages from the agent that launched you";
 
 /**
+ * 压缩的摘要请求：与主请求同 system、同工具（compact.md §3），靠最后一条 user 消息里的摘要提示认出（后面可能还接着 `role: system` 的提醒）。
+ */
+export function isCompactSummary(body) {
+  const lastUser = (body?.messages ?? []).findLast((message) => message?.role === "user");
+  return JSON.stringify(lastUser ?? "").includes(COMPACT_PROMPT);
+}
+
+/**
  * 请求类别 main / subagent / side：最后一条 user 消息带压缩摘要提示的是 side；否则 system 含子代理权限句的是
  * subagent；再否则带普通工具（没有 `type` 的工具定义）的是 main，其余是 side。场景可以传自己的 classify 覆盖。
  */
 export function classifyRequest(_headers, body) {
-  // 压缩的摘要请求与主请求同 system、同工具（compact.md §3），靠最后一条 user 消息里的摘要提示认出
-  //（后面可能还接着 `role: system` 的提醒）。
-  const lastUser = (body?.messages ?? []).findLast((message) => message?.role === "user");
-  if (JSON.stringify(lastUser ?? "").includes(COMPACT_PROMPT)) return "side";
+  if (isCompactSummary(body)) return "side";
   const system = Array.isArray(body?.system) ? body.system : [body?.system];
   if (system.some((block) => String(block?.text ?? block ?? "").includes(SUBAGENT_AUTHORITY)))
     return "subagent";

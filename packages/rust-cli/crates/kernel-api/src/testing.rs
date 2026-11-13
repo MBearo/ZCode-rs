@@ -1,10 +1,12 @@
 //! 测试用的假端口（feature `testing`）。各 crate 的测试共用，不进生产构建。
 
+mod artifacts;
 mod clocks;
 mod closing;
 mod contexts;
 mod cron_store;
 mod env;
+mod frontend_prompt;
 mod gate;
 mod interactions;
 mod machines;
@@ -17,15 +19,18 @@ mod run;
 mod scripted_model;
 mod session;
 mod store;
+pub mod store_contract;
 mod store_proxy;
 
+pub use artifacts::MemoryArtifacts;
 pub use clocks::{FixedClock, ManualClock, StepClock, TokioClock};
 pub use closing::ClosingEnvironment;
 pub use contexts::tool_use_context;
 pub use cron_store::MemoryCronStore;
 pub use env::{FactsEnvironment, UnusedEnvironment};
+pub use frontend_prompt::EchoFrontend;
 pub use gate::FixedGate;
-pub use interactions::{AskOverride, NoOneToAsk, ScriptedInteractions};
+pub use interactions::{AskOverride, NoOneToAsk, ScriptedInteractions, asked_by};
 pub use machines::TestMachines;
 pub use memory_env::MemoryEnvironment;
 pub use notices::{NoticeEnvironment, shell_notice};
@@ -33,8 +38,8 @@ pub use overrides::{HandleOverride, RegistryOverride, SinkOverride};
 pub use round_trip::RoundTripEnv;
 pub use run::{DirectExecutor, FakeTool, ListTools, RecordingSink};
 pub use scripted_model::ScriptedModel;
-pub use session::{NoSession, OpsOverride};
-pub use store::{MemoryArtifacts, MemoryStore};
+pub use session::{ModeCell, NoSession, OpsOverride};
+pub use store::MemoryStore;
 pub use store_proxy::{StoreCall, StoreHooks, StoreProxy};
 
 use std::sync::Arc;
@@ -156,7 +161,16 @@ pub fn tool_use_response(
     name: &str,
     input: &Value,
 ) -> Vec<Result<ModelEvent, ModelError>> {
-    vec![
+    tool_use_chunks(id, name, &[&input.to_string()])
+}
+
+/// 一次 tool_use 响应，输入的 JSON 文本按 `chunks` 分片流出。
+pub fn tool_use_chunks(
+    id: &str,
+    name: &str,
+    chunks: &[&str],
+) -> Vec<Result<ModelEvent, ModelError>> {
+    let mut events = vec![
         start("scripted"),
         Ok(ModelEvent::BlockStart {
             index: 0,
@@ -166,21 +180,35 @@ pub fn tool_use_response(
                 input: Value::Object(serde_json::Map::new()),
             },
         }),
+    ];
+    events.extend(chunks.iter().map(|chunk| {
         Ok(ModelEvent::BlockDelta {
             index: 0,
-            delta: BlockDelta::InputJson(input.to_string()),
-        }),
+            delta: BlockDelta::InputJson((*chunk).to_owned()),
+        })
+    }));
+    events.extend([
         Ok(ModelEvent::BlockStop { index: 0 }),
         Ok(ModelEvent::MessageDelta {
             stop_reason: Some(StopReason::ToolUse),
             usage: Usage::default(),
         }),
         Ok(ModelEvent::MessageStop),
-    ]
+    ]);
+    events
 }
 
 pub fn selection() -> ModelSelection {
     ModelSelection::new("fixture".to_owned(), "scripted".to_owned())
+}
+
+/// 没有事实的一批（测试里只建会话、没有初始事实时用）。
+pub fn no_facts() -> crate::store::FactBatch {
+    crate::store::FactBatch {
+        command: None,
+        facts: Vec::new(),
+        turn: None,
+    }
 }
 
 /// 固定 system 段、没有 attachment 的上下文。
@@ -242,10 +270,11 @@ impl Compactor for NeverCompact {
         false
     }
 
-    async fn compact(
+    async fn compact_metered(
         &self,
         _request: CompactRequest,
         _cancel: CancellationToken,
+        _meter: &dyn crate::compaction::CompactMeter,
     ) -> Result<CompactResult, OrchestrationError> {
         Err(OrchestrationError::Unsupported {
             what: "fake compactor".to_owned(),

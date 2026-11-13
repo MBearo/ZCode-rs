@@ -108,3 +108,20 @@ fn only_mid_turn_steps_are_considered() {
     history.push(human());
     assert!(announce(&history, true).is_none());
 }
+
+/// Skill 载入的正文是排在工具结果之后的 meta 消息，这一步仍是工具结果之后（context.md §4 的表）。修 bug：以前只看最后一条
+/// 非 attachment 的消息，Skill 调用之后的那一步不提醒，提醒晚到了下一个普通工具之后。
+#[test]
+fn a_skill_body_after_the_tool_result_is_still_mid_turn() {
+    let mut history = silent_calls(5);
+    history.push(Message::User(UserMessage {
+        id: MessageId::new("m"),
+        content: vec![ContentBlock::Text {
+            text: "Base directory for this skill: /s\n\nBody".to_owned(),
+        }],
+        origin: UserOrigin::Meta {
+            source: "skill".to_owned(),
+        },
+    }));
+    assert!(announce(&history, true).is_some());
+}

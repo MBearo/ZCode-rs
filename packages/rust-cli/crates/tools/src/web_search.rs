@@ -5,6 +5,7 @@
 //! （工作线 F90）；结果文本的写法见 spec（tools-more.md §5、D53）。非 Anthropic 协议由模型适配器报 `Unsupported`，工具把它
 //! 作为错误交给模型。
 
+use rust_cli_kernel_api::classifier::ClassifierInput;
 use rust_cli_kernel_api::message::ContentBlock;
 use rust_cli_kernel_api::model::{ApiMessage, ModelRequest, ServerTool, SystemBlock};
 use rust_cli_kernel_api::permission::{PermissionDecision, PermissionRule};
@@ -129,7 +130,7 @@ impl WebSearchTool {
         // 修 bug（L13 发现）：以前用组装时的 `side.selection`（启动时的默认模型），`/model` 切换后不跟。
         // 用主循环的当前模型，所以在请求时向会话 actor 取当前主模型，不经小模型
         // 槽位（model.md §6.1）；没有会话 owner 的测试替身取不到时才用组装时的值。
-        let selection = context
+        let mut selection = context
             .session_ops
             .view()
             .await
@@ -155,6 +156,13 @@ impl WebSearchTool {
         // 档位，`card_effort` 的注释）。
         let effort =
             rust_cli_prompts::models::card_effort(&selection.model, selection.reasoning.as_deref());
+        // 档位（model-options.md §4.4，D5）：配置路取 provider 的第一档（Node 的辅助调用），卡片路照会话的选择。
+        let offered = self.side.model.reasoning_levels(&selection).await;
+        selection.reasoning = rust_cli_prompts::models::side_reasoning(
+            &selection.model,
+            selection.reasoning.as_deref(),
+            offered.as_deref(),
+        );
         let mut request = ModelRequest::side(
             selection,
             SideSource::WebSearch,
@@ -172,6 +180,8 @@ impl WebSearchTool {
                 session: context.session.clone(),
                 run: Some(context.run.clone()),
                 agent: context.agent.clone(),
+                // 子代理里属于启动它的顶层会话：经宿主取账号凭据的来源按它找会话（21-request-auth.md §14）
+                root: context.root.clone(),
             },
         );
         request.options.effort = effort;
@@ -196,6 +206,10 @@ impl WebSearchTool {
 
 #[async_trait::async_trait]
 impl Tool for WebSearchTool {
+    fn classifier_input(&self, input: &Value) -> ClassifierInput {
+        ClassifierInput::field(input, "query")
+    }
+
     fn name(&self) -> &str {
         NAME
     }

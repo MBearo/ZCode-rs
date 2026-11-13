@@ -49,6 +49,13 @@ pub enum Request {
         workspace: Workspace,
         request: ReadText,
     },
+    /// 文件最后至多 `max_bytes` 字节（SMALL-4，docs/specs/rust-cli/session-lifecycle.md §10.44）。老执行器回 `unsupported`。
+    #[serde(rename = "files.read_tail")]
+    ReadTail {
+        workspace: Workspace,
+        path: String,
+        max_bytes: u64,
+    },
     #[serde(rename = "files.put_file")]
     PutFile {
         workspace: Workspace,
@@ -152,8 +159,14 @@ pub enum Request {
     /// `cwd` 所在仓库的 git 状态（F110，deployment.md §19.1）。
     #[serde(rename = "git.status")]
     GitStatus { workspace: Workspace, cwd: String },
+    /// `numstat_only`：只要增删行数（tui-display.md §2.6）；缺省 false，老的一端不认识它时照旧是全部。
     #[serde(rename = "git.diff")]
-    GitDiff { workspace: Workspace, cwd: String },
+    GitDiff {
+        workspace: Workspace,
+        cwd: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        numstat_only: bool,
+    },
     #[serde(rename = "git.worktree_create")]
     WorktreeCreate {
         context: OperationContext,
@@ -184,6 +197,7 @@ impl Request {
             Self::StatMany { .. } => Op::StatMany,
             Self::ListDir { .. } => Op::ListDir,
             Self::ReadText { .. } => Op::ReadText,
+            Self::ReadTail { .. } => Op::ReadTail,
             Self::PutFile { .. } => Op::PutFile,
             Self::Glob { .. } => Op::Glob,
             Self::ListFiles { .. } => Op::ListFiles,

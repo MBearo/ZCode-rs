@@ -2,16 +2,19 @@ use std::sync::Arc;
 
 use rust_cli_kernel_api::abort::{Abort, AbortReason};
 use rust_cli_kernel_api::env::{EnvPath, WorkspaceRef};
-use rust_cli_kernel_api::ids::{EnvironmentId, Generation, MessageId, RunId, SessionId};
+use rust_cli_kernel_api::ids::{EnvironmentId, Generation, MessageId, RunId, SessionId, ToolUseId};
 use rust_cli_kernel_api::message::{
     ContentBlock, Message, ToolResultContent, UserMessage, UserOrigin,
 };
-use rust_cli_kernel_api::model::{ApiRole, ModelError, ModelPort, QuerySource, SystemBlock};
+use rust_cli_kernel_api::model::{
+    ApiRole, BlockDelta, ModelError, ModelPort, QuerySource, SystemBlock,
+};
 use rust_cli_kernel_api::orchestration::{QueryError, QueryEvent, QueryRequest, QueryStop};
 use rust_cli_kernel_api::permission::PermissionMode;
 use rust_cli_kernel_api::testing::{
     DirectExecutor, FixedContext, ListTools, MemoryStore, NeverCompact, NoHooks, RecordingSink,
-    ScriptedModel, SequentialIds, UnusedEnvironment, selection, text_response, tool_use_response,
+    ScriptedModel, SequentialIds, UnusedEnvironment, selection, text_response, tool_use_chunks,
+    tool_use_response,
 };
 use rust_cli_kernel_api::tool::Tool;
 use serde_json::json;
@@ -38,6 +41,7 @@ pub(crate) fn parts(model: Arc<dyn ModelPort>, tools: Vec<Arc<dyn Tool>>) -> Que
         operations: rust_cli_kernel_api::env::Operations::new(Generation::new("g1"), ids),
         non_interactive: false,
         limits: crate::RequestLimits::default(),
+        prefixes: None,
     }
 }
 
@@ -136,6 +140,66 @@ async fn an_unknown_tool_gets_the_no_such_tool_result_and_the_model_continues() 
         ContentBlock::ToolResult { is_error: true, content, .. }
             if format!("{content:?}").contains("No such tool available: Read")
     ));
+}
+
+/// 工作线 F147（docs/specs/rust-cli/headless.md §3.7）：块一开始就转出 `BlockStart`（tool_use 带 ID 与名字），在它的
+/// 增量之前；`message` 与增量的相同。
+#[tokio::test]
+async fn a_block_start_is_emitted_before_its_deltas() {
+    let model = Arc::new(ScriptedModel::new(vec![
+        tool_use_chunks("toolu_1", "Read", &["{\"file_path\":", "\"a\"}"]),
+        text_response(&["done"]),
+    ]));
+    let (stop, sink) = run_once(model, Vec::new(), request("read a")).await;
+    assert_eq!(stop.unwrap(), QueryStop::Completed);
+    let streamed: Vec<QueryEvent> = sink
+        .events()
+        .into_iter()
+        .filter(|event| {
+            matches!(
+                event,
+                QueryEvent::BlockStart { .. } | QueryEvent::Delta { .. }
+            )
+        })
+        .collect();
+    let input = |text: &str| QueryEvent::Delta {
+        message: 0,
+        id: MessageId::new("msg_1"),
+        index: 0,
+        tool_use: Some(ToolUseId::new("toolu_1")),
+        delta: BlockDelta::InputJson(text.to_owned()),
+    };
+    assert_eq!(
+        streamed,
+        vec![
+            QueryEvent::BlockStart {
+                message: 0,
+                index: 0,
+                block: ContentBlock::ToolUse {
+                    id: ToolUseId::new("toolu_1"),
+                    name: "Read".to_owned(),
+                    input: json!({}),
+                },
+            },
+            input("{\"file_path\":"),
+            input("\"a\"}"),
+            QueryEvent::BlockStart {
+                message: 1,
+                index: 0,
+                block: ContentBlock::Text {
+                    text: String::new()
+                },
+            },
+            QueryEvent::Delta {
+                message: 1,
+                // 第二条 assistant：msg_2 是工具结果
+                id: MessageId::new("msg_3"),
+                index: 0,
+                tool_use: None,
+                delta: BlockDelta::Text("done".to_owned()),
+            },
+        ]
+    );
 }
 
 #[tokio::test]
@@ -321,5 +385,40 @@ async fn a_retry_notice_is_not_part_of_the_reply() {
             })
         ),
         "{events:?}"
+    );
+}
+
+/// 增量带它所属的 assistant 消息与工具调用（session-lifecycle.md §10.13，K-I3）：前端按它们把增量对到最后落成的行。
+/// 以前只有本回合内的响应序号与块序号，序号会漂（服务端块被去掉、冷读把 tool_use 挪到末尾）。
+#[tokio::test]
+async fn deltas_carry_the_assistant_message_and_the_tool_call() {
+    let model = Arc::new(ScriptedModel::new(vec![
+        tool_use_response("toolu_1", "Read", &json!({"file_path": "a"})),
+        text_response(&["done"]),
+    ]));
+    let (stop, sink) = run_once(model, Vec::new(), request("read a")).await;
+    assert_eq!(stop.unwrap(), QueryStop::Completed);
+    let assistants: Vec<_> = sink
+        .messages()
+        .iter()
+        .filter_map(|message| match message {
+            Message::Assistant(assistant) => Some(assistant.id.clone()),
+            _ => None,
+        })
+        .collect();
+    let deltas: Vec<_> = sink
+        .events()
+        .iter()
+        .filter_map(|event| match event {
+            QueryEvent::Delta { id, tool_use, .. } => Some((id.clone(), tool_use.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        deltas,
+        vec![
+            (assistants[0].clone(), Some(ToolUseId::new("toolu_1"))),
+            (assistants[1].clone(), None),
+        ]
     );
 }

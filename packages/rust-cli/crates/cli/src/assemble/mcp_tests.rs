@@ -402,3 +402,31 @@ async fn an_explicit_mcp_config_waits_up_to_mcp_timeout() {
     .await;
     assert_eq!(none.startup.prewait_ms, 2_000);
 }
+
+#[tokio::test]
+async fn connection_batch_sizes_are_positive_integers() {
+    // ext.md §3.3.4：至少 1，0、负数与读不出按没设（3 / 20）；科学计数法与 `parseInt` 照常。
+    let read = async |pairs: &[(&str, &str)]| {
+        let snapshot = vars(pairs);
+        let settings = settings(
+            &env(),
+            &workspace(),
+            (&McpFlags::default(), &[]),
+            &snapshot,
+            Vec::new(),
+            true,
+        )
+        .await;
+        (settings.batch.local, settings.batch.remote)
+    };
+    assert_eq!(read(&[]).await, (3, 20));
+    let set = |local, remote| {
+        [
+            ("MCP_SERVER_CONNECTION_BATCH_SIZE", local),
+            ("MCP_REMOTE_SERVER_CONNECTION_BATCH_SIZE", remote),
+        ]
+    };
+    assert_eq!(read(&set("5", "1e1")).await, (5, 10));
+    assert_eq!(read(&set("0", "-4")).await, (3, 20));
+    assert_eq!(read(&set("2abc", "x")).await, (2, 20));
+}

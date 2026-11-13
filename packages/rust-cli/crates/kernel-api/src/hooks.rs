@@ -109,6 +109,10 @@ pub struct HookContext {
     /// model.md §6.1、hooks.md §5.3）。调用方没有填时 hook 引擎用配置的回退值。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<crate::model::ModelSelection>,
+    /// 触发 hook 的运行所属的顶层会话：子代理里是启动它的会话；None 是事件的会话自己。prompt hook 的请求带上它，经宿主取账号凭据的来源
+    /// 按它找会话（docs/specs/rust-cli/platform.md §5.3）。不进 hook 的输入 JSON。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<SessionId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -184,6 +188,29 @@ pub struct HookOutcome {
     /// PermissionDenied 的 `retry`。
     #[serde(default)]
     pub retry: bool,
+    /// PermissionRequest 放行时 `updatedPermissions` 里的权限更新（docs/specs/rust-cli/hooks.md §6.2、permission-updates.md §2.4）：
+    /// 随 hook 对询问的回答交给交互的 owner，与询问的解决同一次落；没有人能回答时管线另请 owner 落。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remember: Vec<crate::permission_updates::PermissionUpdate>,
+    /// PermissionRequest 拒绝时的 `interrupt: true`：中止整个回合（hooks.md §6.2）。
+    #[serde(default)]
+    pub interrupt: bool,
+    /// 这次事件里真的跑了的 hook，按 `index`（hooks.md §14.2；只在 REPL 路径的事件给）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<crate::hook_runs::HookRun>,
+    /// Elicitation / ElicitationResult 的 `hookSpecificOutput`（`action` 与 `content`，docs/specs/rust-cli/ext.md §3.13.6）：几个 hook
+    /// 都给了时取最后一个。阻塞（`blocking_error`）优先于它。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elicitation: Option<ElicitationVerdict>,
+}
+
+/// Elicitation 类 hook 的结论：替用户回答（Elicitation）或换掉用户的回答（ElicitationResult）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ElicitationVerdict {
+    pub action: crate::mcp_ask::ElicitationAction,
+    /// 没给时为 None：ElicitationResult 沿用用户的内容。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<serde_json::Map<String, Value>>,
 }
 
 #[async_trait]
@@ -284,15 +311,21 @@ pub trait HookHttp: Send + Sync {
 /// 一条并入的插话：文本与排在它的 `queued_command` 之后提交的 hook 消息。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Steered {
+    pub command: Option<crate::ids::CommandId>,
     pub text: String,
     pub after: Vec<Message>,
+    /// 它的 `queued_command` attachment 用的消息 ID：输出端给出时，提交那条 attachment 的批次带这条插话的命令 ID（效果记录，
+    /// docs/specs/rust-cli/session-lifecycle.md §10.3，同 [`AbsorbedNotice::id`] 的配对）；None 时主循环自己取。
+    pub id: Option<MessageId>,
 }
 
 impl Steered {
     pub fn plain(text: String) -> Self {
         Self {
+            command: None,
             text,
             after: Vec::new(),
+            id: None,
         }
     }
 }

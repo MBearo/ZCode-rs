@@ -8,11 +8,14 @@ members = [
   "crates/fs",
   "crates/proc",
   "crates/net",
+  "crates/keyring",
   "crates/kernel-api",
   "crates/prompts",
-  "crates/node-store",
   "crates/node-records",
+  "crates/node-store",
+  "crates/pg-store",
   "crates/model",
+  "crates/request-security-edition",
   "crates/env-local",
   "crates/exec-wire",
   "crates/exec-transport",
@@ -20,10 +23,12 @@ members = [
   "crates/exec-server",
   "crates/env-remote",
   "crates/executor-host",
+  "crates/relay-connect",
   "crates/ssh-connect",
   "crates/machines",
   "crates/peers",
   "crates/policy",
+  "crates/classifier",
   "crates/hooks",
   "crates/context",
   "crates/tools",
@@ -35,12 +40,14 @@ members = [
   "crates/session",
   "crates/runtime",
   "crates/platform",
+  "crates/plugin-store",
   "crates/tui",
   "crates/tui-ports",
   "crates/tui-kit",
   "crates/headless",
   "crates/protocol-core",
   "crates/protocol-zcode",
+  "crates/protocol-v5",
   "crates/cli",
 ]
 # 第三方源码（rg、bfs、ugrep，docs/specs/rust-cli/embedded-search.md）：cli 的 path 依赖，不是成员——不受本工程的
@@ -109,6 +116,8 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 flate2 = "1"
 # Retry-After 的 HTTP-date 形式。
 httpdate = "1"
+# rust-cli-net：WS 服务端读升级请求的请求行与请求头（README §3.2.1）。Cargo.lock 里本来就有（hyper、tungstenite 用它）。
+httparse = "1.10"
 # rust-cli-tui、rust-cli-tui-kit：unix 上探测终端背景色（OSC 10/11）时的带超时 poll / read（tui-kit.md §2.2）。
 rustix = { version = "1", features = ["event"] }
 # rust-cli-tui：搜索按字素匹配（docs/specs/rust-cli/tui-input.md §2.3.3，F114）。
@@ -117,6 +126,9 @@ unicode-width = "0.2"
 # kernel-api `env_path::nfc`：工具路径参数的 NFC（docs/specs/rust-cli/tools-files.md §3.2）。
 # Cargo.lock 里本来就有（url → idna → idna_adapter），只打开内置数据，不引入新包。
 icu_normalizer = { version = "2.3", default-features = false, features = ["compiled_data"] }
+# 用户附上的图片发给模型之前的缩放与转码（rust-cli-tools 的 attachment_image，docs/specs/rust-cli/session-lifecycle.md §10.41）：
+# 只要 PNG、JPEG、GIF、BMP 的编解码（WebP 照 Node 原样发，不转码）。
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png"] }
 # 内容搜索：ripgrep 自己的搜索库（env-local 的 Grep，docs/specs/rust-cli/tools-files.md §3）。
 grep-matcher = "0.1"
 grep-regex = "0.1"
@@ -130,10 +142,23 @@ mimalloc = { version = "0.1.52", default-features = false }
 # env-local：持久定时任务文件的监听（.zcode/scheduled_tasks.json，docs/specs/rust-cli/tools-more.md §16.2）。
 notify = "8"
 regex = "1"
+# 百分号编码：JS 的 encodeURIComponent / decodeURIComponent（rust-cli-base `js::uri`）与两处自己的字符集（README §3.2.1）。
+# Cargo.lock 里本来就有（url 用它）。
+percent-encoding = "2.3"
+# rust-cli-base `frontmatter`：Markdown frontmatter 的 YAML（YAML 1.2 的核心 schema；重复的键取后一个要用 loader 的选项，
+# 所以另依赖它的解析器 crate，README §3.2.1）。
+saphyr = "0.3.3"
+saphyr-parser = "0.3.3"
 # rust-cli-platform：Provider 规则的 matcher 是 JS RegExp 语法（look-around），与 Host / Node 相同用 ECMAScript 语义。
 regress = "0.12"
 # rust-cli-platform：credentials.json 的 AES-256-GCM（与 rustls 共用同一个 ring）。
 ring = "0.17"
+# 只在 rust-cli-ext：MCP 的 JSON-RPC 会话层用官方 Rust SDK（docs/specs/rust-cli/ext.md §3.11）。只开 client：不要它自带的
+# stdio / HTTP 传输与 OAuth，传输接本工程的端口（经 proc 与 net）。它自己起任务，是 README §3.1 第 4 条的例外。
+# 钉死版本：次版本之间会改内部行为，升级时重核 ext.md §3.11 的差距表。
+rmcp = { version = "=3.9.0", default-features = false, features = ["client"] }
+# OAuth 2.0 的核心（PKCE、授权地址、换令牌与刷新）：MCP 远程服务器的授权，HTTP 经 net 的出口（ext.md §3.12.12）。
+oauth2 = { version = "5.0", default-features = false }
 # 只在 rust-cli-net。与 apps/zcode-cli-rust 同为 0.13；关闭 system-proxy（默认特性），代理只按显式配置。
 # rustls-no-provider 不自带算法，统一用 ring（与 rustls 的 ring 特性配套）。
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "socks"] }
@@ -142,13 +167,22 @@ rustls = { version = "0.23", default-features = false, features = ["ring"] }
 # （rustls-platform-verifier 在 wasm 上用它），不引入新包。
 webpki-root-certs = "1"
 # 只有 node-store 使用（spec §4：rusqlite 只在 sqlite / node-store）；bundled 自带 SQLite，不依赖系统库。
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.38", features = ["bundled"] }
+# 云会话库的异步驱动只归 pg-store，内核不依赖 SQL 或连接池。
+sea-query-rusqlite = { version = "=0.8.0", features = ["with-json", "with-chrono", "postgres-array"] }
+sea-orm = { version = "=2.0.4", default-features = false, features = ["runtime-tokio", "sqlx-postgres", "macros", "with-json", "with-chrono", "postgres-array"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "postgres", "json"] }
 serde = { version = "1", default-features = false, features = ["std"] }
 # preserve_order：JS 的 JSON 文本按插入顺序输出键（rust_cli_base::js::json），Node 记录逐字节一致依赖它。
 serde_json = { version = "1", features = ["preserve_order"] }
 # Node 迁移校验和 sha256(sql.trim())。
 sha2 = "0.10"
 tempfile = "3"
+# rust-cli（cli）：读执行器的 npm 平台包（remote-exec.md §26.4，README §3.2.1）。只用读法；关掉缺省的 xattr（只给 unpack 用）。
+tar = { version = "0.4.46", default-features = false }
+# 只在 rust-cli-plugin-store：插件的 zip 来源与 GitHub Archive 的解包（docs/specs/rust-cli/plugin-store.md §9.4，README §3.2.1）。
+# 只开 deflate（flate2 的缺省后端，与 cli 解 gzip 同一个）；只用读法，写文件经 fs。
+zip = { version = "8.6", default-features = false, features = ["deflate-flate2"] }
 # 只在测试：真实进程测试里现生成 CA 与服务器证书（docs/specs/rust-cli/config.md §5，F21）；与 rustls 共用 ring。
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring"] }
 thiserror = "2"
@@ -168,6 +202,9 @@ tokio = { version = "1", features = [
 ] }
 # 只用 CancellationToken。
 tokio-util = { version = "0.7", default-features = false }
+# 只在 rust-cli-net：WebSocket 的帧（README §3.2.1）。不要 `connect`（连接与 TLS 经出口的 HTTP 客户端），只要握手的 key
+# 与 accept 的算法（`handshake`）。
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 # 只用门面宏；订阅者由入口 crate 安装。
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 # rust-cli-proc 的 Job Object；cli 的系统时区与系统版本（`RtlGetVersion`，修复线 F65）。
@@ -184,14 +221,18 @@ windows-sys = { version = "0.61", features = [
 rust-cli-base = { path = "crates/base" }
 rust-cli-paths = { path = "crates/paths" }
 rust-cli-net = { path = "crates/net" }
+rust-cli-keyring = { path = "crates/keyring" }
 rust-cli-fs = { path = "crates/fs" }
 rust-cli-platform = { path = "crates/platform" }
+rust-cli-plugin-store = { path = "crates/plugin-store" }
 rust-cli-proc = { path = "crates/proc" }
 rust-cli-prompts = { path = "crates/prompts" }
 rust-cli-kernel-api = { path = "crates/kernel-api" }
-rust-cli-node-store = { path = "crates/node-store" }
 rust-cli-node-records = { path = "crates/node-records" }
+rust-cli-node-store = { path = "crates/node-store" }
+rust-cli-pg-store = { path = "crates/pg-store" }
 rust-cli-model = { path = "crates/model" }
+rust-cli-request-security-edition = { path = "crates/request-security-edition" }
 rust-cli-env-local = { path = "crates/env-local" }
 rust-cli-exec-wire = { path = "crates/exec-wire" }
 rust-cli-exec-transport = { path = "crates/exec-transport" }
@@ -200,9 +241,11 @@ rust-cli-exec-server = { path = "crates/exec-server" }
 rust-cli-env-remote = { path = "crates/env-remote" }
 rust-cli-executor-host = { path = "crates/executor-host" }
 rust-cli-machines = { path = "crates/machines" }
+rust-cli-relay-connect = { path = "crates/relay-connect" }
 rust-cli-ssh-connect = { path = "crates/ssh-connect" }
 rust-cli-peers = { path = "crates/peers" }
 rust-cli-policy = { path = "crates/policy" }
+rust-cli-classifier = { path = "crates/classifier" }
 rust-cli-hooks = { path = "crates/hooks" }
 rust-cli-context = { path = "crates/context" }
 rust-cli-tools = { path = "crates/tools" }
@@ -219,7 +262,38 @@ rust-cli-tui-kit = { path = "crates/tui-kit" }
 rust-cli-headless = { path = "crates/headless" }
 rust-cli-protocol-core = { path = "crates/protocol-core" }
 rust-cli-protocol-zcode = { path = "crates/protocol-zcode" }
+rust-cli-protocol-v5 = { path = "crates/protocol-v5" }
 
 [profile.release]
 lto = "thin"
 strip = true
+
+# 用户附上的图片的编解码在 debug 构建里也要快（E2E 跑 debug 的二进制，高分屏截图不开优化要好几秒，
+# docs/specs/rust-cli/session-lifecycle.md §10.41）：只给图片库与它用的压缩、解码库开优化，别的 crate 不变。
+[profile.dev.package.image]
+opt-level = 3
+[profile.dev.package.png]
+opt-level = 3
+[profile.dev.package.fdeflate]
+opt-level = 3
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+[profile.dev.package.zune-core]
+opt-level = 3
+[profile.dev.package.gif]
+opt-level = 3
+[profile.dev.package.color_quant]
+opt-level = 3
+[profile.dev.package.weezl]
+opt-level = 3
+[profile.dev.package.crc32fast]
+opt-level = 3
+[profile.dev.package.simd-adler32]
+opt-level = 3
+
+# vendor 的 crossterm（同版本，一处改动：Windows 的 alt 码报成按下，docs/specs/rust-cli/tui-input.md §9.1，修复线 F148）。
+# 来源与改动记在 vendor/sources.json；升级 crossterm 时同时更新那里并重新运行 scripts/rust-cli/vendor/fetch.mjs。
+[patch.crates-io]
+crossterm = { path = "vendor/crossterm" }

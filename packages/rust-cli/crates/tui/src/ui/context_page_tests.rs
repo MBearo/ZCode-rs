@@ -1,10 +1,11 @@
-//! 上下文的页（tui-panels.md §4.2；设计稿 D「方格图」）：面包屑、方格图与右边的图例、一句话、大纲的列、余量、建议；
-//! 窄时图例放到下面、一句话变短、去掉 note 与指向；没有窗口与超限。样本见 `context_tree_tests.rs` 的 [`sample`]。
+//! 设置的 Context 与 Details（tui-panels.md §4.2、§4.3；设计稿 D「方格图」）：Context 是方格图与右边的图例、一句话；Details
+//! 是大纲的列、余量、建议；窄时图例放到下面、一句话变短、去掉 note 与指向；没有窗口与超限。行照以前的页从第 3 列起（设置的
+//! 窗格排好之后去掉这 3 列，`settings/live.rs`）。样本见 `context_tree_tests.rs` 的 [`sample`]。
 use std::collections::BTreeSet;
 
 use rust_cli_kernel_api::context_usage::ContextUsage;
-use rust_cli_tui_kit::app::widgets::stats::Usage;
 use rust_cli_tui_kit::markdown::render::SETTLED;
+use rust_cli_tui_kit::render::StyledLine;
 
 use super::*;
 use crate::ui::context_tree::tests::sample;
@@ -23,46 +24,43 @@ fn path(parts: &[&str]) -> Path {
     parts.iter().map(|p| (*p).to_owned()).collect()
 }
 
+fn text(lines: &[StyledLine]) -> Vec<String> {
+    lines
+        .iter()
+        .map(|l| l.plain().trim_end().to_owned())
+        .collect()
+}
+
+/// Context 的行，与 Details 的行和选中的行。
 fn drawn(
     usage: Option<&ContextUsage>,
     width: usize,
     open: &[&[&str]],
-) -> (Vec<String>, Option<usize>) {
+) -> (Vec<String>, Vec<String>, Option<usize>) {
     let ink = ink();
     let open: BTreeSet<Path> = open.iter().map(|p| path(p)).collect();
-    let fallback = Usage::default();
-    let page = page(&Inputs {
+    let inputs = Inputs {
         theme: &ink.theme,
+        lang: crate::ui::i18n::Lang::En,
         width,
-        crumb: crate::ui::stats_page::crumb(
-            &ink.theme,
-            width,
-            crate::ui::stats_page::Tab::Context,
-            false,
-        ),
         usage,
-        fallback: &fallback,
         failed: None,
         open: &open,
         chosen: &[],
         age: &|_| SETTLED,
         places: Places::default(),
-    });
-    let lines = page
-        .lines
-        .iter()
-        .map(|l| l.plain().trim_end().to_owned())
-        .collect();
-    (lines, page.chosen)
+    };
+    let details = details(&inputs);
+    (
+        text(&overview(&inputs)),
+        text(&details.lines),
+        details.chosen,
+    )
 }
 
-/// 大纲或余量里名字是 `name` 的行（从一句话或没有窗口的那一行之后找，图例里同名的不算）。
+/// Details 的大纲或余量里名字是 `name` 的行。
 fn row<'a>(lines: &'a [String], name: &str) -> &'a str {
-    let from = lines
-        .iter()
-        .position(|l| l.contains("every request") || l.contains("does not say its window"))
-        .expect("the sentence");
-    lines[from..]
+    lines
         .iter()
         .find(|l| {
             l.trim_start()
@@ -79,17 +77,15 @@ fn col(line: &str, text: &str) -> usize {
     rust_cli_tui_kit::render::width::string_width(&line[..at])
 }
 
-/// 设计稿 D 的一帧（100 列）：面包屑与模型，十行方格（每格 `■ `，从第 3 列起），图例在第 28 列，一句话在第 14 列，
-/// 然后大纲的五个组（选中第一行）、余量两行。
+/// 设计稿 D 的一帧（100 列）：Context 是十行方格（每格 `■ `，从第 3 列起），图例在第 28 列，一句话也从第 3 列起；Details 是
+/// 大纲的五个组（选中第一行）、余量两行。
 #[test]
-fn the_page_is_the_grid_the_sentence_and_the_outline() {
+fn context_is_the_grid_and_the_sentence_and_details_the_outline() {
     let usage = sample();
-    let (lines, chosen) = drawn(Some(&usage), 100, &[]);
-    assert_eq!(lines[0], "");
-    assert!(lines[1].starts_with("   Stats  ›  Context"), "{lines:#?}");
-    // 右端是页的两个标签（以前是模型，tui-panels.md §4.2）。
-    assert!(lines[1].ends_with("Context   Session"), "{lines:#?}");
-    let grid: Vec<&String> = lines[3..13].iter().collect();
+    let (lines, details, chosen) = drawn(Some(&usage), 100, &[]);
+    // 没有面包屑：设置页有自己的（以前是 `Stats  ›  Context` 与两个标签）。
+    assert_eq!(lines.len(), 12, "{lines:#?}");
+    let grid: Vec<&String> = lines[0..10].iter().collect();
     for line in &grid {
         assert_eq!(col(line, " "), 0);
         assert!(
@@ -114,24 +110,24 @@ fn the_page_is_the_grid_the_sentence_and_the_outline() {
     assert!(grid[7].ends_with("■ Skills     1.2k   1%"), "{}", grid[7]);
     assert!(grid[8].ends_with("□ Free        34k  17%"), "{}", grid[8]);
     assert!(grid[9].ends_with("□ Buffer      40k  20%"), "{}", grid[9]);
-    let sentence = &lines[14];
+    let sentence = &lines[11];
     assert_eq!(
         sentence.trim_start(),
         "37k comes with every request  ·  /compact can free up to 89k"
     );
-    assert_eq!(col(sentence, "37k"), 14);
+    assert_eq!(col(sentence, "37k"), 3);
     // 大纲：开合的记号在第 3 列、组的 `■` 在第 5 列、名字第 7 列，note 第 34 列，数右对齐到 60，占比到 66，指向第 69 列。
-    let messages = row(&lines, "Messages ");
-    assert_eq!(chosen, Some(16));
-    assert_eq!(lines[16], messages);
+    let messages = row(&details, "Messages ");
+    assert_eq!(chosen, Some(0));
+    assert_eq!(details[0], messages);
     assert_eq!(col(messages, "▸"), 3);
     assert_eq!(col(messages, "Messages"), 7);
     assert_eq!(col(messages, "4 kinds"), 34);
     assert_eq!(col(messages, "89k") + 3, 60);
     assert_eq!(col(messages, "45%") + 3, 66);
-    let mcp = row(&lines, "MCP ");
+    let mcp = row(&details, "MCP ");
     assert_eq!(col(mcp, "/mcp"), 69);
-    let names: Vec<String> = lines[16..21]
+    let names: Vec<String> = details[0..5]
         .iter()
         .map(|l| {
             l.chars()
@@ -144,15 +140,15 @@ fn the_page_is_the_grid_the_sentence_and_the_outline() {
         })
         .collect();
     assert_eq!(names, ["Messages", "Tools", "MCP", "System", "Skills"]);
-    assert!(row(&lines, "Autocompact buffer").contains("for compacting"));
-    assert!(row(&lines, "Free ").ends_with("34k   17%"));
+    assert!(row(&details, "Autocompact buffer").contains("for compacting"));
+    assert!(row(&details, "Free ").ends_with("34k   17%"));
 }
 
 /// 打开的行：第二层名字第 9 列（能开的 `▸` 在第 7 列），第三层第 11 列，第三层不写占比；按需加载的行在本层最后。
 #[test]
 fn open_rows_indent_and_the_third_level_has_no_share() {
     let usage = sample();
-    let (lines, _) = drawn(
+    let (_, lines, _) = drawn(
         Some(&usage),
         100,
         &[
@@ -184,16 +180,16 @@ fn open_rows_indent_and_the_third_level_has_no_share() {
 #[test]
 fn narrow_terminals_move_the_legend_and_drop_columns() {
     let usage = sample();
-    let (lines, _) = drawn(Some(&usage), 50, &[]);
-    assert_eq!(lines[13], "");
-    assert_eq!(lines[14].trim_start(), "126k of 200k   62%");
+    let (lines, details, _) = drawn(Some(&usage), 50, &[]);
+    assert_eq!(lines[10], "");
+    assert_eq!(lines[11].trim_start(), "126k of 200k   62%");
     assert!(
         lines
             .iter()
             .any(|l| l.trim_start() == "37k every request  ·  89k can go"),
         "{lines:#?}"
     );
-    let mcp = row(&lines, "MCP ");
+    let mcp = row(&details, "MCP ");
     assert!(!mcp.contains("/mcp") && !mcp.contains("servers"), "{mcp}");
     assert_eq!(col(mcp, "11k") + 3, 40);
 }
@@ -203,12 +199,12 @@ fn narrow_terminals_move_the_legend_and_drop_columns() {
 fn a_million_token_window_has_twenty_columns() {
     let mut usage = sample();
     usage.raw_max_tokens = 1_000_000;
-    let (lines, _) = drawn(Some(&usage), 100, &[]);
+    let (lines, _, _) = drawn(Some(&usage), 100, &[]);
     assert_eq!(
-        lines[3].chars().filter(|c| matches!(c, '■' | '□')).count(),
+        lines[0].chars().filter(|c| matches!(c, '■' | '□')).count(),
         20
     );
-    assert_eq!(col(&lines[3], "126k of 1M"), 48);
+    assert_eq!(col(&lines[0], "126k of 1M"), 48);
 }
 
 /// 建议：接近满（≥ 80 %）是琥珀色的 `⚠` 与说明；规则文件大时是 `◎` 与能省的量；先警告。
@@ -217,7 +213,7 @@ fn suggestions_cover_a_full_window_and_large_memory_files() {
     let mut usage = sample();
     usage.percentage = 85;
     usage.memory_files[0].tokens = 12_000;
-    let (lines, _) = drawn(Some(&usage), 100, &[]);
+    let (_, lines, _) = drawn(Some(&usage), 100, &[]);
     let at = lines
         .iter()
         .position(|l| l == "   Suggestions")
@@ -232,30 +228,39 @@ fn suggestions_cover_a_full_window_and_large_memory_files() {
         memory.contains("13k tokens (6%)  ·  saves ~3.9k"),
         "{memory}"
     );
-    let (calm, _) = drawn(Some(&sample()), 100, &[]);
+    let (_, calm, _) = drawn(Some(&sample()), 100, &[]);
     assert!(!calm.iter().any(|l| l.contains("Suggestions")));
 }
 
-/// 模型没有窗口：卡的那一行代替方格图，大纲没有占比、没有余量；超出窗口时面包屑下面是失败的一行。
+/// 模型没有窗口：一行用量代替方格图，大纲没有占比、没有余量；超出窗口时 Context 的第一行是失败的一行。
 #[test]
 fn an_unknown_window_says_so_and_over_the_limit_fails() {
     let mut usage = sample();
     usage.raw_max_tokens = 0;
-    let (lines, _) = drawn(Some(&usage), 100, &[]);
+    let (lines, details, _) = drawn(Some(&usage), 100, &[]);
     assert!(
-        lines[3].contains("126k tokens   the model does not say its window"),
+        lines[0].contains("126k tokens   the model does not say its window"),
         "{lines:#?}"
     );
-    assert!(!row(&lines, "Messages").contains('%'));
-    assert!(!lines.iter().any(|l| l.contains("Autocompact buffer")));
+    assert!(!row(&details, "Messages").contains('%'));
+    assert!(!details.iter().any(|l| l.contains("Autocompact buffer")));
     let mut over = sample();
     over.total_tokens = 230_000;
-    let (lines, _) = drawn(Some(&over), 100, &[]);
+    let (lines, _, _) = drawn(Some(&over), 100, &[]);
     assert!(
-        lines[3].contains("✗ Context is 30k tokens past the 200k-token"),
+        lines[0].contains("✗ Context is 30k tokens past the 200k-token"),
         "{lines:#?}"
     );
     // 用掉的超过窗口：方格都是组的。
-    let squares: usize = lines[5..15].iter().map(|l| l.matches('■').count()).sum();
+    let squares: usize = lines[2..12].iter().map(|l| l.matches('■').count()).sum();
     assert!(squares >= 63, "{lines:#?}");
+}
+
+/// 答案到之前两页都是一行 `Counting…`（以前先画卡的 Context 行，卡删了）。
+#[test]
+fn before_the_answer_both_pages_say_counting() {
+    let (lines, details, chosen) = drawn(None, 100, &[]);
+    assert_eq!(lines, ["   Counting…"]);
+    assert_eq!(details, ["   Counting…"]);
+    assert_eq!(chosen, None);
 }

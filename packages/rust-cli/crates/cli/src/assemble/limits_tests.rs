@@ -146,3 +146,42 @@ fn enable_tool_search_maps_to_the_setting() {
     let limits = limits(&env(&[("ENABLE_TOOL_SEARCH", "false")]), None);
     assert_eq!(limits.request.tool_search, Off);
 }
+
+/// `ZCODE_STOP_HOOK_BLOCK_CAP`（Q21，query.md §3 的 Stop hooks）：按 JS 风格的整数读：没设、空或读不出数是缺省 8，`<= 0`
+/// 不封顶，`> 0` 是上限。
+#[test]
+fn the_stop_hook_cap_reads_like_an_integer_variable() {
+    let name = rust_cli_base::names::env::ZCODE_STOP_HOOK_BLOCK_CAP;
+    let cap = |value: &str| stop_hook_cap(&env(&[(name, value)]));
+    assert_eq!(stop_hook_cap(&env(&[])), StopHookCap::Capped(8));
+    assert_eq!(cap(""), StopHookCap::Capped(8));
+    assert_eq!(cap("lots"), StopHookCap::Capped(8));
+    assert_eq!(cap("12"), StopHookCap::Capped(12));
+    assert_eq!(cap(" 2e1 "), StopHookCap::Capped(20));
+    assert_eq!(cap("0"), StopHookCap::Unlimited);
+    assert_eq!(cap("-3"), StopHookCap::Unlimited);
+}
+
+/// `ZCODE_SUBAGENT_BACKGROUND`（重做线 SUBAGENT-MODE，agents.md §8.2.2）：只有假值让子代理缺省在前台；没设、真值与别的值
+/// 缺省在后台。交给内核的开关里带着它。
+#[test]
+fn the_subagent_background_switch_only_turns_to_the_foreground_on_a_false_value() {
+    let name = rust_cli_base::names::env::ZCODE_SUBAGENT_BACKGROUND;
+    let read = |value: &str| subagent_launch(&env(&[(name, value)]));
+    assert_eq!(subagent_launch(&env(&[])), SubagentLaunch::Background);
+    for value in ["", "1", "true", " TRUE ", "yes", "on", "maybe"] {
+        assert_eq!(read(value), SubagentLaunch::Background, "{value:?}");
+    }
+    for value in ["0", "false", " False\n", "no", "OFF"] {
+        assert_eq!(read(value), SubagentLaunch::Foreground, "{value:?}");
+    }
+    assert_eq!(
+        limits(&env(&[(name, "0")]), None).subagent_launch,
+        SubagentLaunch::Foreground
+    );
+    // fork 的开关读法不变（与它共用一份写法）。
+    let fork = rust_cli_base::names::env::ZCODE_FORK_SUBAGENT;
+    assert_eq!(fork_subagent(&env(&[(fork, " On ")])), Some(true));
+    assert_eq!(fork_subagent(&env(&[(fork, "no")])), Some(false));
+    assert_eq!(fork_subagent(&env(&[(fork, "maybe")])), None);
+}

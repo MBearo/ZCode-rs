@@ -11,6 +11,7 @@
     reason = "集成测试：准备临时目录、起本地 HTTP 夹具、读回写出的文件、取测试进程的系统变量"
 )]
 
+mod npm_registry;
 mod sse;
 mod system_env;
 
@@ -277,6 +278,7 @@ fn the_update_is_handed_to_the_launcher() {
         let mut command = sandbox.zcode(&["update"], None);
         command
             .env("PATH", &bin)
+            .env("_ZCODE_ASSUME_NPM_REGISTRY", npm_registry::url())
             .envs(markers)
             .envs(extra.iter().copied());
         command.output().unwrap()
@@ -285,7 +287,7 @@ fn the_update_is_handed_to_the_launcher() {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert_eq!(
         text(&output.stderr),
-        "Error: Cannot update ZCode while it is running on Windows. Please run `npm install -g @scope/zcode` after it exits.\n"
+        "Error: Cannot update ZCode while it is running on Windows. Please run `npm install -g @scope/zcode@0.1.55` after it exits.\n"
     );
     assert!(output.stdout.is_empty(), "{output:?}");
     let handoff = sandbox.base.join("zcode-update-handoff.json");
@@ -298,7 +300,7 @@ fn the_update_is_handed_to_the_launcher() {
     );
     assert_eq!(
         std::fs::read_to_string(&handoff).unwrap(),
-        "{\"version\":\"latest\"}\n"
+        "{\"version\":\"0.1.55\"}\n"
     );
     assert!(!calls.exists(), "the package manager ran");
 }

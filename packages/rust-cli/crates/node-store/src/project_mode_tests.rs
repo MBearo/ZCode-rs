@@ -90,7 +90,10 @@ async fn project_mode_set_upserts_the_node_row() {
     let test = TestStore::new();
     let session = SessionId::new("sess_mode");
     test.store
-        .create(meta("sess_mode", ROOT, ""))
+        .create(
+            meta("sess_mode", ROOT, ""),
+            crate::tests::batch(None, vec![]),
+        )
         .await
         .unwrap();
     let set = |mode| batch(None, vec![Fact::ProjectModeSet { mode }]);

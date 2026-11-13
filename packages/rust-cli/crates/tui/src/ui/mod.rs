@@ -1,5 +1,6 @@
 //! 终端界面的组件层（docs/specs/rust-cli/tui.md §3）：复制自 `apps/zcode-host/crates/tui/src/ui`，
 //! 只持有草稿、滚动、视图等界面状态；会话内容来自 `view::Transcript`，每一帧按当前宽度重新排版。
+pub mod add_dir;
 pub mod afk;
 pub mod agents;
 mod agents_dock;
@@ -50,6 +51,7 @@ pub mod i18n_machines;
 pub mod i18n_panels;
 pub mod i18n_peers;
 pub mod i18n_projects;
+pub mod i18n_settings;
 pub mod i18n_trust;
 pub mod i18n_yolo;
 // kit 的墨色角色（tui-kit.md §3.4、§3.8）。
@@ -58,9 +60,13 @@ pub mod input_box;
 pub mod input_motion;
 pub mod interaction;
 pub mod machines_list;
+pub mod stats_local;
+pub mod stats_local_data;
 pub mod status_motion;
+pub mod status_place;
 // 待处理交互 → kit 的请求与回答。
 pub mod interaction_ask;
+pub mod interaction_form;
 pub mod interaction_view;
 pub mod key_hint;
 pub mod keyboard;
@@ -73,6 +79,7 @@ pub mod layout;
 // 单行输入的编辑：按字素删、粘贴压成一行（架构整理 U12）。
 pub mod line_edit;
 pub mod lines;
+pub mod links;
 pub mod list;
 mod locale;
 pub mod login;
@@ -81,6 +88,7 @@ pub mod machines;
 pub mod manage;
 pub mod markdown;
 pub mod mcp_control;
+pub mod mcp_sign_in;
 pub mod mention;
 pub mod mouse;
 pub mod notice;
@@ -93,8 +101,10 @@ pub mod panels;
 pub mod paste_burst;
 pub(crate) mod peer_view;
 pub mod pick;
+pub mod preferences;
 // Windows 的前景 / 背景色探测（工作线 F71）：只在 Windows 上调用，其他平台只有测试用。
 pub mod cockpit;
+pub mod cockpit_gesture;
 mod cockpit_pane;
 mod cockpit_view;
 pub mod probe;
@@ -125,7 +135,6 @@ mod skill_view;
 mod slash;
 mod slash_more;
 pub mod slash_theme;
-pub mod stats_page;
 pub mod task_card;
 mod task_card_rows;
 mod task_line;
@@ -138,8 +147,6 @@ pub mod transcript;
 pub mod trust_ask;
 pub mod trust_view;
 pub mod usage_back;
-pub mod usage_local;
-pub mod usage_local_data;
 pub mod usage_plans;
 pub mod wheel;
 pub mod yolo_confirm;

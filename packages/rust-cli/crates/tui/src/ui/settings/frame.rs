@@ -15,7 +15,7 @@ use rust_cli_tui_kit::app::layout::Layout;
 use rust_cli_tui_kit::app::widgets::fade;
 use rust_cli_tui_kit::app::widgets::fit::{MEASURE_MARGIN, MEASURE_MAX, clip, pad};
 use rust_cli_tui_kit::app::widgets::lists::picker_window;
-use rust_cli_tui_kit::app::widgets::model_picker::{PICKER_NARROW, PROVIDER_MAX, effort_bars};
+use rust_cli_tui_kit::app::widgets::model_picker::effort_bars;
 use rust_cli_tui_kit::app::widgets::playhead::TICK_MS;
 use rust_cli_tui_kit::app::widgets::queue_stack::COMPOSER_INDENT;
 use rust_cli_tui_kit::app::widgets::settings::hints::{self, Asking, Chosen, Enter, Keys, Space};
@@ -33,6 +33,7 @@ use super::keys::effort_of;
 use super::page::{Act, Page, Row, View};
 use super::{Mode, Settings, row_key};
 use crate::ui::app::App;
+use crate::ui::i18n_settings::words;
 
 /// 值的行至多这么高（Puffin `PROMPT_BOX_MAX_ROWS`）。
 const INPUT_MAX_ROWS: usize = 8;
@@ -46,11 +47,16 @@ fn row(spans: Vec<Span>) -> Element {
 /// 请求问的，输入框上方琥珀色的那一行。
 fn asking(app: &App) -> Option<&'static str> {
     let (_, request) = app.pending()?;
-    Some(hints::asking_line(match request {
-        InteractionRequest::Question { .. } => Asking::Question,
-        InteractionRequest::PlanApproval { .. } => Asking::Plan,
-        _ => Asking::Permission,
-    }))
+    Some(hints::asking_line(
+        match request {
+            InteractionRequest::Question { .. } | InteractionRequest::McpElicitation { .. } => {
+                Asking::Question
+            }
+            InteractionRequest::PlanApproval { .. } => Asking::Plan,
+            _ => Asking::Permission,
+        },
+        words(app.lang),
+    ))
 }
 
 /// 选中的行在状态栏的说法。
@@ -96,6 +102,7 @@ fn chosen_of(row: &Row) -> Chosen<'_> {
 
 /// 页的状态下状态栏的键。
 pub fn keys(
+    app: &App,
     ui: &Settings,
     chosen: Option<&Row>,
     asking: bool,
@@ -115,11 +122,19 @@ pub fn keys(
             stacked: !ui.stack.is_empty(),
         },
     };
-    hints::keys(mode, chosen.map(chosen_of), asking, &ui.editor, narrow)
+    hints::keys(
+        words(app.lang),
+        mode,
+        chosen.map(chosen_of),
+        asking,
+        &ui.editor,
+        narrow,
+    )
 }
 
 /// 页的状态在 kit 里的样子：在做的（按行的下标）与每一行的值变了多久（kit 的 tick）。
 fn with_ctx<R>(
+    lang: crate::ui::i18n::Lang,
     ui: &Settings,
     view: &View,
     theme: &Theme,
@@ -178,6 +193,7 @@ fn with_ctx<R>(
     };
     let ctx = PageCtx {
         theme,
+        words: words(lang),
         editor: &ui.editor,
         mode,
         sign_in: None,
@@ -245,24 +261,30 @@ impl App {
             .said
             .as_ref()
             .map(|r| r.as_ref().map(String::as_str).map_err(String::as_str));
-        let mut above = hints::said(&theme, said, asking_what);
+        let mut above = hints::said(&theme, words(self.lang), said, asking_what);
         above.push(boxed);
         let mut bottom = Layout::lay(&stack(above), width);
-        let pairs = keys(
-            &ui,
-            chosen_row.as_ref().map(|(_, r)| r),
-            asking_what.is_some(),
-            narrow,
-        );
+        // 只读的段在页有焦点、浏览时说它们自己的键（tui-panels.md §4.1）。
+        let live = self
+            .settings_live()
+            .filter(|_| ui.mode == Mode::Browse && !ui.list_focused(narrow));
+        let pairs = match live {
+            Some(live) => self.live_keys(&ui, live, narrow, asking_what.is_some()),
+            None => keys(
+                self,
+                &ui,
+                chosen_row.as_ref().map(|(_, r)| r),
+                asking_what.is_some(),
+                narrow,
+            ),
+        };
         // 刚按 ⌃y 复制了这一页：按键提示的位置说一句，到下一个键（page_copy.rs）。
         let note = if self.page_copied.is_some() {
             super::super::page_copy::said(self)
         } else {
             rust_cli_tui_kit::app::widgets::key_hints::spans(&theme, &pairs)
         };
-        bottom.extend(super::super::footer::settings_status(
-            self, width, rows, note,
-        ));
+        bottom.extend(super::super::footer::settings_status(self, width, note));
         let counts = ui.searching().then(|| {
             let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
             for (s, _) in self.settings_hits(&ui, now_ms) {
@@ -271,12 +293,17 @@ impl App {
             counts
         });
         let body_h = rows.saturating_sub(bottom.len().saturating_sub(over));
-        let body = with_ctx(&ui, &view, &theme, now, |kit_rows, ctx| {
+        if let Some(u) = self.settings.as_mut() {
+            u.pane_rows = kit::pane_rows(body_h);
+        }
+        let top = self.settings_live().map(|_| ui.top());
+        let body = with_ctx(self.lang, &ui, &view, &theme, now, |kit_rows, ctx| {
             let page = kit::Page {
                 section: ui.section,
                 crumbs: &view.crumbs,
                 desc: &view.desc,
                 rows: kit_rows,
+                top,
             };
             let search = counts.as_ref().map(|hits| Search {
                 word: &ui.search.text,
@@ -305,6 +332,7 @@ impl App {
 
     /// 设置页的输入框：长在它上面的行（值的名字、缺省模型的选择器）与输入行本身。
     fn settings_slab(&self, ui: &Settings, theme: &Theme, width: usize) -> (Vec<Element>, Element) {
+        let w = words(self.lang);
         match &ui.mode {
             Mode::Editing { key, draft } => {
                 let found = self
@@ -315,34 +343,31 @@ impl App {
                 let (label, secret, placeholder, said) = match found {
                     Some(Row::Text(t)) => {
                         let placeholder =
-                            hints::value_placeholder(true, t.secret, &t.placeholder).to_owned();
+                            hints::value_placeholder(w, true, t.secret, &t.placeholder).to_owned();
                         (t.label, t.secret, placeholder, t.hint)
                     }
                     _ => (
-                        "Value".to_owned(),
+                        self.lang.pick("Value", "值").to_owned(),
                         false,
-                        hints::value_placeholder(false, false, "").to_owned(),
+                        hints::value_placeholder(w, false, false, "").to_owned(),
                         String::new(),
                     ),
                 };
-                let grown = hints::editing_row(theme, &label, secret, &said);
+                let grown = hints::editing_row(theme, w, &label, secret, &said);
                 (
                     vec![row(grown)],
                     input(theme, draft, &placeholder, secret, width),
                 )
             }
             Mode::Picking { at, wish } => {
-                let mut grown = vec![row(vec![Span::new("Default model", theme.fg3)])];
+                let mut grown = vec![row(vec![Span::new(
+                    super::sections::default_model(self.lang),
+                    theme.fg3,
+                )])];
                 grown.extend(self.default_picker_rows(ui, theme, *at, wish, width));
-                (
-                    grown,
-                    input(theme, &ui.search, hints::SEARCH_PLACEHOLDER, false, width),
-                )
+                (grown, input(theme, &ui.search, w.search, false, width))
             }
-            _ => (
-                Vec::new(),
-                input(theme, &ui.search, hints::SEARCH_PLACEHOLDER, false, width),
-            ),
+            _ => (Vec::new(), input(theme, &ui.search, w.search, false, width)),
         }
     }
 
@@ -358,7 +383,8 @@ impl App {
         let ms: Vec<CatalogModel> = self.settings_models();
         if ms.is_empty() {
             return vec![row(vec![Span::new(
-                "No models are available yet.",
+                self.lang
+                    .pick("No models are available yet.", "还没有能用的模型。"),
                 theme.fg3,
             )])];
         }
@@ -366,17 +392,14 @@ impl App {
             Some(super::data::SectionData::Models(m)) => m.default_model.clone(),
             _ => None,
         };
-        let pw = if width < PICKER_NARROW {
-            0
-        } else {
-            ms.iter()
-                .map(|m| string_width(&m.provider_name))
-                .max()
-                .unwrap_or(0)
-                .min(PROVIDER_MAX)
-                + 3
-        };
-        let nw = ms.iter().map(|m| string_width(&m.model)).max().unwrap_or(0) + 3;
+        // provider 列总在、在用的模型前面紧贴 ✓（同 `/model`，2026-11-12 用户要求；以前窄于 64 列时没有这一列、行尾写
+        // `current`）。
+        let widest = ms
+            .iter()
+            .map(|m| string_width(&m.provider_name))
+            .max()
+            .unwrap_or(0);
+        let (cap, pw) = crate::ui::list::draw::provider_column(widest, width);
         let sel = at.min(ms.len() - 1);
         let (from, n) = picker_window(sel, ms.len());
         let more = |text: String| {
@@ -387,47 +410,35 @@ impl App {
         };
         let chosen = chosen_style(theme);
         let mut out = Vec::new();
+        let w = words(self.lang);
         if from > 0 {
-            out.push(more(format!("↑ {from} more")));
+            out.push(more((w.above)(from)));
         }
         for i in from..from + n {
             let m = &ms[i];
             let group = i == from || ms[i - 1].provider != m.provider;
-            let mut spans = Vec::new();
-            if pw > 0 {
-                let name = if group {
-                    clip(&m.provider_name, PROVIDER_MAX)
-                } else {
-                    String::new()
-                };
-                spans.push(Span::new(pad(&name, pw), theme.fg3));
-            }
+            let name = if group {
+                clip(&m.provider_name, cap)
+            } else {
+                String::new()
+            };
+            let in_use = current
+                .as_ref()
+                .is_some_and(|c| c.provider == m.provider && c.model == m.model);
+            let mut spans =
+                crate::ui::list::draw::provider_cell(&name, pw, in_use, theme.ok, theme.fg3);
             spans.push(Span::new(
                 m.model.clone(),
                 if i == sel { chosen } else { theme.fg2 },
             ));
-            let in_use = current
-                .as_ref()
-                .is_some_and(|c| c.provider == m.provider && c.model == m.model);
-            if in_use {
-                spans.push(Span::new(
-                    " ".repeat(nw.saturating_sub(string_width(&m.model))),
-                    Style::DEFAULT,
-                ));
-                spans.push(Span::new("current", theme.fg3));
-            }
             out.push(row(spans));
         }
         if from + n < ms.len() {
-            out.push(more(format!("↓ {} more", ms.len() - from - n)));
+            out.push(more((w.below)(ms.len() - from - n)));
         }
         let m = &ms[sel];
         let effort = effort_of(m, wish);
-        let label = if pw == 0 {
-            "Effort ".to_owned()
-        } else {
-            pad("Effort", pw.saturating_sub(1))
-        };
+        let label = pad(self.lang.pick("Effort", "档位"), pw - 1);
         let mut spans = vec![Span::new(label, theme.fg3)];
         spans.extend(effort_bars(
             theme,

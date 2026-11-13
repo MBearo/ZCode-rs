@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use futures_util::stream::{self, BoxStream, StreamExt};
-use rust_cli_kernel_api::ids::{ToolUseId, TurnId};
+use rust_cli_kernel_api::ids::{MessageId, ToolUseId, TurnId};
 use rust_cli_kernel_api::model::BlockDelta;
 use rust_cli_kernel_api::orchestration::QueryEvent;
 use rust_cli_kernel_api::session_api::{KernelEvent, SequencedEvent};
@@ -74,14 +74,19 @@ enum Block {
     Stream {
         turn: TurnId,
         response: u32,
+        /// 增量所属的 assistant 与工具调用（K-I3，session-lifecycle.md §10.13）：合段与补发保留它们。
+        message: MessageId,
         index: usize,
+        tool_use: Option<ToolUseId>,
         kind: DeltaKind,
     },
     Agent {
         tool_use: ToolUseId,
         agent: String,
         message: usize,
+        id: MessageId,
         index: usize,
+        call: Option<ToolUseId>,
         kind: DeltaKind,
     },
 }
@@ -93,24 +98,32 @@ impl Block {
             Self::Stream {
                 turn,
                 response,
+                message,
                 index,
+                tool_use,
                 kind,
             } => KernelEvent::StreamDelta {
                 turn: turn.clone(),
                 response: *response,
+                message: message.clone(),
                 index: *index,
+                tool_use: tool_use.clone(),
                 delta: kind.join(text),
             },
             Self::Agent {
                 tool_use,
                 agent,
                 message,
+                id,
                 index,
+                call,
                 kind,
             } => {
                 let event = QueryEvent::Delta {
                     message: *message,
+                    id: id.clone(),
                     index: *index,
+                    tool_use: call.clone(),
                     delta: kind.join(text),
                 };
                 KernelEvent::ToolProgress {
@@ -174,11 +187,13 @@ fn changes_state(event: &KernelEvent) -> bool {
     !matches!(
         event,
         KernelEvent::SessionCreated { .. }
+            | KernelEvent::StreamBlockStart { .. }
             | KernelEvent::StreamDelta { .. }
             | KernelEvent::ToolProgress { .. }
             | KernelEvent::ContextUsage { .. }
             | KernelEvent::ContextNotice { .. }
             | KernelEvent::OutputSpeed { .. }
+            | KernelEvent::ModelCalled { .. }
             | KernelEvent::ScheduledFire { .. }
             | KernelEvent::SystemNotice { .. }
             | KernelEvent::ModelNotice { .. }
@@ -201,14 +216,18 @@ fn shape(event: &KernelEvent) -> Shape<'_> {
         KernelEvent::StreamDelta {
             turn,
             response,
+            message,
             index,
+            tool_use,
             delta,
         } => {
             let (kind, text) = DeltaKind::split(delta);
             let block = Block::Stream {
                 turn: turn.clone(),
                 response: *response,
+                message: message.clone(),
                 index: *index,
+                tool_use: tool_use.clone(),
                 kind,
             };
             Shape::Delta(block, text)
@@ -242,7 +261,9 @@ fn progress_shape<'a>(tool_use: &'a ToolUseId, data: &'a Value) -> Shape<'a> {
         Some("delta") => match serde_json::from_value::<QueryEvent>(event.clone()) {
             Ok(QueryEvent::Delta {
                 message,
+                id,
                 index,
+                tool_use: call,
                 delta,
             }) => {
                 let kind = DeltaKind::split(&delta).0;
@@ -254,7 +275,9 @@ fn progress_shape<'a>(tool_use: &'a ToolUseId, data: &'a Value) -> Shape<'a> {
                     tool_use: tool_use.clone(),
                     agent: agent.to_owned(),
                     message,
+                    id,
                     index,
+                    call,
                     kind,
                 };
                 Shape::Delta(block, text)

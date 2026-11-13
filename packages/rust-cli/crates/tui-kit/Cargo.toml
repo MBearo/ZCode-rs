@@ -24,6 +24,9 @@ base64.workspace = true
 crossterm.workspace = true
 futures-util.workspace = true
 rust-cli-base.workspace = true
+# 回答里的 ```mermaid 代码块画成文字图、TeX 公式排成 Unicode（tui-kit.md §3.5；第三方源码，vendor/sources.json）。
+rust-cli-vendor-mermaid = { path = "../../vendor/mermaid" }
+rust-cli-vendor-texmath = { path = "../../vendor/texmath" }
 # theme.json（tui-kit.md §2.2）。
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true

@@ -4,6 +4,7 @@
 //!
 //! 与 Puffin 的不同：旧界面的 `@` 列文件、文件夹与会话（不列工作流运行与子代理，能力的差别），所以是文件与会话两组；组名与
 //! 「多出的」按界面语言（[`words`]）。
+use rust_cli_base::text::is_subsequence;
 use rust_cli_tui_kit::app::widgets::at_panel::data::ConversationRef;
 use rust_cli_tui_kit::app::widgets::at_panel::words::{AT_WORDS, AtWords};
 use rust_cli_tui_kit::app::widgets::at_panel::{AtGroup, AtItem, AtPanel, Touch, name, title_of};
@@ -43,16 +44,6 @@ pub fn split(word: &str) -> (String, String) {
     }
 }
 
-fn subsequence(q: &str, within: &str) -> bool {
-    let mut qs = q.chars().peekable();
-    for c in within.chars() {
-        if qs.peek() == Some(&c) {
-            qs.next();
-        }
-    }
-    qs.peek().is_none()
-}
-
 /// `q` 找到一个名字有多好，0 最好（不分大小写）：名字以它开头；名字的一段或各段的首字母以它开头；名字含它；名字按次序含
 /// 它的字母。[`NO_MATCH`] 是不相符。
 fn rank(n0: &str, q0: &str) -> usize {
@@ -70,7 +61,7 @@ fn rank(n0: &str, q0: &str) -> usize {
         1
     } else if n.contains(&q) {
         2
-    } else if subsequence(&q, &n) {
+    } else if is_subsequence(&q, &n) {
         3
     } else {
         NO_MATCH
@@ -83,7 +74,7 @@ fn rank_path(path: &str, q0: &str) -> usize {
     let p = path.to_lowercase();
     let by_path = if p.contains(&q) {
         2
-    } else if subsequence(&q, &p) {
+    } else if is_subsequence(&q, &p) {
         3
     } else {
         NO_MATCH

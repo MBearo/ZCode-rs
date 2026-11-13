@@ -49,6 +49,7 @@ pub(super) fn rows(projection: &mut Projection, view: &SessionView) {
                             event: rust_cli_kernel_api::session_api::KernelEvent::ToolDone {
                                 tool_use: tool_use_id.clone(),
                                 output,
+                                cancelled: false,
                             },
                             revision: projection.revision,
                         };
@@ -68,7 +69,7 @@ pub(super) fn rows(projection: &mut Projection, view: &SessionView) {
         }
     }
     if projection.turn.is_some() {
-        if view.running {
+        if view.running.is_some() {
             projection.phase = Phase::Running;
         } else {
             projection.close_cold_turn(interrupted, at, &mut out);

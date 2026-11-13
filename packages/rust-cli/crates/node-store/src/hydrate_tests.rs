@@ -13,12 +13,12 @@ use serde_json::{Value, json};
 
 use crate::repo::open;
 
-fn fixture() -> Value {
+pub(crate) fn fixture() -> Value {
     serde_json::from_str(include_str!("../fixtures/node-cold.json")).unwrap()
 }
 
 /// 迁移过的库，写入夹具里的原始行（`{table: [[列值...]]}`）。
-fn database(tables: &Value) -> (tempfile::TempDir, Connection) {
+pub(crate) fn database(tables: &Value) -> (tempfile::TempDir, Connection) {
     let dir = tempfile::tempdir().unwrap();
     let (conn, _) =
         open::open(&dir.path().join("db.sqlite"), open::MIGRATION_LOCK_WAIT, 1).unwrap();
@@ -218,7 +218,7 @@ fn node_written_sessions_read_back_their_text() {
         let case_fixture = &fixture[case];
         let (_dir, conn) = database(&case_fixture["tables"]);
         let session = SessionId::new(case_fixture["sessionID"].as_str().unwrap());
-        let (loaded, _) = crate::load::load(&conn, &session).unwrap();
+        let (loaded, _) = crate::load::load(&crate::rows::Sqlite(&conn), &session).unwrap();
         let expected: Vec<Value> = case_fixture["history"]
             .as_array()
             .unwrap()
@@ -239,7 +239,7 @@ fn the_active_branch_applies_the_revert_cursor_and_the_compaction_boundary() {
     let ids = |case: &str| {
         let (_dir, conn) = database(&fixture[case]["tables"]);
         let session = SessionId::new(fixture[case]["sessionID"].as_str().unwrap());
-        let (loaded, _) = crate::load::load(&conn, &session).unwrap();
+        let (loaded, _) = crate::load::load(&crate::rows::Sqlite(&conn), &session).unwrap();
         loaded
             .messages
             .iter()
@@ -251,7 +251,7 @@ fn the_active_branch_applies_the_revert_cursor_and_the_compaction_boundary() {
     assert_eq!(ids("compacted"), ["b1", "s1", "u2", "a2", "u3", "a3"]);
     let (_dir, conn) = database(&fixture["compacted"]["tables"]);
     let session = SessionId::new(fixture["compacted"]["sessionID"].as_str().unwrap());
-    let (loaded, _) = crate::load::load(&conn, &session).unwrap();
+    let (loaded, _) = crate::load::load(&crate::rows::Sqlite(&conn), &session).unwrap();
     assert!(matches!(
         &loaded.messages[1],
         Message::User(user) if user.origin == UserOrigin::CompactSummary
@@ -260,4 +260,78 @@ fn the_active_branch_applies_the_revert_cursor_and_the_compaction_boundary() {
         loaded.mode,
         Some(rust_cli_kernel_api::permission::PermissionMode::Default)
     );
+}
+
+/// 以前的读法（node-store.md §5.4 之前）：整个会话的 part 先都解码成 JSON，再选分支、取输出头部与工具起止、换成内核消息。
+type Decoded = (
+    Vec<Message>,
+    Vec<Message>,
+    Vec<rust_cli_kernel_api::command_output::ToolOutputHead>,
+    Vec<rust_cli_kernel_api::metering::ToolTime>,
+);
+
+fn decoded_first(conn: &Connection, session: &SessionId) -> Decoded {
+    use rust_cli_node_records::branch::{Branch, active_messages, earlier_messages};
+    use rust_cli_node_records::hydrate::hydrate;
+    use rust_cli_node_records::rows::Rows;
+    use rust_cli_node_records::tool_parts::{head_of, time_of};
+    let rows = crate::rows::Sqlite(conn);
+    let records = rows.messages(session.as_str()).unwrap();
+    let row = rows.session(session.as_str()).unwrap().unwrap();
+    let branch = Branch::from_revert(row.revert.as_ref());
+    let active = active_messages(&records, &branch, true);
+    let earlier = earlier_messages(&records, &branch, &active);
+    let tools = || {
+        records
+            .iter()
+            .flat_map(|record| &record.parts)
+            .filter(|part| part["type"] == "tool")
+    };
+    (
+        hydrate(&active),
+        hydrate(&earlier),
+        tools().filter_map(head_of).collect(),
+        tools().filter_map(time_of).collect(),
+    )
+}
+
+fn streamed(conn: &Connection, session: &SessionId) -> Decoded {
+    let (loaded, _) = crate::load::load(&crate::rows::Sqlite(conn), session).unwrap();
+    (
+        loaded.messages,
+        loaded.earlier,
+        loaded.output_heads,
+        loaded.tool_times,
+    )
+}
+
+/// 冷读取逐条解码（node-store.md §5.4）：Node 写的各种会话（回退、压缩点与保留段、工具、失败）读出的历史、earlier、输出头部与工具起止，
+/// 与先整份解码的读法逐项相同。
+#[test]
+fn a_streamed_load_matches_decoding_everything_first() {
+    let fixture = fixture();
+    for case in ["basic", "compacted", "rewound", "rich", "failures"] {
+        let (_dir, conn) = database(&fixture[case]["tables"]);
+        let session = SessionId::new(fixture[case]["sessionID"].as_str().unwrap());
+        let expected = decoded_first(&conn, &session);
+        assert!(!expected.0.is_empty(), "{case}");
+        assert_eq!(streamed(&conn, &session), expected, "{case}");
+    }
+}
+
+/// 回退游标的 `keptMessageIDs` 有重复：同一条记录在活动历史里出现两次，两次都换成同样的消息（片段复制一次）。
+#[test]
+fn a_record_kept_twice_is_read_twice() {
+    let fixture = fixture();
+    let (_dir, conn) = database(&fixture["rewound"]["tables"]);
+    conn.execute(
+        "update session set revert = json_set(revert, '$.keptMessageIDs', json('[\"u1\", \"a1\", \"a1\"]'))",
+        [],
+    )
+    .unwrap();
+    let session = SessionId::new(fixture["rewound"]["sessionID"].as_str().unwrap());
+    let expected = decoded_first(&conn, &session);
+    let ids: Vec<&str> = expected.0.iter().map(|m| m.id().as_str()).collect();
+    assert_eq!(ids, ["u1", "a1", "a1", "u3", "a3"]);
+    assert_eq!(streamed(&conn, &session), expected);
 }

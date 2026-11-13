@@ -99,6 +99,7 @@ fn engine(harness: &Harness, settings: &Value) -> HookEngine {
             http: None,
             operations: rust_cli_kernel_api::env::Operations::new(Generation::new("g1"), ids),
             artifacts: Arc::new(MemoryArtifacts::default()),
+            clock: Arc::new(rust_cli_kernel_api::testing::FixedClock(0)),
         },
         HooksConfig {
             version: 1,

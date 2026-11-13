@@ -181,16 +181,17 @@ fn a_paragraph_snaps_to_a_table_when_the_delimiter_row_arrives() {
 
 #[test]
 fn a_fence_stays_open_across_feeds_and_closes_only_on_its_closing_fence() {
-    let code = |c: &str| Block::Code {
+    let code = |c: &str, closed: bool| Block::Code {
         info: None,
         lang: None,
         code: c.into(),
         fenced: true,
+        closed,
     };
     let mut d = fed("```\nco");
-    assert_eq!(blocks(&d), vec![code("co")]);
+    assert_eq!(blocks(&d), vec![code("co", false)]);
     d.feed_to("```\ncode\n```");
-    assert_eq!(blocks(&d), vec![code("code")]);
+    assert_eq!(blocks(&d), vec![code("code", true)]);
 }
 
 #[test]

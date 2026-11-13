@@ -62,8 +62,9 @@ mod cold_file_state {
                 id: CommandId::new(id),
                 command: Command::Submit {
                     text: "Change alpha to beta.".to_owned(),
-                    attachments: Vec::new(),
+                    extras: Default::default(),
                     delivery: Delivery::Queue,
+                    target: None,
                 },
             })
             .await;
@@ -147,6 +148,7 @@ mod cold_file_state {
                 search_tools: false,
                 task_tools: None,
                 limits: Default::default(),
+                additional_directories: Vec::new(),
             },
         );
         let id = kernel
@@ -156,6 +158,9 @@ mod cold_file_state {
                 selection: selection(),
                 mode: PermissionMode::Default,
                 plan: false,
+                persistence: rust_cli_kernel_api::session_api::Persistence::Immediate,
+                additional_directories: Vec::new(),
+                preferences: Default::default(),
             })
             .await
             .unwrap();

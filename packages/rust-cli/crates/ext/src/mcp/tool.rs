@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use rust_cli_base::units;
+use rust_cli_kernel_api::classifier::ClassifierInput;
 use rust_cli_kernel_api::mcp::McpToolInfo;
 use rust_cli_kernel_api::message::ToolResultContent;
 use rust_cli_kernel_api::permission::PermissionDecision;
@@ -17,6 +18,7 @@ use rust_cli_kernel_api::tool::{
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
+use super::asks::Caller;
 use super::config::tool_name;
 use super::connection::truncate_description;
 use super::manager::Inner;
@@ -58,6 +60,22 @@ pub(crate) fn note_long_names(
             length,
             "Tool \"{name}\" is not sent to the model: its name has {length} characters and the API accepts at most {MAX_TOOL_NAME_UNITS}"
         );
+    }
+}
+
+/// 这个工具不给模型（docs/specs/rust-cli/ext.md §4.11）：`_meta.ui` 不是对象，或它的 `visibility` 不是数组、不含 `"model"`。
+/// `_meta.ui` 或 `visibility` 没写（含 `null`）时给模型。只给界面用的工具（MCP Apps 的视图调用）不进工具表。
+///
+/// PLUG-P0：以前不看可见性，只给界面的工具（例如文档插件的十个视图工具）也发给了模型。
+pub(crate) fn hidden_from_model(listed: &Value) -> bool {
+    match listed.pointer("/_meta/ui") {
+        None | Some(Value::Null) => false,
+        Some(Value::Object(ui)) => match ui.get("visibility") {
+            None | Some(Value::Null) => false,
+            Some(Value::Array(items)) => !items.iter().any(|item| item.as_str() == Some("model")),
+            Some(_) => true,
+        },
+        Some(_) => true,
     }
 }
 
@@ -118,6 +136,10 @@ impl McpTool {
 
 #[async_trait]
 impl Tool for McpTool {
+    fn classifier_input(&self, input: &Value) -> ClassifierInput {
+        arguments(input, &self.info.tool)
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -187,8 +209,14 @@ impl Tool for McpTool {
                 None => manager.reconnect_dormant(server).await,
             }
             .ok_or_else(|| failed(format!("MCP server \"{server}\" is not connected")))?;
+            // 结局定之前，服务器的询问挂在这次调用上（ext.md §3.13.2）。
             match client
-                .request("tools/call", params.clone(), timeout, &context.cancel)
+                .request_for(
+                    Caller::of(&context),
+                    "tools/call",
+                    params.clone(),
+                    (timeout, &context.cancel),
+                )
                 .await
             {
                 Ok(value) => break value,
@@ -204,6 +232,12 @@ impl Tool for McpTool {
                 Err(RpcError::Closed(_)) if !retried && manager.expired(server) => {
                     retried = true;
                     manager.wait_reconnected(server, &client).await;
+                }
+                // 令牌换不来了（传输已经刷新并重发过一次，ext.md §3.12.3）：服务器转成要授权，告诉模型请用户重新授权。
+                Err(RpcError::AuthRequired { scope, .. }) => {
+                    let text = auth_required_text(server, scope.as_deref());
+                    manager.needs_auth(server, scope).await;
+                    return Err(failed(text));
                 }
                 Err(error) => return Err(failed(error.to_string())),
             }
@@ -227,6 +261,35 @@ impl Tool for McpTool {
             is_error: false,
             display: Value::Null,
         })
+    }
+}
+
+/// 工具调用遇到要授权的服务器时给模型的文字（ext.md §3.12.3）：要更多权限时带服务器要的 scope。
+fn auth_required_text(server: &str, scope: Option<&str>) -> String {
+    match scope {
+        Some(scope) => format!(
+            "MCP server \"{server}\" needs additional permissions (scope: \"{scope}\") — run /mcp to re-authenticate"
+        ),
+        None => format!(
+            "MCP server \"{server}\" needs you to sign in again (run /mcp to re-authenticate)"
+        ),
+    }
+}
+
+/// MCP 工具给自动模式的分类器看的内容（auto-classifier.md §15.3）：每个参数 `k=v`，空格连接；对象与数组写成 JSON，其余同 JS 的
+/// `String()`。没有参数时是服务器给的工具原名。
+fn arguments(input: &Value, tool: &str) -> ClassifierInput {
+    match input.as_object() {
+        Some(arguments) if !arguments.is_empty() => ClassifierInput::text(
+            arguments
+                .iter()
+                .map(|(key, value)| {
+                    format!("{key}={}", rust_cli_kernel_api::classifier::js_text(value))
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+        _ => ClassifierInput::text(tool.to_owned()),
     }
 }
 

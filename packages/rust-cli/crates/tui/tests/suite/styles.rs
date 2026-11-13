@@ -111,14 +111,17 @@ async fn key_hints_take_the_puffin_slot_inks() {
             assert!(!key.has(attr::BOLD), "{key:?}");
             let label = &buffer[(x + 2, y)];
             assert_eq!(Some(label.fg), label_fg, "{label:?}");
-            // 层的槽也一样：模型选择器的 `←→ effort`（Puffin `picker_open` 的槽）；槽变了时淡入，等它画完。
+            // 层的槽也一样：模型选择器的 `←→ effort`（Puffin `picker_open` 的槽）；槽变了时淡入，等画出落定的那一帧。
+            // 修 bug（FLAKES，tui.md §4.1）：以前固定等 450 ms 再读最近一帧，是按时间等状态；界面在淡入中途停下重画时
+            // 读到的是中途的墨（163 而不是 173）。现在等帧里的墨本身。
             ui.submit("/model");
             ui.wait_for("←→ effort").await;
-            ui.settle().await;
-            let buffer = frame(&ui);
-            let (x, y) = find(&buffer, "←→ effort").unwrap();
-            assert_eq!(Some(buffer[(x, y)].fg), key_fg);
-            assert_eq!(Some(buffer[(x + 3, y)].fg), label_fg);
+            ui.wait_frame("the `←→ effort` slot to settle on its inks", |shot| {
+                find(shot, "←→ effort").is_some_and(|(x, y)| {
+                    Some(shot[(x, y)].fg) == key_fg && Some(shot[(x + 3, y)].fg) == label_fg
+                })
+            })
+            .await;
         },
     )
     .await;

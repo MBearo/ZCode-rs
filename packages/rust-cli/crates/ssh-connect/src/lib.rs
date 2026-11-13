@@ -24,7 +24,7 @@ pub use connector::SshConnector;
 pub use probe::{Candidate, Libc, Probe, Report, Resident};
 pub use provision::SshProvisioner;
 pub use source::{ArtifactSource, DownloadError};
-pub use target::{SshTarget, quote};
+pub use target::SshTarget;
 
 #[cfg(test)]
 #[path = "artifact_tests.rs"]

@@ -43,7 +43,9 @@ impl crate::testing::HandleOverride for Lagging {
     }
 
     async fn send(&self, _command: CommandEnvelope) -> Ack {
-        Ack::Duplicate
+        Ack::Accepted {
+            result: crate::session_api::CommandResult::Done,
+        }
     }
 
     fn subscribe(&self, after: Option<u64>) -> BoxStream<'static, SequencedEvent> {

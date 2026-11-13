@@ -4,10 +4,9 @@
 //! shell 命令、文件路径、网址、skill）→ 检查拒绝则拒绝 → 命中 ask 规则或 bypass 也问的安全检查（危险删除）的询问 →
 //! 其余安全检查（敏感文件）在 bypassPermissions / guarded 下放行、否则询问 →
 //! bypassPermissions 放行 → 整个工具的 allow 规则放行 → 没有意见转成询问。
-//! 外层按模式改写询问：dontAsk 拒绝；auto（与开启自动语义的 plan）先走 acceptEdits 快速放行
-//! （只在 auto），再交给分类器；没有人能回答时（`avoid_prompts`）询问直接按拒绝处理。
+//! 外层按模式改写询问：dontAsk 拒绝；自动语义生效时（auto，与 plan 在 `useAutoModeDuringPlan` 下）只能问人的留给人，其余走快速放行
+//! 与分类器（[`crate::auto`]）；没有人能回答时（`avoid_prompts`）询问直接按拒绝处理。
 
-use rust_cli_kernel_api::ids::SessionId;
 use rust_cli_kernel_api::permission::{
     PermissionDecision, PermissionMode, PermissionRule, PermissionSubject, RuleBehavior,
 };
@@ -15,9 +14,10 @@ use serde_json::Value;
 use url::Url;
 
 use crate::check::{AskKind, Check, Inputs};
-use crate::classifier::{AutoClassifier, ClassifierRequest, ClassifierVerdict};
 use crate::texts;
 use crate::{bash, files, skill};
+use rust_cli_kernel_api::classifier::{AutoClassifier, ClassifyRequest};
+use rust_cli_kernel_api::tool::Tool;
 use rust_cli_kernel_api::tool_names;
 
 /// 内层的结论。
@@ -143,6 +143,20 @@ pub fn own(
     }
 }
 
+/// plan 模式里不是只读的 MCP 工具没有意见时，plan 本身要询问（auto-classifier.md §16.2）：文字照对照实现，性质是 `PlanFloor`（问人、
+/// allow 规则盖不过）。修 bug（C2，§3.3 第 2 项）：以前是通用的询问文字、性质 `Other`，整个工具的 allow 规则能放行，自动语义下还交了分类器。
+pub fn plan_floor(tool: &dyn Tool, input: &Value, mode: PermissionMode, check: Check) -> Check {
+    let mutating_mcp = tool.mcp_info().is_some() && !tool.is_read_only(input);
+    match check {
+        Check::Passthrough { .. } if mode == PermissionMode::Plan && mutating_mcp => Check::Ask {
+            message: texts::call_plan_mode(tool.name()),
+            kind: AskKind::PlanFloor,
+            suggestions: Vec::new(),
+        },
+        check => check,
+    }
+}
+
 /// 内层判决。`check` 是工具自身（含内置）检查的结果。
 pub fn inner(tool: &str, check: Check, updated_input: Option<Value>, inputs: &Inputs<'_>) -> Inner {
     if inputs.rules.whole_tool(tool, RuleBehavior::Deny).is_some() {
@@ -185,7 +199,7 @@ pub fn inner(tool: &str, check: Check, updated_input: Option<Value>, inputs: &In
         // （App 对自主模式的说明是“在有风险时询问”），yolo 由上面的 `full_access` 放行。
         Check::Ask {
             message,
-            kind: kind @ (AskKind::Rule | AskKind::Safety | AskKind::Immune),
+            kind: kind @ (AskKind::Rule | AskKind::Safety | AskKind::Immune | AskKind::PlanFloor),
             suggestions,
         } => {
             return Inner::Ask {
@@ -227,85 +241,68 @@ fn bypass_category(mode: PermissionMode) -> bool {
 }
 
 /// 外层的选项。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Outer {
-    /// plan 模式按自动模式的语义走分类器（默认开启）。
-    pub auto_in_plan: bool,
+pub struct Outer<'a> {
     /// 没有人能回答询问。
     pub avoid_prompts: bool,
+    /// 判决开头读到的会话状态（自动语义生不生效、拒绝计数）。
+    pub auto: crate::auto::Auto,
+    /// 自动模式的设置（规则快照里的那一份）。
+    pub settings: &'a rust_cli_kernel_api::permission::auto_mode::AutoModeSettings,
 }
 
-/// 一次调用。
+/// 一次调用：工具名与判决用的模式。
 pub struct Call<'a> {
     pub tool: &'a str,
-    pub input: &'a Value,
-    pub session: &'a SessionId,
     pub mode: PermissionMode,
 }
 
-/// 外层：按模式改写内层的询问。`accept_edits` 是同一调用在 acceptEdits 模式下的内层结论
-/// （自动模式的快速放行）。
+/// 外层：按模式改写内层的询问（auto-classifier.md §16.2）。`accept_edits` 是同一调用在 acceptEdits 模式下的内层结论
+/// （自动模式的快速放行）；`request` 是交给分类器的这个动作。
 pub async fn outer(
     call: &Call<'_>,
     result: Inner,
     accept_edits: impl FnOnce() -> Inner,
-    classifier: &dyn AutoClassifier,
-    options: Outer,
+    (classifier, request): (&dyn AutoClassifier, ClassifyRequest<'_>),
+    options: Outer<'_>,
 ) -> PermissionDecision {
-    let Call {
-        tool,
-        input,
-        session,
-        mode,
-    } = *call;
-    let (message, kind, suggestions, once) = match result {
-        Inner::Allow { updated_input } => return PermissionDecision::Allow { updated_input },
+    let Call { tool, mode } = *call;
+    let asked = match result {
+        Inner::Allow { updated_input } => {
+            crate::auto::allowed(request.context, &options.auto).await;
+            return PermissionDecision::Allow { updated_input };
+        }
         Inner::Deny { message } => return PermissionDecision::Deny { message },
         Inner::Ask {
             message,
             kind,
             suggestions,
             once,
-        } => (message, kind, suggestions, once),
+        } => crate::auto::Asked {
+            message,
+            kind,
+            suggestions,
+            once,
+            avoid_prompts: options.avoid_prompts,
+        },
     };
     if mode == PermissionMode::DontAsk {
         return PermissionDecision::Deny {
             message: texts::dont_ask_rejected(tool),
         };
     }
-    let automatic =
-        mode == PermissionMode::Auto || (mode == PermissionMode::Plan && options.auto_in_plan);
-    if automatic && !kind.is_safety() {
-        if mode == PermissionMode::Auto
-            && let Inner::Allow { updated_input } = accept_edits()
-        {
-            return PermissionDecision::Allow { updated_input };
-        }
-        let request = ClassifierRequest {
-            session: session.clone(),
-            tool: tool.to_owned(),
-            input: input.clone(),
-        };
-        return match classifier.classify(request).await {
-            ClassifierVerdict::Allow => PermissionDecision::Allow {
-                updated_input: None,
-            },
-            ClassifierVerdict::Block { reason } => PermissionDecision::Deny {
-                message: texts::classifier_blocked(&reason),
-            },
-            ClassifierVerdict::Unavailable => PermissionDecision::Deny {
-                message: texts::CLASSIFIER_UNAVAILABLE.to_owned(),
-            },
-        };
+    // 修 bug（C2，auto-classifier.md §3.3）：以前除安全检查外的询问都交分类器——ask 规则与 plan 本身的询问会被分类器放行，敏感文件与
+    // 后台 `&` 反而一律问人。对照实现把 ask 规则、危险删除与 plan 本身的询问留给人，安全检查交分类器（不做 acceptEdits 的模拟）。
+    if !options.auto.active || asked.for_the_user() {
+        return asked.decision();
     }
-    if options.avoid_prompts {
-        return PermissionDecision::Deny { message };
-    }
-    PermissionDecision::Ask {
-        message,
-        suggestions,
-        once,
-    }
+    crate::auto::decide(
+        tool,
+        asked,
+        accept_edits,
+        (classifier, request),
+        (options.auto, options.settings),
+    )
+    .await
 }
 
 #[cfg(test)]

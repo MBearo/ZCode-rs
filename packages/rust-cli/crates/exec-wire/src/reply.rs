@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::dto::core::{EnvFacts, PathFacts};
 use crate::dto::files::{
-    DirEntry, FileContent, FileStat, FileWritten, GlobMatches, GrepOutcome, PdfRender, StatEntry,
-    TextRead,
+    DirEntry, FileContent, FileStat, FileTail, FileWritten, GlobMatches, GrepOutcome, PdfRender,
+    StatEntry, TextRead,
 };
 use crate::dto::git::{GitDiff, GitStatus, WorktreeChanges, WorktreeCreated, WorktreeList};
 use crate::dto::rewind::{RewindPlan, RewindStatus};
@@ -34,6 +34,8 @@ pub enum Reply {
     ListDir(Vec<DirEntry>),
     #[serde(rename = "files.read_text")]
     ReadText(TextRead),
+    #[serde(rename = "files.read_tail")]
+    ReadTail(FileTail),
     #[serde(rename = "files.put_file")]
     PutFile(FileWritten),
     #[serde(rename = "search.glob")]
@@ -113,6 +115,7 @@ impl Reply {
             Self::StatMany(_) => Op::StatMany,
             Self::ListDir(_) => Op::ListDir,
             Self::ReadText(_) => Op::ReadText,
+            Self::ReadTail(_) => Op::ReadTail,
             Self::PutFile(_) => Op::PutFile,
             Self::Glob(_) => Op::Glob,
             Self::ListFiles { .. } => Op::ListFiles,

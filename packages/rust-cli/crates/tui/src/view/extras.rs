@@ -58,13 +58,16 @@ impl AgentActivity {
                 tool_use,
                 name,
                 input,
+                ..
             } => self.items.push(Activity::Tool {
                 id: tool_use,
                 name,
                 input,
                 status: ToolStatus::Running,
             }),
-            QueryEvent::ToolFinished { tool_use, output } => {
+            QueryEvent::ToolFinished {
+                tool_use, output, ..
+            } => {
                 for item in &mut self.items {
                     if let Activity::Tool { id, status, .. } = item
                         && *id == tool_use
@@ -81,14 +84,22 @@ impl AgentActivity {
                 message,
                 index,
                 delta: BlockDelta::Text(text),
+                ..
             } => self.stream(message, index, text, false),
             QueryEvent::Delta {
                 message,
                 index,
                 delta: BlockDelta::Thinking(text),
+                ..
             } => self.stream(message, index, text, true),
             QueryEvent::ModelNotice { notice } => Notice::fold(&mut self.notice, notice, now_ms),
-            QueryEvent::Delta { .. } | QueryEvent::ToolProgress { .. } => {}
+            // 块的开始（F147）不转到这里（agents 的 `ChildSink::emit`），只为穷举。子代理的提示（SubagentStop 到了上限）不在
+            // Agent 行上显示（hooks.md D17）；子代理不带退回规则，不会退回。
+            QueryEvent::BlockStart { .. }
+            | QueryEvent::Delta { .. }
+            | QueryEvent::ToolProgress { .. }
+            | QueryEvent::Notice { .. }
+            | QueryEvent::ExecutionFellBack { .. } => {}
         }
     }
 }

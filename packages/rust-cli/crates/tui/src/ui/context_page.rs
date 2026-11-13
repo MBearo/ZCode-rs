@@ -1,7 +1,7 @@
-//! 统计的页的 Context 标签（docs/specs/rust-cli/tui-panels.md §4.2；设计稿 D「方格图」）：`/stats` 卡上 ⏎ 打开，代替正文
-//! （`page_frame.rs`、`stats_page.rs`）。从上到下：面包屑、v1 的方格图（换成卡的同一档墨）与图例、一句话、大纲（`context_tree.rs`）、余量、
-//! 建议。数据都是内核的 [`ContextUsage`]（`App.context_count`），不另算；数的写法同卡（kit `fit::count`），句子是英文。
-//! 行按列摆（设计稿的网格），不用折行的元素：只有建议的说明按词折行。
+//! 设置的 Context 段与它的 Details（docs/specs/rust-cli/tui-panels.md §4.2、§4.3；设计稿 D「方格图」）：[`overview`] 是 v1 的
+//! 方格图（kit `stats::step` 的墨）、图例与一句话；[`details`] 是大纲（`context_tree.rs`）、余量与建议。数据都是内核的
+//! [`ContextUsage`]（`App.context_count`），不另算；数的写法是 kit `fit::count`，句子是英文。行按列摆（设计稿的网格），从第 3 列
+//! 起（以前页框的左边距，设置的窗格排好之后去掉，`settings/live.rs`），不用折行的元素：只有建议的说明按词折行。
 use std::collections::BTreeSet;
 
 use rust_cli_kernel_api::context_usage::{CategoryKind, ContextUsage};
@@ -17,6 +17,7 @@ use rust_cli_tui_kit::render::{Span, Style, StyledLine, attr};
 use rust_cli_tui_kit::theme::theme::Theme;
 
 use super::context_tree::{self, Node, Path, Places, Shown};
+use super::i18n::Lang;
 use super::quantities::PERCENT;
 
 /// “接近满”的建议从这个百分比起。
@@ -30,15 +31,13 @@ const MEMORY_SAVING_PERCENT: u64 = 30;
 const GRID_COLS: usize = 10;
 const GRID_ROWS: usize = 10;
 const WIDE_WINDOW: u64 = 1_000_000;
-/// 方格图从第 3 列起；图例离方格图 5 列，要 26 列宽，不够时放在方格图下面。
+/// 方格图、一句话与 `Counting…` 从第 3 列起；图例离方格图 5 列，要 26 列宽，不够时放在方格图下面。
 const GRID_AT: usize = 3;
 const LEGEND_GAP: usize = 5;
 const LEGEND_WIDTH: usize = 26;
 /// 图例的名字补到 10 列，数与占比各右对齐 5 列。
 const LEGEND_NAME: usize = 10;
 const LEGEND_NUMBER: usize = 5;
-/// 一句话、`Counting…` 从第 14 列起（卡的 Context 行的内容那一列）。
-const SENTENCE_AT: usize = 14;
 /// 一句话的长短两种写法、大纲的列按这个宽度分。
 const WIDE: usize = 90;
 const MEDIUM: usize = 76;
@@ -77,15 +76,13 @@ const NARROW_COLUMNS: Columns = Columns {
     pointer: None,
 };
 
-/// 页要的：主题、宽、答案（还没有时是卡的 Context 行与失败的原因）、开合与选中、每个数变了多少 tick。
+/// 页要的：主题、宽、答案（还没有时是失败的原因）、开合与选中、每个数变了多少 tick。
 pub struct Inputs<'a> {
     pub theme: &'a Theme,
+    /// 界面语言：句子与固定的名字按它写（tui-kit.md §4.5「语言」）。
+    pub lang: Lang,
     pub width: usize,
-    /// 面包屑（`stats_page::crumb`：右端是页的两个标签）。
-    pub crumb: StyledLine,
     pub usage: Option<&'a ContextUsage>,
-    /// 答案到之前：卡的数（会话视图的用量，条不分段）。
-    pub fallback: &'a Usage,
     pub failed: Option<&'a str>,
     pub open: &'a BTreeSet<Path>,
     pub chosen: &'a [String],
@@ -204,16 +201,17 @@ fn grid(i: &Inputs<'_>, usage: &ContextUsage, nodes: &[Node], cols: usize) -> Ve
     } else {
         Style::DEFAULT
     };
+    let l = i.lang;
     let mut legend: Vec<Vec<Span>> = vec![vec![
         sp(count(usage.total_tokens as f64), used),
-        sp(" of ", theme.fg3),
+        sp(l.pick(" of ", " / "), theme.fg3),
         sp(count(window as f64), theme.fg2),
         sp("   ", Style::DEFAULT),
         sp(format!("{}%", usage.percentage), theme.fg2),
     ]];
     if let Some(at) = win.compact_at {
         legend.push(vec![
-            sp("compacts at ", theme.fg3),
+            sp(l.pick("compacts at ", "压缩于 "), theme.fg3),
             sp(count(at as f64), theme.fg2),
         ]);
     }
@@ -241,9 +239,14 @@ fn grid(i: &Inputs<'_>, usage: &ContextUsage, nodes: &[Node], cols: usize) -> Ve
         legend.push(item(mark, &node.name, node.tokens, Some(&key)));
     }
     let free = tokens_of(usage, CategoryKind::Free);
-    legend.push(item(sp("□", theme.fg3), "Free", free, None));
+    legend.push(item(sp("□", theme.fg3), free_word(l), free, None));
     if buffer > 0 {
-        legend.push(item(sp("□", theme.line), "Buffer", buffer, None));
+        legend.push(item(
+            sp("□", theme.line),
+            l.pick("Buffer", "缓冲"),
+            buffer,
+            None,
+        ));
     }
     let legend_at = GRID_AT + per_row * 2 + LEGEND_GAP;
     let beside = cols >= legend_at + LEGEND_WIDTH;
@@ -275,8 +278,12 @@ fn grid(i: &Inputs<'_>, usage: &ContextUsage, nodes: &[Node], cols: usize) -> Ve
     out
 }
 
+fn free_word(l: Lang) -> &'static str {
+    l.pick("Free", "空闲")
+}
+
 /// 一句话：每次请求带的（Messages 以外用掉的）与 `/compact` 能省的（Messages）。
-fn sentence(theme: &Theme, nodes: &[Node], cols: usize) -> StyledLine {
+fn sentence(l: Lang, theme: &Theme, nodes: &[Node], cols: usize) -> StyledLine {
     let messages: u64 = nodes
         .iter()
         .filter(|n| n.key == "messages")
@@ -286,24 +293,38 @@ fn sentence(theme: &Theme, nodes: &[Node], cols: usize) -> StyledLine {
     let n = |v: u64| sp(count(v as f64), theme.fg2);
     let dot = sp("  ·  ", theme.line);
     let spans = if cols >= MEDIUM {
-        let mut s = vec![n(every), sp(" comes with every request", theme.fg3)];
+        let mut s = vec![
+            n(every),
+            sp(
+                l.pick(" comes with every request", " 每次请求都带"),
+                theme.fg3,
+            ),
+        ];
         if messages > 0 {
             s.extend([
                 dot,
                 sp("/compact", theme.fg2),
-                sp(" can free up to ", theme.fg3),
+                sp(l.pick(" can free up to ", " 最多能腾出 "), theme.fg3),
                 n(messages),
             ]);
         }
         s
     } else {
-        let mut s = vec![n(every), sp(" every request", theme.fg3)];
+        let mut s = vec![
+            n(every),
+            sp(l.pick(" every request", " 每次都带"), theme.fg3),
+        ];
         if messages > 0 {
-            s.extend([dot, n(messages), sp(" can go", theme.fg3)]);
+            s.extend([
+                dot,
+                n(messages),
+                sp(l.pick(" can go", " 可腾出"), theme.fg3),
+            ]);
         }
         s
     };
-    Row::default().at(SENTENCE_AT, spans).line()
+    // 一句话与方格图同列（2026-11-12 起；以前在第 14 列，对齐数字卡的值那一列，卡删了）。
+    Row::default().at(GRID_AT, spans).line()
 }
 
 /// 大纲的列（第几列起）：note、数的右端、占比的右端、指向的命令；窄时先去掉 note，再去掉指向。
@@ -426,18 +447,27 @@ struct Suggestion {
 }
 
 /// 能从 `ContextUsage` 算出的建议（“接近满”与“规则文件”）。
-fn suggestions(usage: &ContextUsage) -> Vec<Suggestion> {
+fn suggestions(l: Lang, usage: &ContextUsage) -> Vec<Suggestion> {
     let window = usage.raw_max_tokens;
     let mut out = Vec::new();
     if usage.total_tokens <= window && usage.percentage >= NEARLY_FULL_PERCENT {
         out.push(Suggestion {
             warning: true,
-            title: format!("Context is {}% full", usage.percentage),
+            title: match l {
+                Lang::En => format!("Context is {}% full", usage.percentage),
+                Lang::Zh => format!("上下文已满 {}%", usage.percentage),
+            },
             save: None,
             detail: if usage.auto_compact {
-                "Autocompact will trigger soon, which discards older messages. Use /compact now to control what gets kept."
+                l.pick(
+                    "Autocompact will trigger soon, which discards older messages. Use /compact now to control what gets kept.",
+                    "自动压缩快要触发了，它会丢掉较早的消息。现在用 /compact 来决定留下什么。",
+                )
             } else {
-                "Autocompact is disabled. Use /compact to free space."
+                l.pick(
+                    "Autocompact is disabled. Use /compact to free space.",
+                    "自动压缩已关。用 /compact 腾出空间。",
+                )
             }
             .to_owned(),
         });
@@ -453,16 +483,26 @@ fn suggestions(usage: &ContextUsage) -> Vec<Suggestion> {
             .collect();
         out.push(Suggestion {
             warning: false,
-            title: format!(
-                "Memory files use {} tokens ({})",
-                count(memory as f64),
-                share(memory, window).unwrap_or_default()
-            ),
+            title: match l {
+                Lang::En => format!(
+                    "Memory files use {} tokens ({})",
+                    count(memory as f64),
+                    share(memory, window).unwrap_or_default()
+                ),
+                Lang::Zh => format!(
+                    "规则文件用了 {} token（{}）",
+                    count(memory as f64),
+                    share(memory, window).unwrap_or_default()
+                ),
+            },
             save: Some(memory * MEMORY_SAVING_PERCENT / PERCENT),
-            detail: format!(
-                "Largest: {}. Review and prune stale entries.",
-                names.join(", ")
-            ),
+            detail: match l {
+                Lang::En => format!(
+                    "Largest: {}. Review and prune stale entries.",
+                    names.join(", ")
+                ),
+                Lang::Zh => format!("最大的：{}。看一看，删掉过时的内容。", names.join("、")),
+            },
         });
     }
     // 先列警告，再按节省量从大到小。
@@ -470,8 +510,8 @@ fn suggestions(usage: &ContextUsage) -> Vec<Suggestion> {
     out
 }
 
-fn suggestion_lines(theme: &Theme, usage: &ContextUsage, cols: usize) -> Vec<StyledLine> {
-    let list = suggestions(usage);
+fn suggestion_lines(l: Lang, theme: &Theme, usage: &ContextUsage, cols: usize) -> Vec<StyledLine> {
+    let list = suggestions(l, usage);
     if list.is_empty() {
         return Vec::new();
     }
@@ -480,7 +520,10 @@ fn suggestion_lines(theme: &Theme, usage: &ContextUsage, cols: usize) -> Vec<Sty
         Row::default()
             .at(
                 MARK_AT,
-                vec![sp("Suggestions", theme.fg2.with_attr(attr::BOLD))],
+                vec![sp(
+                    l.pick("Suggestions", "建议"),
+                    theme.fg2.with_attr(attr::BOLD),
+                )],
             )
             .line(),
     ];
@@ -492,7 +535,11 @@ fn suggestion_lines(theme: &Theme, usage: &ContextUsage, cols: usize) -> Vec<Sty
         };
         let mut first = vec![mark, Span::plain(format!(" {}", item.title))];
         if let Some(save) = item.save {
-            first.push(sp(format!("  ·  saves ~{}", count(save as f64)), theme.fg3));
+            let saves = match l {
+                Lang::En => format!("  ·  saves ~{}", count(save as f64)),
+                Lang::Zh => format!("  ·  约省 {}", count(save as f64)),
+            };
+            first.push(sp(saves, theme.fg3));
         }
         out.push(Row::default().at(MARK_AT, first).line());
         let indent = vec![Span::plain(" ".repeat(DETAIL_AT))];
@@ -509,33 +556,30 @@ fn suggestion_lines(theme: &Theme, usage: &ContextUsage, cols: usize) -> Vec<Sty
     out
 }
 
-/// 页的行（tui-panels.md §4.2），与选中的行在第几行。
-pub fn page(i: &Inputs<'_>) -> Page {
+/// 答案到之前的一行：fg3 的 `Counting…`，失败时是 kit `failed` 的原因。以前先画卡的 Context 行，卡删了（2026-11-12）。
+fn waiting(i: &Inputs<'_>, cols: usize) -> StyledLine {
+    match i.failed {
+        Some(reason) => Layout::lay(&failed(i.theme, reason), cols)
+            .into_iter()
+            .next()
+            .unwrap_or(StyledLine::EMPTY),
+        None => Row::default()
+            .at(
+                GRID_AT,
+                vec![sp(i.lang.pick("Counting…", "计数中…"), i.theme.fg3)],
+            )
+            .line(),
+    }
+}
+
+/// Context 段（§4.2）：超限的一行、方格图与图例、一句话；模型没有窗口时是一行用量。
+pub fn overview(i: &Inputs<'_>) -> Vec<StyledLine> {
     let theme = i.theme;
     let cols = i.width.clamp(1, MEASURE_MAX + MEASURE_MARGIN);
-    let mut lines = vec![StyledLine::EMPTY, i.crumb.clone(), StyledLine::EMPTY];
     let Some(usage) = i.usage else {
-        // 答案还没到：卡的 Context 行，下面 `Counting…`（失败时是原因）。
-        lines.extend(
-            stats::context_rows(theme, i.fallback, cols)
-                .into_iter()
-                .map(StyledLine::new),
-        );
-        lines.push(StyledLine::EMPTY);
-        lines.push(match i.failed {
-            Some(reason) => Layout::lay(&failed(theme, reason), cols)
-                .into_iter()
-                .next()
-                .unwrap_or(StyledLine::EMPTY),
-            None => Row::default()
-                .at(SENTENCE_AT, vec![sp("Counting…", theme.fg3)])
-                .line(),
-        });
-        return Page {
-            lines,
-            chosen: None,
-        };
+        return vec![waiting(i, cols)];
     };
+    let mut lines = Vec::new();
     let window = usage.raw_max_tokens;
     // 超限只在知道窗口时说：窗口为 0 时任何用量都“超出”，`over_limit` 会说一个 0-token 的窗口。
     if window > 0
@@ -544,13 +588,13 @@ pub fn page(i: &Inputs<'_>) -> Page {
         lines.extend(Layout::lay(&failed(theme, &over), cols));
         lines.push(StyledLine::EMPTY);
     }
-    let nodes = context_tree::outline(usage, &i.places);
     if window > 0 {
+        let nodes = context_tree::outline(i.lang, usage, &i.places);
         lines.extend(grid(i, usage, &nodes, cols));
         lines.push(StyledLine::EMPTY);
-        lines.push(sentence(theme, &nodes, cols));
+        lines.push(sentence(i.lang, theme, &nodes, cols));
     } else {
-        // 模型没有窗口：卡的那一行（`125k tokens   the model does not say its window`）。
+        // 模型没有窗口：一行用量（`125k tokens   the model does not say its window`）。
         let known = Usage {
             last_call_tokens: Some(usage.total_tokens),
             ..Usage::default()
@@ -561,10 +605,24 @@ pub fn page(i: &Inputs<'_>) -> Page {
                 .map(StyledLine::new),
         );
     }
-    lines.push(StyledLine::EMPTY);
+    lines
+}
+
+/// Details（§4.3）：大纲、余量与建议，与选中的行在第几行（答案还没到时 None）。
+pub fn details(i: &Inputs<'_>) -> Page {
+    let theme = i.theme;
+    let cols = i.width.clamp(1, MEASURE_MAX + MEASURE_MARGIN);
+    let Some(usage) = i.usage else {
+        return Page {
+            lines: vec![waiting(i, cols)],
+            chosen: None,
+        };
+    };
+    let window = usage.raw_max_tokens;
+    let nodes = context_tree::outline(i.lang, usage, &i.places);
+    let mut lines = Vec::new();
     let rows = context_tree::visible(&nodes, i.open);
     let at = context_tree::chosen_at(&rows, i.chosen);
-    let chosen = lines.len() + at;
     for (n, (path, shown)) in rows.iter().enumerate() {
         let Shown { depth, node, open } = *shown;
         let swatch = node
@@ -612,18 +670,27 @@ pub fn page(i: &Inputs<'_>) -> Page {
         };
         let buffer = buffer(usage);
         if buffer > 0 {
-            lines.push(quiet("╌", "Autocompact buffer", "for compacting", buffer));
+            lines.push(quiet(
+                "╌",
+                i.lang.pick("Autocompact buffer", "自动压缩的缓冲"),
+                i.lang.pick("for compacting", "留给压缩"),
+                buffer,
+            ));
         }
-        lines.push(quiet("─", "Free", "", tokens_of(usage, CategoryKind::Free)));
+        lines.push(quiet(
+            "─",
+            free_word(i.lang),
+            "",
+            tokens_of(usage, CategoryKind::Free),
+        ));
     }
-    lines.extend(suggestion_lines(theme, usage, cols));
+    lines.extend(suggestion_lines(i.lang, theme, usage, cols));
     Page {
         lines,
-        chosen: Some(chosen),
+        chosen: Some(at),
     }
 }
 
-/// 页上会淡入的数（按路径；图例按组）：比较两次答案时用（tui-panels.md §4.3「变化」）。
 pub fn figures(usage: &ContextUsage) -> Vec<(String, u64)> {
     fn walk(node: &Node, path: &mut Vec<String>, out: &mut Vec<(String, u64)>) {
         path.push(node.key.clone());
@@ -634,7 +701,8 @@ pub fn figures(usage: &ContextUsage) -> Vec<(String, u64)> {
         path.pop();
     }
     // 键不看显示的写法。
-    let nodes = context_tree::outline(usage, &Places::default());
+    // 只要键（英文）与数：语言不影响。
+    let nodes = context_tree::outline(Lang::En, usage, &Places::default());
     let mut out: Vec<(String, u64)> = nodes
         .iter()
         .map(|n| (format!("legend/{}", n.key), n.tokens))

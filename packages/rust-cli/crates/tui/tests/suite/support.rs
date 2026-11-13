@@ -205,8 +205,8 @@ pub struct Setup {
     pub peers: rust_cli_runtime::PeerDeps,
     /// 内核的时钟（请求的计时，footer_stats.rs 拨动它）；缺省固定在 0。
     pub clock: Option<Arc<dyn rust_cli_kernel_api::clock::Clock>>,
-    /// 界面的时钟；缺省真实时间（`WallClock`）。思考的用时是界面时钟上思考行建立到消息收拢之差，断言收起的思考没有
-    /// 用时（一行只有 `Thought`）的测试给固定时钟（flow.rs、find.rs）。
+    /// 界面的时钟（相对时间、输入历史、思考的时长）；缺省是真实时间（[`WallClock`]）。断言由它算出的时长时给固定的时钟
+    /// （tui.md §8）。
     pub ui_clock: Option<Arc<dyn rust_cli_kernel_api::clock::Clock>>,
     /// hooks 快照（early_interrupt.rs 的 UserPromptSubmit）；缺省没有 hook。
     pub hooks: Option<rust_cli_runtime::HooksConfig>,
@@ -267,6 +267,11 @@ pub fn row_of(screen: &str, needle: &str) -> Option<u16> {
         .lines()
         .position(|line| line.contains(needle))
         .and_then(|row| u16::try_from(row).ok())
+}
+
+/// 状态栏第 1 行（模式、数字、模型）：倒数第 2 行。最后一行是第 2 行（目录、分支、标题，tui-display.md §2.6）。
+pub fn status_row(screen: &str) -> &str {
+    screen.lines().rev().nth(1).unwrap_or("").trim_end()
 }
 
 /// 把空白压成一个空格（比较折过行的文字）。
@@ -485,6 +490,16 @@ impl Ui {
             .await
     }
 
+    /// 等到画出的帧的格子满足条件（墨、样式；例如淡入落定之后的颜色）：每画一帧查一次最近的一帧，上限同 [`Self::wait`]。
+    /// 画帧时先存格子再发文字，`wait` 醒来时格子已经是这一帧的。
+    pub async fn wait_frame(&mut self, what: &str, done: impl Fn(&Shot) -> bool) {
+        let shot = self.shot.clone();
+        self.wait(what, move |_| {
+            shot.lock().unwrap().as_ref().is_some_and(&done)
+        })
+        .await;
+    }
+
     /// 切到完全访问的确认框（tui.md §7.8，工作线 F87）：等框出现，勾上“我已了解风险”再确认，等框关掉。
     pub async fn confirm_full_access(&mut self) {
         const TITLES: [&str; 2] = ["⚠ Enable full access?", "⚠ 要启用完全访问吗？"];
@@ -513,7 +528,8 @@ impl Ui {
     }
 }
 
-/// 测试用的 LocalKernel（伪终端里的端到端也用，panic_terminal.rs）。
+/// 测试用的 LocalKernel（伪终端里的端到端也用，panic_terminal.rs）。界面的 `Options.ids` 用它的 `ports().ids`（同产品的入口
+/// 共用一份）：两份顺序 id 会给出相同的命令 id，账本把后一条当成冲突（session-lifecycle.md §10.3）。
 pub fn kernel(
     model: Arc<dyn ModelPort>,
     environments: Arc<dyn EnvironmentRegistry>,
@@ -543,6 +559,7 @@ pub fn kernel(
                 fork_subagent,
                 ..Default::default()
             },
+            additional_directories: Vec::new(),
         },
         rust_cli_runtime::ContextConfig::new(rust_cli_runtime::Surface::Interactive),
         rust_cli_runtime::Extensions {
@@ -598,6 +615,15 @@ where
         Some(_) => keys_only.chain(stream::pending()).boxed(),
         None => keys_only.boxed(),
     };
+    let kernel = kernel(
+        model,
+        setup.environments,
+        setup.session_store.unwrap_or(setup.store),
+        setup.artifacts,
+        setup.peers,
+        setup.clock,
+        setup.fork_subagent,
+    );
     let options = Options {
         history: Vec::new(),
         recorder: None,
@@ -628,7 +654,7 @@ where
         services: setup.services,
         stop: setup.stop.unwrap_or_default(),
         clock: setup.ui_clock.unwrap_or_else(|| Arc::new(WallClock)),
-        ids: Arc::new(SequentialIds::default()),
+        ids: kernel.ports().ids.clone(),
         os: setup.os,
     };
     let ui = Ui {
@@ -639,15 +665,6 @@ where
         notifications,
         handovers,
     };
-    let kernel = kernel(
-        model,
-        setup.environments,
-        setup.session_store.unwrap_or(setup.store),
-        setup.artifacts,
-        setup.peers,
-        setup.clock,
-        setup.fork_subagent,
-    );
     if let Some(hooks) = setup.hooks {
         kernel.replace_hooks(hooks);
     }

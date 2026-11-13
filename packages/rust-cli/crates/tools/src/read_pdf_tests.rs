@@ -161,7 +161,7 @@ fn image(page: u8) -> ToolResultContent {
     ToolResultContent::Image {
         source: ImageSource::Base64 {
             media_type: "image/jpeg".to_owned(),
-            data: base64::encode(&jpeg(page)),
+            data: STANDARD.encode(jpeg(page)),
         },
     }
 }
@@ -180,7 +180,7 @@ async fn a_whole_pdf_is_a_line_and_a_document_block() {
             ToolResultContent::Document {
                 source: ImageSource::Base64 {
                     media_type: "application/pdf".to_owned(),
-                    data: base64::encode(PDF.as_bytes()),
+                    data: STANDARD.encode(PDF.as_bytes()),
                 },
             },
         ]

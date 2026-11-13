@@ -49,13 +49,11 @@ fn stretch(history: &[Message]) -> (usize, usize) {
     (turns, reminders)
 }
 
-/// 这一步要不要提醒：只在回合中途（最后一条非 attachment 消息是工具结果）判断。
+/// 这一步要不要提醒：只在回合中途（工具结果之后，[`crate::announce::last_step_message`]）判断。修 bug：以前只看最后一条
+/// 非 attachment 的消息，Skill 调用之后（最后是它载入的正文）不算回合中途，提醒晚了一步。
 pub(crate) fn announce(history: &[Message], enabled: bool) -> Option<(String, Value)> {
     let after_tools = matches!(
-        history
-            .iter()
-            .rev()
-            .find(|message| !matches!(message, Message::Attachment(_))),
+        crate::announce::last_step_message(history),
         Some(Message::User(user)) if matches!(user.origin, UserOrigin::ToolResult { .. })
     );
     if !enabled || !after_tools {

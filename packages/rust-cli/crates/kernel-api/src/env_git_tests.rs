@@ -58,11 +58,23 @@ fn diffs_round_trip() {
     assert_eq!(serde_json::from_value::<GitDiff>(json).unwrap(), diff);
     let request = GitDiffRequest {
         cwd: EnvPath::new("/Users/dev/project"),
+        numstat_only: false,
     };
     let json = serde_json::to_value(&request).unwrap();
+    // 缺省的 false 不写出（老的一端看到的形状不变）。
+    assert!(json.get("numstat_only").is_none(), "{json}");
     assert_eq!(
         serde_json::from_value::<GitDiffRequest>(json).unwrap(),
         request
+    );
+    let stats = GitDiffRequest {
+        numstat_only: true,
+        ..request
+    };
+    let json = serde_json::to_value(&stats).unwrap();
+    assert_eq!(
+        serde_json::from_value::<GitDiffRequest>(json).unwrap(),
+        stats
     );
 }
 
@@ -86,4 +98,14 @@ fn the_gitdir_pointer_is_trimmed_and_unc_is_refused() {
     assert_eq!(gitdir_pointer("gitdir: //server/share/.git"), None);
     assert_eq!(gitdir_pointer(r"gitdir: \\server\share\.git"), None);
     assert_eq!(gitdir_pointer(r"gitdir: C:\w\.git"), Some(r"C:\w\.git"));
+}
+
+/// 状态栏的增删行数（tui-display.md §2.6）：按列合计，二进制（`-`）不算，空的输出是 0。
+#[test]
+fn numstat_totals_add_up_lines_and_skip_binaries() {
+    assert_eq!(
+        super::numstat_totals("2\t1\ta.txt\n-\t-\tb.bin\n10\t0\tsrc/x.rs"),
+        (12, 1)
+    );
+    assert_eq!(super::numstat_totals(""), (0, 0));
 }

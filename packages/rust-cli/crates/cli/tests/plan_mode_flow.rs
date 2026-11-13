@@ -1,8 +1,9 @@
 //! 计划模式端到端（docs/specs/rust-cli/tools-more.md §2、§8；context.md §13）：真实的 LocalKernel（TUI
 //! 形态）、真实 env-local（临时 home 与工作区）、脚本模型与计划审批的回答。
 //!
-//! 剧本：EnterPlanMode → Write 计划文件（plan 模式下放行）→ Write 工作区文件（plan 模式下被拦）→
-//! ExitPlanMode（批准）→ 结束语。逐个请求检查计划模式 attachment 的出现与节奏。
+//! 剧本：EnterPlanMode → Write 计划文件（plan 模式下放行）→ Write 工作区文件（plan 模式下询问，用户拒绝；D6，
+//! shell-permissions.md §4.7.1：分类器实现之前 plan 不交分类器）→ ExitPlanMode（批准）→ 结束语。逐个请求检查计划模式
+//! attachment 的出现与节奏。
 //!
 //! 修复线 F20：会话从 guarded 开始；plan 是独立开关，plan 下 guarded 也照 plan 拦写入；批准只关掉 plan（回答里的
 //! acceptEdits 不用），之后回到进入前的 guarded。
@@ -23,7 +24,9 @@ use rust_cli_kernel_api::env::{EnvPath, WorkspaceRef};
 use rust_cli_kernel_api::ids::{CommandId, EnvironmentId, SessionId};
 use rust_cli_kernel_api::message::{ContentBlock, ToolResultContent};
 use rust_cli_kernel_api::model::ModelRequest;
-use rust_cli_kernel_api::orchestration::{InteractionRequest, PlanApprovalAnswer};
+use rust_cli_kernel_api::orchestration::{
+    InteractionRequest, PermissionAnswer, PlanApprovalAnswer,
+};
 use rust_cli_kernel_api::permission::PermissionMode;
 use rust_cli_kernel_api::session_api::{
     Command, CommandEnvelope, CreateSession, Delivery, Kernel, KernelEvent, TurnOutcome,
@@ -110,6 +113,7 @@ async fn run(dir: &Path) -> (Arc<ScriptedModel>, String) {
             search_tools: false,
             task_tools: None,
             limits: Default::default(),
+            additional_directories: Vec::new(),
         },
     );
     let id = kernel
@@ -122,6 +126,9 @@ async fn run(dir: &Path) -> (Arc<ScriptedModel>, String) {
             selection: selection(),
             mode: PermissionMode::Guarded,
             plan: false,
+            persistence: rust_cli_kernel_api::session_api::Persistence::Immediate,
+            additional_directories: Vec::new(),
+            preferences: Default::default(),
         })
         .await
         .unwrap();
@@ -132,8 +139,9 @@ async fn run(dir: &Path) -> (Arc<ScriptedModel>, String) {
             id: CommandId::new("c1"),
             command: Command::Submit {
                 text: "Plan the feature, then start.".to_owned(),
-                attachments: Vec::new(),
+                extras: Default::default(),
                 delivery: Delivery::Queue,
+                target: None,
             },
         })
         .await;
@@ -163,8 +171,24 @@ async fn run(dir: &Path) -> (Arc<ScriptedModel>, String) {
                     })
                     .await;
             }
+            // 工作区文件的写入：plan 模式下询问用户（D6），用户拒绝
+            KernelEvent::InteractionAsked {
+                interaction,
+                request: InteractionRequest::Permission { tool, .. },
+            } => {
+                assert_eq!(tool, "Write");
+                session
+                    .send(CommandEnvelope {
+                        id: CommandId::new("c3"),
+                        command: Command::ResolveInteraction {
+                            interaction,
+                            answer: PermissionAnswer::Deny { feedback: None }.into(),
+                        },
+                    })
+                    .await;
+            }
             KernelEvent::ModeChanged { mode } => modes.push(mode),
-            KernelEvent::PlanChanged { enabled } => plans.push(enabled),
+            KernelEvent::PlanChanged { enabled, .. } => plans.push(enabled),
             KernelEvent::TurnFinished { outcome, .. } => {
                 assert_eq!(outcome, TurnOutcome::Success);
                 break;
@@ -205,12 +229,13 @@ async fn enter_write_the_plan_and_exit() {
     // 3：写计划文件放行；同一回合不重发提醒。
     assert!(requests[2].contains(&format!("File created successfully at: {plan}")));
     assert_eq!(count(&requests[2], full), 1);
-    // 4：plan 模式下写工作区文件被拦（分类器不可用）。
+    // 4：plan 模式下写工作区文件要询问，用户拒绝（D6：以前分类器不可用、不问就拦下）。
     assert!(
-        requests[3].contains("Auto mode could not evaluate this action"),
+        requests[3].contains("The user doesn't want to proceed with this tool use"),
         "{}",
         requests[3]
     );
+    assert!(!requests[3].contains("Auto mode could not evaluate this action"));
     // 5：批准后切到 acceptEdits；下一步发一次退出提醒，指向计划文件。
     assert!(requests[4].contains("User has approved your plan."));
     assert_eq!(count(&requests[4], exit), 1);

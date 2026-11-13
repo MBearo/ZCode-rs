@@ -43,7 +43,13 @@ async fn replay(t: &TestStore) {
         }
     };
     t.source.at(1000);
-    t.store.create(meta(SESSION, "/w/repo", "")).await.unwrap();
+    t.store
+        .create(
+            meta(SESSION, "/w/repo", ""),
+            crate::tests::batch(None, vec![]),
+        )
+        .await
+        .unwrap();
     let mode = |mode| Fact::ModeChanged { mode };
     let selected = Fact::ModelSelected {
         selection: selection(),
@@ -182,11 +188,11 @@ async fn the_node_records_read_back_as_kernel_messages() {
 #[test]
 fn a_full_context_window_is_stored_as_length() {
     assert_eq!(
-        crate::append::finish_reason(StopReason::ModelContextWindowExceeded),
+        rust_cli_node_records::append::finish_reason(StopReason::ModelContextWindowExceeded),
         "length"
     );
     assert_eq!(
-        crate::append::finish_reason(StopReason::MaxTokens),
+        rust_cli_node_records::append::finish_reason(StopReason::MaxTokens),
         "length"
     );
 }

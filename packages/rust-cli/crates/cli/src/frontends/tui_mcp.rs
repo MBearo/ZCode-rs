@@ -1,5 +1,5 @@
 //! `/mcp enable/disable` 的持久化（docs/specs/rust-cli/tui-manage.md §6.1）：写这个服务器最终生效的定义所在的
-//! 配置文件的 `enabled`（Node 的字段）。用户级文件经 platform（paths + fs），项目级文件是工作区文件，经执行
+//! 配置文件（或回落文件 `.agents/mcp.json`、`~/.agents/mcp.json`）里它那一项的 `enabled`（Node 的字段）。用户级文件经 platform（paths + fs），项目级文件是工作区文件，经执行
 //! 环境读写（条件写：读到的版本没变才写）。
 
 use std::collections::BTreeMap;
@@ -36,10 +36,15 @@ impl McpConfigFiles {
             return Ok(None);
         };
         if origin.user {
-            return rust_cli_platform::local::write_mcp_enabled(paths, server, enabled)
-                .await
-                .map(|file| Some(file.as_path().display().to_string()))
-                .map_err(|error| error.to_string());
+            return rust_cli_platform::local::write_mcp_enabled(
+                paths,
+                origin.table,
+                server,
+                enabled,
+            )
+            .await
+            .map(|file| Some(file.as_path().display().to_string()))
+            .map_err(|error| error.to_string());
         }
         let path = EnvPath::new(origin.path.as_str());
         let read = self
@@ -50,6 +55,7 @@ impl McpConfigFiles {
         let text = rust_cli_platform::local::mcp_enabled_text(
             Some(&read.bytes),
             &origin.path,
+            origin.table,
             server,
             enabled,
         )

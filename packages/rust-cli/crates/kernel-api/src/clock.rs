@@ -65,8 +65,9 @@ pub trait Ids: Send + Sync {
     fn operation(&self) -> OperationId;
     fn interaction(&self) -> InteractionId;
 
-    /// 前端发出的一条命令（落库为 user 消息的 `anchor.sourceCommandId`；本机实现是不带前缀的 uuid，与以前
-    /// TUI 自己生成的相同）。缺省用一个新的操作 ID 的文字（测试替身）。F7 新增：前端不再直接调用 uuid。
+    /// 前端发出的一条命令（落库为 user 消息的 `anchor.sourceCommandId`；本机实现是 UUIDv7，docs/specs/rust-cli/
+    /// session-lifecycle.md §10.2）。前端的会话命令都经它取 id，不在 id 里编码含义。缺省用一个新的操作 ID 的文字
+    /// （测试替身）。F7 新增：前端不再直接调用 uuid。
     fn command(&self) -> CommandId {
         CommandId::new(self.operation().as_str())
     }

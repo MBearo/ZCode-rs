@@ -9,6 +9,8 @@
 //!   bits 34..35  bg kind
 //!   bits 36..59  bg data
 //! ```
+use std::sync::Arc;
+
 use super::ansi;
 use super::color::Color;
 
@@ -202,34 +204,40 @@ impl Style {
     }
 }
 
-/// 一段文字在 SGR [`Style`] 之外带的东西，样式里放不下：下划线的颜色（SGR 58；`Default` 用终端的）与
-/// OSC 8 链接的目标（空串是没有）。
+/// 一段文字在 SGR [`Style`] 之外带的东西，样式里放不下：下划线的颜色（SGR 58；`Default` 用终端的）、
+/// OSC 8 链接的目标（空串是没有），与复制时代替它的原文（`copy`）。
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
 pub struct Decor {
     pub underline: Color,
     pub link: String,
+    /// 复制时这一段换成的原文（docs/specs/rust-cli/tui-kit.md §3.5「复制」）：回答里的公式与 Mermaid 图。同一份原文是同一个
+    /// `Arc`，铺出的每一段都带着它；复制与 `/export` 只写一次（`select_units`）。它不是画出来的样子：[`Decor::is_plain`]
+    /// 不看它，渲染器的样式池不存它。
+    pub copy: Option<Arc<str>>,
 }
 
 impl Decor {
     pub const PLAIN: Decor = Decor {
         underline: Color::Default,
         link: String::new(),
+        copy: None,
     };
 
     pub fn underline(c: Color) -> Decor {
         Decor {
             underline: c,
-            link: String::new(),
+            ..Decor::PLAIN
         }
     }
 
     pub fn link(target: impl Into<String>) -> Decor {
         Decor {
-            underline: Color::Default,
             link: target.into(),
+            ..Decor::PLAIN
         }
     }
 
+    /// 没有画出来的装饰（下划线颜色与链接）。复制的原文不算：带它的段照没有装饰的样子画。
     pub fn is_plain(&self) -> bool {
         self.underline.is_default() && self.link.is_empty()
     }

@@ -59,14 +59,6 @@ fn line_ranges_become_offset_and_limit() {
 }
 
 #[test]
-fn shell_quotes_only_unsafe_paths() {
-    assert_eq!(shell_quote("/tmp/w/dir"), "/tmp/w/dir");
-    assert_eq!(shell_quote("/tmp/my dir"), "'/tmp/my dir'");
-    assert_eq!(shell_quote("it's"), "'it'\"'\"'s'");
-    assert_eq!(shell_quote(""), "''");
-}
-
-#[test]
 fn attachment_texts_are_verbatim() {
     let read = file("/w/a.txt", "a.txt", "1\talpha\n2\tbeta\n3\t");
     assert_eq!(read.source, "file");

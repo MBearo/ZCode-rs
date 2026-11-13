@@ -101,6 +101,27 @@ pub struct ToolCall {
     pub output_bytes: u64,
 }
 
+impl ToolCall {
+    /// 这次调用的开工与结束（docs/specs/rust-cli/session-lifecycle.md §10.37）：落库的 tool part 的 `state.time`、视图的 `tool_times` 与
+    /// `KernelEvent::ToolTimeRecorded` 都取它，所以活会话与冷读同值。结束不早于开始（时钟往回拨时夹住）。
+    pub fn time(&self) -> ToolTime {
+        ToolTime {
+            tool_use: self.tool_use.clone(),
+            started_at: self.started_at_ms,
+            ended_at: self.completed_at_ms.max(self.started_at_ms),
+        }
+    }
+}
+
+/// 一次工具调用开工与结束的时刻（Unix 毫秒，session-lifecycle.md §10.37）：执行器各读一次时钟（[`ToolCall`] 的两个时刻）；
+/// 没开工就有结果的调用两个时刻相同。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolTime {
+    pub tool_use: ToolUseId,
+    pub started_at: u64,
+    pub ended_at: u64,
+}
+
 /// [`crate::orchestration::RunSink::commit_metered`] 的计量部分。
 // 修复线 F105 给 `ModelCall` 加了 `first_content_at_ms`，两个变体的大小差过了 clippy 的门槛。`Metered` 每次请求只传一次、
 // 不成批存放；把变体改成 `Box` 要改已有的项（kernel-api 只加不改），所以这里放开这条 lint。

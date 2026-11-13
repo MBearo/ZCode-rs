@@ -29,6 +29,10 @@ pub(crate) const ERROR_MESSAGE_LIMIT: usize = 2000;
 /// 服务过载的状态码（非标准的 529，Anthropic 与兼容端点用它）。
 const OVERLOADED_STATUS: u16 = 529;
 
+/// 空回复重试之后仍空时交给调用方的说明（provider-errors.md §3.7；照 Node core 的文字，回合以它结束）。
+pub(crate) const EMPTY_REPLY: &str =
+    "Model returned no text, no tool calls, and no usage before completing the turn.";
+
 /// 错误码表的厂商（provider-errors.md §2.2）：只看端点，不看模型。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Vendor {
@@ -50,7 +54,11 @@ pub(crate) enum Class {
     Network,
     TlsFailure,
     AuthRejected,
+    /// 登录状态失效：只有换凭据才有用（能续期时续期一次，否则终止；provider-errors.md §5.3.1）。
+    LoginExpired,
     AccessDenied,
+    /// 端点回 404：模型不存在，或这个端点没有流式接口（响应头之前改非流式重发一次，provider-errors.md §3.6）。
+    NotFound,
     QuotaExhausted,
     ContentBlocked,
     ContextOverflow,
@@ -60,6 +68,8 @@ pub(crate) enum Class {
     Malformed,
     /// 流读完却没有收尾。
     Truncated,
+    /// 空回复：一个块都没有、结束原因不是有意义的结束、用量全为零（provider-errors.md §3.7）。
+    EmptyReply,
 }
 
 /// 一次失败的分类结果：中性分类、交给调用方的错误与响应头里的两项。
@@ -71,6 +81,9 @@ pub(crate) struct Verdict {
     pub retry_after: Option<Duration>,
     /// `x-should-retry`。
     pub should_retry: Option<bool>,
+    /// 拒绝的事实（HTTP 状态；厂商分类器读到的业务码，原样）：拒绝访问时交给凭据的来源（docs/specs/rust-cli/model.md §5.2）。
+    pub status: Option<u16>,
+    pub code: Option<String>,
 }
 
 impl Verdict {
@@ -80,6 +93,8 @@ impl Verdict {
             error,
             retry_after: None,
             should_retry: None,
+            status: None,
+            code: None,
         }
     }
 
@@ -89,6 +104,16 @@ impl Verdict {
             Class::Malformed,
             ModelError::Protocol {
                 message: message.into(),
+            },
+        )
+    }
+
+    /// 空回复（判定在交出边界，`transport::read`）。
+    pub(crate) fn empty() -> Self {
+        Self::new(
+            Class::EmptyReply,
+            ModelError::Protocol {
+                message: EMPTY_REPLY.to_owned(),
             },
         )
     }
@@ -135,8 +160,13 @@ pub(crate) fn classify_response(
             openai::response(status, &value, body, retry_after_ms)
         }
     });
+    // 表外的业务码照原样带上（model.md §5.2）：这一轮执行覆盖的退回规则按码判（加速服务的 3402 不在码表里，分类交给协议层，以前码就丢了）
+    if vendor == Vendor::Zhipu && verdict.code.is_none() {
+        verdict.code = zhipu::business_code(&value);
+    }
     verdict.retry_after = retry_after;
     verdict.should_retry = should_retry(headers);
+    verdict.status = Some(status);
     verdict
 }
 
@@ -158,6 +188,21 @@ pub(crate) fn classify_stream_error(
             openai::stream(value, raw)
         }
     })
+}
+
+/// 空回复（判定在交出边界，`transport::read`）按厂商重读（provider-errors.md §3.7）：厂商层认出它的含义时换成那个分类，
+/// 否则原样（空回复，Q20：重试一次）。`single_use` 是端点的凭据带着用户的一次性校验（`ModelEndpoint::single_use`）。
+pub(crate) fn empty_reply(
+    vendor: Vendor,
+    protocol: WireProtocol,
+    single_use: bool,
+    verdict: Verdict,
+) -> Verdict {
+    let found = match vendor {
+        Vendor::Zhipu => zhipu::empty(protocol, single_use),
+        Vendor::Generic => None,
+    };
+    found.unwrap_or(verdict)
 }
 
 /// 不带事件名的 SSE 块是不是错误（provider-errors.md D20）：正文是 `{"type":"error",…}` 或带非空的 `error`；
@@ -191,7 +236,7 @@ pub(crate) fn classify_finish(vendor: Vendor, raw: &str) -> Finish {
         "stop_sequence" => StopReason::StopSequence,
         "tool_use" | "tool_calls" | "function_call" => StopReason::ToolUse,
         "max_tokens" | "length" | "max_output_tokens" => StopReason::MaxTokens,
-        "model_context_window_exceeded" => StopReason::ModelContextWindowExceeded,
+        _ if vocab::CONTEXT_LIMIT_FINISHES.contains(&raw) => StopReason::ModelContextWindowExceeded,
         "pause_turn" => StopReason::PauseTurn,
         "refusal" | "content_filter" => StopReason::Refusal,
         _ => StopReason::Unknown,
@@ -282,9 +327,8 @@ fn by_status(status: u16, codes: &[Option<&str>], raw: &str, error: Shape) -> Ve
         http::FORBIDDEN => {
             Verdict::new(Class::AccessDenied, ModelError::Authentication { message })
         }
-        http::NOT_FOUND => {
-            Verdict::new(Class::AccessDenied, ModelError::InvalidRequest { message })
-        }
+        // PROVIDER-RETRY：404 从“没有权限”分出来：端点可能只是没有流式接口，响应头之前改非流式重发一次（provider-errors.md §3.6）。
+        http::NOT_FOUND => Verdict::new(Class::NotFound, ModelError::InvalidRequest { message }),
         // 408、409 照旧是 `InvalidRequest` 的形状，处置按服务端临时错误重试（只改处置，不改形状）。
         http::REQUEST_TIMEOUT | http::CONFLICT => {
             Verdict::new(Class::ServerError, ModelError::InvalidRequest { message })
@@ -322,16 +366,18 @@ fn error_of(class: Class, status: Option<u16>, error: Shape) -> ModelError {
             message,
         },
         Class::Network | Class::TlsFailure => ModelError::Network { message },
-        Class::AuthRejected => ModelError::Authentication { message },
+        Class::AuthRejected | Class::LoginExpired => ModelError::Authentication { message },
         Class::AccessDenied if matches!(status, Some(http::UNAUTHORIZED | http::FORBIDDEN)) => {
             ModelError::Authentication { message }
         }
-        Class::AccessDenied | Class::InvalidRequest => ModelError::InvalidRequest { message },
+        Class::AccessDenied | Class::NotFound | Class::InvalidRequest => {
+            ModelError::InvalidRequest { message }
+        }
         Class::QuotaExhausted => ModelError::QuotaExhausted { message },
         Class::ContentBlocked => ModelError::ContentBlocked { message },
         Class::ContextOverflow => ModelError::PromptTooLong { message },
         Class::TooLarge => ModelError::RequestTooLarge { message },
-        Class::Malformed | Class::Truncated => ModelError::Protocol { message },
+        Class::Malformed | Class::Truncated | Class::EmptyReply => ModelError::Protocol { message },
     }
 }
 

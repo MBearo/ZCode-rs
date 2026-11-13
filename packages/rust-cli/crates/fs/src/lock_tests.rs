@@ -18,6 +18,7 @@ fn fast() -> LockOptions {
         retry_delays: vec![Duration::from_millis(10)],
         ownerless_grace: Duration::from_millis(50),
         max_wait: Duration::from_millis(400),
+        cancel: None,
     }
 }
 
@@ -133,6 +134,7 @@ async fn an_empty_directory_reclaimed_mid_acquire_makes_the_creator_retry() {
         retry_delays: vec![Duration::from_millis(1)],
         ownerless_grace: Duration::ZERO,
         max_wait: Duration::from_secs(20),
+        cancel: None,
     });
     let round = Arc::new(tokio::sync::Barrier::new(16));
     let mut tasks = Vec::new();
@@ -283,4 +285,33 @@ async fn a_live_process_holds_the_lock_and_its_death_releases_it() {
         .unwrap()
         .release()
         .await;
+}
+
+#[tokio::test]
+async fn a_cancelled_wait_stops_with_interrupted_and_leaves_the_holder_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("installed_plugins.json");
+    let held = acquire_file_lock(&file, &fast()).await.unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let options = LockOptions {
+        max_wait: Duration::from_secs(20),
+        cancel: Some(cancel.clone()),
+        ..fast()
+    };
+    let started = Instant::now();
+    let waiter = tokio::spawn(async move { acquire_file_lock(&file, &options).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    cancel.cancel();
+    let error = waiter.await.unwrap().unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Interrupted);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    // 持锁的一方不受影响：它的 owner 文件还在。
+    assert_eq!(
+        list_dir(&dir.path().join("installed_plugins.json.lock"))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    held.release().await;
 }

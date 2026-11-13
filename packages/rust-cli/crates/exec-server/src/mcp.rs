@@ -349,11 +349,20 @@ async fn unary_call(
 }
 
 /// `mcp.events`：订阅这条连接的事件（`key` 是这个流的调用）；不认识的连接是一项错误。
+///
+/// `ReplyLost`（v5r-mcp3，remote-exec.md §22.4）只送给 hello 里报告了 `mcp_reply_lost` 的客户端：旧客户端解不开新的流项，
+/// 会把它当作违反协议、断开整条连接。不送时请求等到它自己的期限，同以前。
 pub(crate) async fn events(
     inner: &Inner,
     key: &CallKey,
     connection: &str,
 ) -> BoxStream<'static, (StreamItem, Body)> {
+    // 先取出来：不在连接表的锁里拿路由表的锁。
+    let knows_lost = inner.routes().get(&key.instance).is_some_and(|route| {
+        route
+            .capabilities
+            .contains(rust_cli_exec_wire::handshake::Capability::McpReplyLost)
+    });
     let found = {
         let mut table = inner.mcp.lock();
         match table
@@ -372,6 +381,10 @@ pub(crate) async fn events(
             drop_subscriber(inner, old).await;
             futures_util::stream::once(lease(shared))
                 .flatten()
+                .filter(move |item| {
+                    let sent = knows_lost || !matches!(item, McpTransportEvent::ReplyLost { .. });
+                    futures_util::future::ready(sent)
+                })
                 .map(|item| {
                     (
                         StreamItem::Mcp {

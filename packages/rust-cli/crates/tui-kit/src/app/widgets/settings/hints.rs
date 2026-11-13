@@ -6,6 +6,8 @@ use crate::app::element::{Element, br, single_line};
 use crate::render::{Span, Style};
 use crate::theme::theme::Theme;
 
+use super::SettingsWords;
+
 /// 在等的请求是哪种。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Asking {
@@ -14,17 +16,18 @@ pub enum Asking {
     Permission,
 }
 
-/// 请求问的，输入框上方琥珀色的那一行。
-pub fn asking_line(kind: Asking) -> &'static str {
-    match kind {
-        Asking::Question => "The agent has a question.",
-        Asking::Plan => "The agent has a plan for you.",
-        Asking::Permission => "The agent is asking for permission.",
-    }
+/// 请求问的，输入框上方琥珀色的那一行（字按 `w` 的语言）。
+pub fn asking_line(kind: Asking, w: &SettingsWords) -> &'static str {
+    (w.asking)(kind)
 }
 
 /// 输入框上方的一行：等着的请求（`asking`）、失败，或改动什么时候生效（`said`）。
-pub fn said(theme: &Theme, said: Option<Result<&str, &str>>, asking: Option<&str>) -> Vec<Element> {
+pub fn said(
+    theme: &Theme,
+    w: &SettingsWords,
+    said: Option<Result<&str, &str>>,
+    asking: Option<&str>,
+) -> Vec<Element> {
     let sp = |t: &str, s: Style| Span::new(t.to_owned(), s);
     if let Some(what) = asking {
         return vec![
@@ -36,7 +39,7 @@ pub fn said(theme: &Theme, said: Option<Result<&str, &str>>, asking: Option<&str
                     sp(" ", Style::DEFAULT),
                     sp(&format!("{what} "), theme.fg2),
                     sp("esc", theme.fg2),
-                    sp(" goes back to answer it.", theme.fg3),
+                    sp(w.goes_back, theme.fg3),
                 ],
                 false,
             ),
@@ -130,18 +133,21 @@ pub enum Chosen<'a> {
     Other,
 }
 
-fn hint(k: &str, v: &str) -> (String, String) {
-    (k.to_owned(), v.to_owned())
+/// 键与它的说明；说明按 `w` 的语言（[`SettingsWords::key_word`]）。
+fn said_key(w: &SettingsWords) -> impl Fn(&str, &str) -> (String, String) + '_ {
+    move |k, v| (k.to_owned(), w.key_word(v).to_owned())
 }
 
 /// 页的状态下状态栏右边的键。`asking`：有请求在等。
 pub fn keys(
+    w: &SettingsWords,
     mode: Keys,
     chosen: Option<Chosen<'_>>,
     asking: bool,
     editor: &str,
     narrow: bool,
 ) -> Vec<(String, String)> {
+    let hint = said_key(w);
     match mode {
         // 草稿有错（规则少了结尾的 `)`）时没有 ⏎（spec §11.9）。
         Keys::Editing { stuck: true } => vec![hint("esc", "cancel")],
@@ -203,7 +209,7 @@ pub fn keys(
                 Some(Chosen::Editor) => out.push(if editor.is_empty() {
                     hint("⏎", "edit")
                 } else {
-                    ("⏎".to_owned(), format!("edit in {editor}"))
+                    ("⏎".to_owned(), (w.edit_in)(editor))
                 }),
                 Some(Chosen::Action(e)) => match e {
                     Enter::Off => {}
@@ -230,26 +236,39 @@ pub fn keys(
     }
 }
 
-/// 设置页输入框的占位：搜索时。
-pub const SEARCH_PLACEHOLDER: &str = "Search settings";
-
-/// 键入一个值时输入框的占位：密钥、行自己的占位，或缺省的。`found` 是这一行是不是文字的值。
-pub fn value_placeholder(found: bool, secret: bool, own: &str) -> &str {
+/// 键入一个值时输入框的占位：密钥、行自己的占位，或缺省的。`found` 是这一行是不是文字的值。搜索时的占位是
+/// [`SettingsWords::search`]。
+pub fn value_placeholder<'a>(
+    w: &SettingsWords,
+    found: bool,
+    secret: bool,
+    own: &'a str,
+) -> &'a str {
     if !found {
-        "Type the text"
+        w.type_text
     } else if secret {
-        "Type or paste the key"
+        w.type_key
     } else if !own.is_empty() {
         own
     } else {
-        "Type a value"
+        w.type_value
     }
 }
 
 /// 键入一个值时板上长出的那一行：名字（fg2），密钥时 `  hidden as you type`，有要填什么时 ` · ` 与它（fg3）。
 /// 不带缩进：壳把它放进自己的行。
-pub fn editing_row(theme: &Theme, label: &str, secret: bool, said: &str) -> Vec<Span> {
-    let hint = if secret { "  hidden as you type" } else { "" };
+pub fn editing_row(
+    theme: &Theme,
+    w: &SettingsWords,
+    label: &str,
+    secret: bool,
+    said: &str,
+) -> Vec<Span> {
+    let hint = if secret {
+        format!("  {}", w.hidden)
+    } else {
+        String::new()
+    };
     let mut grown = vec![
         Span::new(label.to_owned(), theme.fg2),
         Span::new(hint, theme.fg3),

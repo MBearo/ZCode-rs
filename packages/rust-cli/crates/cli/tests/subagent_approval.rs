@@ -229,6 +229,7 @@ fn harness(workspace_parent: Option<&Path>, a_stall_at: Option<usize>) -> Harnes
                 fork_subagent: Some(false),
                 ..Default::default()
             },
+            additional_directories: Vec::new(),
         },
     );
     Harness {
@@ -243,11 +244,13 @@ fn harness(workspace_parent: Option<&Path>, a_stall_at: Option<usize>) -> Harnes
 fn routed(root: &Path, a_stall_at: Option<usize>) -> Arc<Routed> {
     let target = root.join("breakout/index.html");
     let notebook = root.join("breakout/notes.ipynb");
+    // 夹具的外接卷路径可能含空格，必须作为一个 shell 参数传入。
+    let quoted_root = format!("'{}'", root.to_string_lossy().replace('\'', "'\"'\"'"));
     let a = ScriptedModel::new(vec![
         one(
             "toolu_a1",
             "Bash",
-            json!({"command": format!("mkdir -p {}/breakout && ls {}", root.display(), root.display()), "description": "Create the folder"}),
+            json!({"command": format!("mkdir -p {quoted_root}/breakout && ls {quoted_root}"), "description": "Create the folder"}),
         ),
         one(
             "toolu_a2",
@@ -349,10 +352,12 @@ fn answer_for(
         rust_cli_kernel_api::orchestration::PermissionAnswer::Deny { feedback: None }
     } else if tool == "Bash" {
         rust_cli_kernel_api::orchestration::PermissionAnswer::Allow {
-            remember: vec![rust_cli_kernel_api::permission::PermissionRule {
-                tool: "Bash".to_owned(),
-                content: Some("mkdir:*".to_owned()),
-            }],
+            remember: rust_cli_kernel_api::permission_updates::PermissionUpdate::always_allow(
+                vec![rust_cli_kernel_api::permission::PermissionRule {
+                    tool: "Bash".to_owned(),
+                    content: Some("mkdir:*".to_owned()),
+                }],
+            ),
         }
     } else {
         rust_cli_kernel_api::orchestration::PermissionAnswer::Allow {
@@ -377,6 +382,9 @@ async fn drive(harness: &Harness) -> (Vec<String>, Arc<dyn SessionHandle>) {
             selection: selection(),
             mode: PermissionMode::Default,
             plan: false,
+            persistence: rust_cli_kernel_api::session_api::Persistence::Immediate,
+            additional_directories: Vec::new(),
+            preferences: Default::default(),
         })
         .await
         .unwrap();
@@ -387,8 +395,9 @@ async fn drive(harness: &Harness) -> (Vec<String>, Arc<dyn SessionHandle>) {
             id: CommandId::new("c1"),
             command: Command::Submit {
                 text: "Build the breakout page with two agents.".to_owned(),
-                attachments: Vec::new(),
+                extras: Default::default(),
                 delivery: Delivery::Queue,
+                target: None,
             },
         })
         .await;
@@ -549,6 +558,9 @@ async fn a_stalled_request_after_the_approval_leaves_the_incident_trail() {
             selection: selection(),
             mode: PermissionMode::Default,
             plan: false,
+            persistence: rust_cli_kernel_api::session_api::Persistence::Immediate,
+            additional_directories: Vec::new(),
+            preferences: Default::default(),
         })
         .await
         .unwrap();
@@ -559,8 +571,9 @@ async fn a_stalled_request_after_the_approval_leaves_the_incident_trail() {
             id: CommandId::new("c1"),
             command: Command::Submit {
                 text: "Build the breakout page with two agents.".to_owned(),
-                attachments: Vec::new(),
+                extras: Default::default(),
                 delivery: Delivery::Queue,
+                target: None,
             },
         })
         .await;
@@ -573,7 +586,7 @@ async fn a_stalled_request_after_the_approval_leaves_the_incident_trail() {
             let ack = session
                 .send(CommandEnvelope {
                     id: CommandId::new("interrupt"),
-                    command: Command::Interrupt,
+                    command: Command::Interrupt { target: None },
                 })
                 .await;
             eprintln!("interrupt: {ack:?}");

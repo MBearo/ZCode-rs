@@ -174,8 +174,15 @@ fn the_rename_request_has_the_expected_shape() {
         Some(OutputFormat::JsonSchema { schema }) if schema["required"] == serde_json::json!(["name"])
     ));
     assert_eq!(request.source, QuerySource::Side(SideSource::Rename));
-    // 有卡片形状的模型（GLM 按 opus）上会话选了推理档位时用它；GLM 的输出上限按目录（工作线 F121），目录没给时同没有
-    // 卡片的模型。
+    // 有自己卡片的模型（卡片路）上会话选了推理档位时用它。
+    let carded = ModelSelection {
+        reasoning: Some("high".to_owned()),
+        ..ModelSelection::new("p".to_owned(), OPUS_5_5.to_owned())
+    };
+    let carded = super::request(&carded, &SessionId::new("sess_rename"), ("x", None));
+    assert_eq!(carded.options.effort.as_deref(), Some("high"));
+    // GLM 的输出上限按目录（工作线 F121），目录没给时同没有卡片的模型；MO-1 起 GLM 走配置路，不写 effort（F121 时借
+    // opus 的卡片写选择的档位）。
     let chosen = ModelSelection {
         reasoning: Some("high".to_owned()),
         ..ModelSelection::new("p".to_owned(), GLM_5_3.to_owned())
@@ -185,7 +192,7 @@ fn the_rename_request_has_the_expected_shape() {
         &SessionId::new("sess_rename"),
         ("x", Some(128_000)),
     );
-    assert_eq!(glm.options.effort.as_deref(), Some("high"));
+    assert_eq!(glm.options.effort, None);
     assert_eq!(glm.max_tokens, 128_000);
     let unlisted = super::request(&chosen, &SessionId::new("sess_rename"), ("x", None));
     assert_eq!(unlisted.max_tokens, 32_000);

@@ -6,7 +6,7 @@ use rust_cli_exec_wire::envelope::WireError;
 use rust_cli_exec_wire::reply::Reply;
 use rust_cli_exec_wire::{Blob, Body, BodyBuilder};
 use rust_cli_kernel_api::env::{ReadFile, WriteFile};
-use rust_cli_kernel_api::env_files::{EnsureDir, ListDir, StatFile, StatMany};
+use rust_cli_kernel_api::env_files::{EnsureDir, ListDir, ReadTail, StatFile, StatMany};
 use rust_cli_kernel_api::machine::MachineEnv;
 
 use crate::convert_in as input;
@@ -115,6 +115,26 @@ pub(crate) async fn read_text(
         .map_err(output::error)?;
     let mut out = BodyBuilder::new();
     let reply = Reply::ReadText(output::text_read(read, &mut out));
+    Ok((reply, out.finish()))
+}
+
+pub(crate) async fn read_tail(
+    machine: MachineEnv,
+    workspace: Workspace,
+    path: String,
+    max_bytes: u64,
+) -> Result<(Reply, Body), WireError> {
+    let read = ReadTail {
+        path: input::path(path),
+        max_bytes,
+    };
+    let tail = machine
+        .files()
+        .read_tail(&input::workspace(workspace), read)
+        .await
+        .map_err(output::error)?;
+    let mut out = BodyBuilder::new();
+    let reply = Reply::ReadTail(output::file_tail(tail, &mut out));
     Ok((reply, out.finish()))
 }
 

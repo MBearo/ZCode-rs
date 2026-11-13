@@ -11,7 +11,9 @@ fn every_source_is_listed_and_reads_back() {
             | SideSource::Rename
             | SideSource::HookPrompt
             | SideSource::WebFetch
-            | SideSource::WebSearch => {}
+            | SideSource::WebSearch
+            | SideSource::AutoMode
+            | SideSource::McpSampling => {}
         }
         assert_eq!(SideSource::from_wire(source.as_wire()), Some(source));
     }
@@ -39,6 +41,10 @@ fn names_are_the_previous_strings() {
             "web_fetch_processing",
         ),
         (SideSource::WebSearch, "web_search_tool", "web_search_tool"),
+        // 分类器（auto-classifier.md §15.6.3）：Node 没有，用对照实现的 `querySource`。
+        (SideSource::AutoMode, "auto_mode", "auto_mode"),
+        // MCP 的 sampling（ext.md §3.14）：本工程的产品功能，Node 与对照实现都没有。
+        (SideSource::McpSampling, "mcp_sampling", "mcp_sampling"),
     ];
     for (source, wire, node) in table {
         assert_eq!(source.as_wire(), wire);
@@ -67,6 +73,10 @@ fn the_rules_match_the_previous_lists() {
         (SideSource::HookPrompt, true, true),
         (SideSource::WebFetch, true, false),
         (SideSource::WebSearch, true, false),
+        // 分类器挡着一个工具调用：过载照前台重试（对照实现的前台名单里有 `auto_mode`）；不跑主循环。
+        (SideSource::AutoMode, true, true),
+        // 用户同意之后才发，挡着服务器的一个工具调用：过载照前台重试。
+        (SideSource::McpSampling, true, false),
     ];
     for (source, foreground, quiet) in table {
         assert_eq!(source.foreground(), foreground, "{source:?}");
@@ -93,6 +103,7 @@ fn a_side_request_has_no_tools_and_carries_the_requester() {
             session: SessionId::new("sess_1"),
             run: Some(RunId::new("run_1")),
             agent: None,
+            root: None,
         },
     );
     let expected = ModelRequest {
@@ -111,6 +122,7 @@ fn a_side_request_has_no_tools_and_carries_the_requester() {
         tools: Vec::new(),
         tool_choice: None,
         max_tokens: 512,
+        stop_sequences: Vec::new(),
         thinking: None,
         temperature: None,
         betas: Vec::new(),
@@ -122,6 +134,29 @@ fn a_side_request_has_no_tools_and_carries_the_requester() {
         },
     };
     assert_eq!(request, expected);
+}
+
+/// 子代理里的旁路请求带它所属的顶层会话（21 §14）：经宿主取账号凭据的来源按它找会话与工作区；以前旁路请求不写 `root`，子代理里取不到凭据。
+#[test]
+fn a_side_request_in_a_subagent_names_the_root_session() {
+    let request = ModelRequest::side(
+        crate::testing::selection(),
+        SideSource::WebSearch,
+        Vec::new(),
+        vec![ApiMessage::user_text("hello".to_owned())],
+        512,
+        Requester {
+            session: SessionId::new("sess_child"),
+            run: Some(RunId::new("run_1")),
+            agent: Some(crate::ids::AgentId::new("agent_1")),
+            root: Some(SessionId::new("sess_root")),
+        },
+    );
+    assert_eq!(request.options.root, Some(SessionId::new("sess_root")));
+    assert_eq!(
+        request.options.session_id,
+        Some(SessionId::new("sess_child"))
+    );
 }
 
 fn usage(input: u64, output: u64) -> Usage {

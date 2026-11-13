@@ -284,3 +284,65 @@ async fn a_shell_cd_announces_the_new_working_directory() {
         next[0].text
     );
 }
+
+/// 附加工作目录是会话的状态，随请求来（session-dirs.md §3.3；以前是上下文配置里入口给的一份，不随会话变）：第一步整块
+/// 列出；会话加了一个之后，下一个工具轮发 `# Environment update` 的 added。
+#[tokio::test]
+async fn the_environment_follows_the_request_directories() {
+    let context = assembler(Arc::new(environment()));
+    let with = |dirs: &[&str]| ContextRequest {
+        additional_directories: dirs.iter().map(|dir| EnvPath::new(*dir)).collect(),
+        ..request()
+    };
+    let mut history = vec![human()];
+    let first = context
+        .step(with(&["/Users/dev/other"]), &history)
+        .await
+        .unwrap()
+        .attachments;
+    history.extend(first.iter().cloned().map(Message::Attachment));
+    assert!(
+        first[0]
+            .text
+            .contains(" - Additional working directories:\n  - /Users/dev/other\n"),
+        "{}",
+        first[0].text
+    );
+    history.push(Message::Assistant(AssistantMessage {
+        id: MessageId::new("a1"),
+        content: vec![ContentBlock::ToolUse {
+            id: ToolUseId::new("t1"),
+            name: "Read".to_owned(),
+            input: json!({"file_path": "/Users/dev/w/a.txt"}),
+        }],
+        model: "m".to_owned(),
+        stop_reason: None,
+        usage: None,
+    }));
+    history.push(Message::User(UserMessage {
+        id: MessageId::new("r1"),
+        content: vec![ContentBlock::ToolResult {
+            tool_use_id: ToolUseId::new("t1"),
+            content: vec![ToolResultContent::Text {
+                text: "a".to_owned(),
+            }],
+            is_error: false,
+        }],
+        origin: UserOrigin::ToolResult {
+            assistant: MessageId::new("a1"),
+        },
+    }));
+    let next = context
+        .step(with(&["/Users/dev/other", "/Users/dev/extra"]), &history)
+        .await
+        .unwrap()
+        .attachments;
+    assert_eq!(sources(&next)[0], "environment");
+    assert!(
+        next[0].text.contains(
+            "# Environment update\n - Additional working directories added:\n  - /Users/dev/extra\n"
+        ),
+        "{}",
+        next[0].text
+    );
+}

@@ -216,3 +216,193 @@ async fn the_tokens_left_do_not_reset_at_a_compaction() {
         tokens.text
     );
 }
+
+/// system 的输入来自这一步会话钉住的那一份（context.md §15.3）：追加的文字是会话段最后一段，`!` 提示看钉住时的前端能力
+/// （TUI 有，App 与 `-p` 没有，§15.5）。以前取内核级的 `ContextConfig` 与 `Surface`，续写换了参数时 system 跟着变。
+#[tokio::test]
+async fn the_system_follows_the_session_pin() {
+    use rust_cli_kernel_api::session_prompt::{SessionPrompt, SystemPin};
+    let pinned = |shell_escape: bool| ContextRequest {
+        tool_names: vec![SKILL_TOOL.to_owned()],
+        prompt: Arc::new(SessionPrompt::default().with_system(SystemPin {
+            custom: None,
+            append: Some("Always end with DONE.".to_owned()),
+            shell_escape,
+        })),
+        ..request(QuerySource::MainThread)
+    };
+    let terminal = assembler().build(pinned(true), &prompt()).await.unwrap();
+    let session = &terminal.system[2].text;
+    assert!(session.ends_with("\n\nAlways end with DONE."), "{session}");
+    assert!(session.contains("! <command>"), "{session}");
+    let app = assembler().build(pinned(false), &prompt()).await.unwrap();
+    assert!(!app.system[2].text.contains("! <command>"));
+    assert!(app.system[2].text.ends_with("\n\nAlways end with DONE."));
+}
+
+/// 前端上下文是主线程的当步附件（context.md §15.6）：内容由前端层给，子代理没有；没有前端层（测试、嵌入）时不发。增量看最近一次
+/// 压缩边界之后最后一条的 `data`（前端层比较）。
+#[tokio::test]
+async fn the_frontend_context_is_for_the_main_thread() {
+    use rust_cli_kernel_api::message::CompactBoundary;
+    use rust_cli_kernel_api::testing::EchoFrontend;
+
+    let with_prompt = || assembler().with_frontend_prompt(Arc::new(EchoFrontend));
+    let sources = |items: Vec<AttachmentMessage>| -> Vec<String> {
+        items.into_iter().map(|item| item.source).collect()
+    };
+    let main = with_prompt()
+        .turn_attachments(request(QuerySource::MainThread), &prompt())
+        .await
+        .unwrap();
+    let shown = main
+        .iter()
+        .find(|item| item.source == "frontend_context")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        shown.text,
+        "<system-reminder>\nfrontend of s\n</system-reminder>"
+    );
+    assert_eq!(
+        shown.role(),
+        rust_cli_kernel_api::message::AttachmentRole::System
+    );
+    let child = with_prompt()
+        .turn_attachments(
+            request(QuerySource::Subagent("general-purpose".to_owned())),
+            &prompt(),
+        )
+        .await
+        .unwrap();
+    assert!(!sources(child).contains(&"frontend_context".to_owned()));
+    let none = assembler()
+        .turn_attachments(request(QuerySource::MainThread), &prompt())
+        .await
+        .unwrap();
+    assert!(!sources(none).contains(&"frontend_context".to_owned()));
+    // 宣布过的（同一个 `data`）不再发；压缩边界之前宣布的不算
+    let mut history = vec![Message::Attachment(shown)];
+    history.extend(prompt());
+    let again = with_prompt()
+        .turn_attachments(request(QuerySource::MainThread), &history)
+        .await
+        .unwrap();
+    assert!(!sources(again).contains(&"frontend_context".to_owned()));
+    let boundary = Message::System(SystemMessage::CompactBoundary(CompactBoundary {
+        id: rust_cli_kernel_api::ids::MessageId::new("msg_b"),
+        trigger: rust_cli_kernel_api::message::CompactTrigger::Manual,
+        pre_tokens: 0,
+        summary: rust_cli_kernel_api::ids::MessageId::new("msg_s"),
+        preserved: None,
+        discovered_tools: Vec::new(),
+    }));
+    history.insert(1, boundary);
+    let after = with_prompt()
+        .turn_attachments(request(QuerySource::MainThread), &history)
+        .await
+        .unwrap();
+    assert!(sources(after).contains(&"frontend_context".to_owned()));
+}
+
+/// `@` 插件的引用（context.md §15.11）：前端层从人类键入的输入里解析出 id，内核按 id 查能力，前端层写提醒；user 角色。没有
+/// 前端层、没有引用时不查插件目录。
+#[tokio::test]
+async fn plugin_references_are_parsed_by_the_frontend_and_looked_up_by_the_kernel() {
+    use std::sync::Mutex;
+
+    use rust_cli_kernel_api::listing::PluginCapabilities;
+    use rust_cli_kernel_api::message::{AttachmentRole, ContentBlock, UserMessage, UserOrigin};
+    use rust_cli_kernel_api::testing::EchoFrontend;
+
+    /// 记下被问到的 id；认识 `kit@m`。
+    #[derive(Default)]
+    struct Directory(Mutex<Vec<Vec<String>>>);
+
+    #[async_trait]
+    impl ListingSource for Directory {
+        async fn listings(
+            &self,
+            _request: &ContextRequest,
+        ) -> Result<Listings, OrchestrationError> {
+            Ok(Listings::default())
+        }
+
+        async fn plugin_references(
+            &self,
+            _request: &ContextRequest,
+            ids: &[String],
+        ) -> Result<Vec<PluginCapabilities>, OrchestrationError> {
+            use rust_cli_base::sync::LockUnpoisoned;
+            self.0.lock_unpoisoned().push(ids.to_vec());
+            Ok(ids
+                .iter()
+                .filter(|id| *id == "kit@m")
+                .map(|id| PluginCapabilities {
+                    id: id.clone(),
+                    ..PluginCapabilities::default()
+                })
+                .collect())
+        }
+    }
+
+    let typed = |text: &str| {
+        vec![Message::User(UserMessage {
+            id: rust_cli_kernel_api::ids::MessageId::new("msg_u"),
+            content: vec![ContentBlock::Text {
+                text: text.to_owned(),
+            }],
+            origin: UserOrigin::Human,
+        })]
+    };
+    let directory = Arc::new(Directory::default());
+    let env = Arc::new(UnusedEnvironment);
+    let assembler = |with_prompt: bool| {
+        let assembler = PromptAssembler::new(
+            ContextPorts {
+                info: env.clone(),
+                files: env.clone(),
+                shell: env.clone(),
+                git: env.clone(),
+                clock: Arc::new(FixedClock(1_792_224_000_000)),
+                ids: Arc::new(SequentialIds::default()),
+                listings: directory.clone(),
+            },
+            ContextConfig::new(Surface::Print),
+        );
+        if with_prompt {
+            assembler.with_frontend_prompt(Arc::new(EchoFrontend))
+        } else {
+            assembler
+        }
+    };
+    let found = assembler(true)
+        .turn_attachments(
+            request(QuerySource::MainThread),
+            &typed("use plugin:kit@m and plugin:gone@m"),
+        )
+        .await
+        .unwrap();
+    let reference = found
+        .iter()
+        .find(|item| item.source == "plugin_reference")
+        .unwrap();
+    assert_eq!(
+        reference.text,
+        "<system-reminder>\nreferenced kit@m\n</system-reminder>"
+    );
+    assert_eq!(reference.role(), AttachmentRole::User);
+    // 没有引用、没有前端层：不问插件目录
+    for (with_prompt, text) in [(true, "nothing here"), (false, "use plugin:kit@m")] {
+        let none = assembler(with_prompt)
+            .turn_attachments(request(QuerySource::MainThread), &typed(text))
+            .await
+            .unwrap();
+        assert!(none.iter().all(|item| item.source != "plugin_reference"));
+    }
+    use rust_cli_base::sync::LockUnpoisoned;
+    assert_eq!(
+        *directory.0.lock_unpoisoned(),
+        [vec!["kit@m".to_owned(), "gone@m".to_owned()]]
+    );
+}

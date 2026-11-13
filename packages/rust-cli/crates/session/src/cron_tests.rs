@@ -203,11 +203,15 @@ async fn an_interrupt_cancels_loop_wakeups_first() {
     // 空闲：有两个唤醒 → 取消、接受；再按一次没有可取消的 → 照旧拒绝。
     *cron.loops.lock_unpoisoned() = 2;
     assert!(matches!(
-        session.send(envelope("i1", Command::Interrupt)).await,
+        session
+            .send(envelope("i1", Command::Interrupt { target: None }))
+            .await,
         Ack::Accepted { .. }
     ));
     assert!(matches!(
-        session.send(envelope("i2", Command::Interrupt)).await,
+        session
+            .send(envelope("i2", Command::Interrupt { target: None }))
+            .await,
         Ack::Rejected { .. }
     ));
     assert_eq!(*cron.loops.lock_unpoisoned(), 0);
@@ -219,7 +223,9 @@ async fn an_interrupt_cancels_loop_wakeups_first() {
     })
     .await;
     *cron.loops.lock_unpoisoned() = 1;
-    session.send(envelope("i3", Command::Interrupt)).await;
+    session
+        .send(envelope("i3", Command::Interrupt { target: None }))
+        .await;
     let seen = until(&mut events, finished).await;
     assert!(matches!(
         seen.last(),
@@ -320,4 +326,73 @@ async fn fires_announce_themselves_and_quiet_loop_ticks_fold() {
         .find("[1 prior /loop wakeup found nothing actionable; loop is healthy.]")
         .expect("the fold note reaches the model");
     assert!(note < request.rfind("/loop check").unwrap(), "{request}");
+}
+
+/// 指名的停止（v5 的 `turn.stop`）同样取消 loop 唤醒（session-lifecycle.md §10.13，主会话审定：与 TUI 的 Esc 同一个用户意图）。
+/// 以前只有不指名的停止取消，v5 停下一个回合之后 loop 照样唤醒、再开一轮。被拒的停止（指名的回合不在跑，别的回合在跑）不碰唤醒。
+#[tokio::test]
+async fn a_named_stop_also_cancels_loop_wakeups() {
+    use rust_cli_kernel_api::ids::TurnId;
+    use rust_cli_kernel_api::session_api::{Ack, Command, CommandResult, TurnOutcome};
+
+    use crate::test_support::envelope;
+
+    let (cron, _wake) = ScriptedCron::new();
+    let gate = Arc::new(Notify::new());
+    let model = Arc::new(ScriptedModel::new(vec![
+        tool_use_response("toolu_1", "Wait", &json!({})),
+        text_response(&["late"]),
+    ]));
+    let mut setup = Setup::new(model);
+    setup.cron = cron.clone();
+    setup.tools = vec![Arc::new(FakeTool::new("Wait", true, "done").gated(gate))];
+    let built = setup.build().await;
+    let session = &built.session;
+    let stop = |id: &str, turn: &TurnId| {
+        envelope(
+            id,
+            Command::Interrupt {
+                target: Some(turn.clone()),
+            },
+        )
+    };
+    // 空闲、指名的回合已经结束：回 Unchanged，唤醒照样取消
+    *cron.loops.lock_unpoisoned() = 2;
+    assert_eq!(
+        session.send(stop("s1", &TurnId::new("turn_gone"))).await,
+        Ack::Accepted {
+            result: CommandResult::Unchanged
+        }
+    );
+    assert_eq!(*cron.loops.lock_unpoisoned(), 0);
+    // 运行中：指名在跑的回合 → 取消唤醒、中止回合；指名别的回合 → 拒绝，唤醒不动
+    let mut events = session.subscribe(Some(0));
+    session.send(submit("c1", "go")).await;
+    let seen = until(&mut events, |event| {
+        matches!(event, KernelEvent::ToolStarted { .. })
+    })
+    .await;
+    let turn = seen
+        .iter()
+        .find_map(|event| match event {
+            KernelEvent::TurnStarted { turn, .. } => Some(turn.clone()),
+            _ => None,
+        })
+        .unwrap();
+    *cron.loops.lock_unpoisoned() = 1;
+    assert!(matches!(
+        session.send(stop("s2", &TurnId::new("turn_other"))).await,
+        Ack::Rejected { .. }
+    ));
+    assert_eq!(*cron.loops.lock_unpoisoned(), 1);
+    session.send(stop("s3", &turn)).await;
+    let seen = until(&mut events, finished).await;
+    assert!(matches!(
+        seen.last(),
+        Some(KernelEvent::TurnFinished {
+            outcome: TurnOutcome::Interrupted,
+            ..
+        })
+    ));
+    assert_eq!(*cron.loops.lock_unpoisoned(), 0);
 }

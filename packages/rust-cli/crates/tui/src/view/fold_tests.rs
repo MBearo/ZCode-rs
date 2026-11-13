@@ -96,7 +96,9 @@ fn delta(response: u32, index: usize, text: &str) -> KernelEvent {
     KernelEvent::StreamDelta {
         turn: TurnId::new("t1"),
         response,
+        message: rust_cli_kernel_api::ids::MessageId::new("msg_1"),
         index,
+        tool_use: None,
         delta: BlockDelta::Text(text.into()),
     }
 }
@@ -105,6 +107,9 @@ fn started() -> KernelEvent {
     KernelEvent::TurnStarted {
         turn: TurnId::new("t1"),
         command: Some(CommandId::new("c1")),
+        origin: rust_cli_kernel_api::session_api::TurnOrigin::Input,
+        started_at: 0,
+        works: Vec::new(),
     }
 }
 
@@ -113,6 +118,11 @@ fn finished(outcome: TurnOutcome) -> KernelEvent {
         turn: TurnId::new("t1"),
         outcome,
         usage: None,
+        time: rust_cli_kernel_api::session_api::TurnTime {
+            ended_at: 0,
+            active_ms: 0,
+        },
+        files: Vec::new(),
     }
 }
 
@@ -170,6 +180,7 @@ fn a_tool_started_while_streaming_keeps_one_row_in_block_order() {
             tool_use: ToolUseId::new("tu1"),
             name: "Bash".into(),
             input: json!({"command": "ls"}),
+            started_at: 0,
         })
         .push(KernelEvent::ToolProgress {
             tool_use: ToolUseId::new("tu1"),
@@ -202,6 +213,7 @@ fn a_tool_started_while_streaming_keeps_one_row_in_block_order() {
             is_error: false,
             display: serde_json::Value::Null,
         },
+        cancelled: false,
     })
     .push(KernelEvent::MessageDone {
         message: tool_result("tu1", "ignored: already has output", false),
@@ -222,6 +234,7 @@ fn an_interrupt_settles_streaming_rows_and_running_tools() {
             tool_use: ToolUseId::new("tu1"),
             name: "Bash".into(),
             input: json!({}),
+            started_at: 0,
         })
         .push(finished(TurnOutcome::Interrupted));
     let rows = feed.view.rows();
@@ -243,6 +256,7 @@ fn a_failed_turn_shows_its_reason() {
     let mut feed = Feed::new();
     feed.push(started()).push(finished(TurnOutcome::Failed {
         message: "busy".into(),
+        cause: None,
     }));
     let bodies = bodies(&feed.view);
     assert_eq!(bodies[0], Body::Turn(TurnState::Failed));
@@ -254,11 +268,29 @@ fn a_failed_turn_shows_its_reason() {
     let mut feed = Feed::new();
     feed.push(started()).push(finished(TurnOutcome::Failed {
         message: "Prompt is too long".into(),
+        cause: None,
     }));
     let Body::Failure(failure) = &bodies_of(&feed)[1] else {
         panic!("失败块");
     };
     assert_eq!(failure.reason, "context_exceeded");
+}
+
+/// UserPromptSubmit 拦下开回合的输入（`PromptBlocked`，session-lifecycle.md §10.51）：TUI 照回合失败显示那句警告，同 `Failed`。
+#[test]
+fn a_blocked_prompt_shows_as_a_failed_turn() {
+    let warning = "UserPromptSubmit operation blocked by hook:\n[g]: no\n\nOriginal prompt: hi";
+    let mut feed = Feed::new();
+    feed.push(started())
+        .push(finished(TurnOutcome::PromptBlocked {
+            message: warning.into(),
+        }));
+    let bodies = bodies(&feed.view);
+    assert_eq!(bodies[0], Body::Turn(TurnState::Failed));
+    let Body::Failure(failure) = &bodies[1] else {
+        panic!("失败块：{bodies:?}");
+    };
+    assert_eq!(failure.message, warning);
 }
 
 fn bodies_of(feed: &Feed) -> Vec<Body> {
@@ -306,6 +338,7 @@ fn a_compaction_is_one_row_with_its_token_arrow() {
             used_tokens: 7_900,
             max_tokens: 200_000,
             compact_at: Some(160_000),
+            window: None,
         });
     let running = bodies(&feed.view);
     assert_eq!(
@@ -330,12 +363,14 @@ fn permission_asks_mark_the_tool_and_resolve() {
         suggestions: Vec::new(),
         rule_seed: None,
         asked_by: None,
+        once: false,
     };
     feed.push(started())
         .push(KernelEvent::ToolStarted {
             tool_use: ToolUseId::new("tu1"),
             name: "Bash".into(),
             input: json!({"command": "rm x"}),
+            started_at: 0,
         })
         .push(KernelEvent::InteractionAsked {
             interaction: InteractionId::new("i1"),
@@ -359,11 +394,7 @@ fn permission_asks_mark_the_tool_and_resolve() {
 #[test]
 fn steered_input_leaves_the_queue_and_shows_as_a_user_row() {
     let mut feed = Feed::new();
-    let queued = QueuedInput {
-        command: CommandId::new("c2"),
-        text: "also this".into(),
-        delivery: Delivery::Steer,
-    };
+    let queued = QueuedInput::new(CommandId::new("c2"), "also this", Delivery::Steer);
     feed.push(started()).push(KernelEvent::QueueChanged {
         items: vec![queued.clone()],
     });
@@ -410,6 +441,7 @@ fn system_notices_become_notice_rows() {
     feed.push(started()).push(KernelEvent::SystemNotice {
         level: rust_cli_kernel_api::session_api::NoticeLevel::Warning,
         text: "blocked".into(),
+        kind: None,
     });
     assert_eq!(
         bodies(&feed.view)[1..],

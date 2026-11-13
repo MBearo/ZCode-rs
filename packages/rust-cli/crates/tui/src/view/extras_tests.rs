@@ -167,6 +167,7 @@ fn agent_progress_folds_into_the_tool_row() {
             tool_use: agent.clone(),
             name: "Agent".into(),
             input: json!({"description": "look", "prompt": "p"}),
+            started_at: 0,
         },
     );
     let progress = |event: serde_json::Value| KernelEvent::ToolProgress {
@@ -179,14 +180,14 @@ fn agent_progress_folds_into_the_tool_row() {
         &mut view,
         2,
         progress(
-            json!({"type": "delta", "message": 0, "index": 0, "delta": {"type": "text", "value": "Look"}}),
+            json!({"type": "delta", "message": 0, "id": "msg_1", "index": 0, "delta": {"type": "text", "value": "Look"}}),
         ),
     );
     feed(
         &mut view,
         3,
         progress(
-            json!({"type": "delta", "message": 0, "index": 0, "delta": {"type": "text", "value": "ing"}}),
+            json!({"type": "delta", "message": 0, "id": "msg_1", "index": 0, "delta": {"type": "text", "value": "ing"}}),
         ),
     );
     feed(
@@ -194,7 +195,7 @@ fn agent_progress_folds_into_the_tool_row() {
         4,
         progress(
             json!({"type": "tool_started", "tool_use": "r1", "name": "Read",
-                        "input": {"file_path": "/Users/dev/project/a.rs"}}),
+                        "input": {"file_path": "/Users/dev/project/a.rs"}, "started_at": 0}),
         ),
     );
     let output = ToolOutput {
@@ -240,12 +241,13 @@ fn thinking_deltas_fold_into_their_own_item() {
             tool_use: agent.clone(),
             name: "Agent".into(),
             input: json!({"description": "look", "prompt": "p"}),
+            started_at: 0,
         },
     );
     let delta = |index: usize, kind: &str, value: &str| KernelEvent::ToolProgress {
         tool_use: agent.clone(),
         progress: ToolProgress {
-            data: json!({"agentId": "a1", "event": {"type": "delta", "message": 1, "index": index,
+            data: json!({"agentId": "a1", "event": {"type": "delta", "message": 1, "id": "msg_1", "index": index,
                          "delta": {"type": kind, "value": value}}}),
         },
     };

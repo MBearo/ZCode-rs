@@ -53,6 +53,16 @@ pub struct SubagentEntry {
     /// R4，§21.6）。
     #[serde(default, skip_serializing_if = "crate::ids::MachineName::is_primary")]
     pub machine: crate::ids::MachineName,
+    /// 这次运行属于的调用：派生时是 Agent 调用，SendMessage 续跑之后是那次 SendMessage 调用，留下的消息续跑之后为 None
+    /// （docs/specs/rust-cli/session-lifecycle.md §10.46）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_use: Option<crate::ids::ToolUseId>,
+    /// 这次运行开始的时刻（Unix 毫秒，内核的时钟；与 `elapsed_ms` 同一次快照）。
+    #[serde(default)]
+    pub started_at_ms: u64,
+    /// 结束的时刻；在跑时为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at_ms: Option<u64>,
 }
 
 /// 子代理的当前活动：子循环事件的投影（stall-visibility.md §4.3）。

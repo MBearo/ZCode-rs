@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 
 use rust_cli_kernel_api::permission::{RuleBehavior, RuleSource, SourcedRule};
 
+use crate::ui::i18n::Lang;
+
 /// 经 runner 读的段。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Section {
@@ -176,6 +178,28 @@ impl Scope {
             Scope::Builtin => "built in",
         }
     }
+
+    /// 来源的名字，按界面语言（tui-kit.md §4.5「语言」）。
+    pub fn word(self, l: Lang) -> &'static str {
+        match l {
+            Lang::En => self.name(),
+            Lang::Zh => match self {
+                Scope::User => "用户",
+                Scope::Project => "项目",
+                Scope::Plugin => "插件",
+                Scope::Builtin => "内置",
+            },
+        }
+    }
+}
+
+/// 规则文件的来源（入口给的 `User memory` / `Project memory`），按界面语言；认不得的原样。
+pub fn scope_word(l: Lang, label: &str) -> String {
+    match (l, label) {
+        (Lang::Zh, "User memory") => "用户记忆".to_owned(),
+        (Lang::Zh, "Project memory") => "项目记忆".to_owned(),
+        _ => label.to_owned(),
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -204,6 +228,8 @@ pub enum McpState {
     Connected,
     Disabled,
     Failed,
+    /// 要（重新）授权（OAuth，tui-manage.md §6.5）。
+    NeedsAuth,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -218,6 +244,8 @@ pub struct McpServer {
     pub tools: usize,
     pub error: String,
     pub machine: Option<String>,
+    /// 用 OAuth 时有没有存下的令牌（内核给的；不用 OAuth 时 None，页上没有 Sign in）。
+    pub auth: Option<rust_cli_kernel_api::manage::McpAuthState>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

@@ -27,6 +27,13 @@ struct Echo;
 
 #[async_trait]
 impl Tool for Echo {
+    fn classifier_input(
+        &self,
+        _input: &serde_json::Value,
+    ) -> rust_cli_kernel_api::classifier::ClassifierInput {
+        rust_cli_kernel_api::classifier::ClassifierInput::Skip
+    }
+
     fn name(&self) -> &str {
         "Bash"
     }
@@ -76,6 +83,12 @@ impl PermissionGate for Gate {
         self.decide.clone()
     }
     async fn local_rules_committed(&self, _w: &WorkspaceRef) {}
+    async fn session_rules_committed(
+        &self,
+        _: &rust_cli_kernel_api::ids::SessionId,
+        _: &WorkspaceRef,
+    ) {
+    }
     async fn check_rules(
         &self,
         _t: &dyn Tool,
@@ -144,11 +157,20 @@ struct Ran {
 }
 
 async fn run(gate: Arc<Gate>, outcomes: &[(HookEventName, HookOutcome)]) -> Ran {
+    run_with(gate, outcomes, ScriptedInteractions::allowing()).await
+}
+
+/// 同 [`run`]，询问由 `asked` 回答。
+async fn run_with(
+    gate: Arc<Gate>,
+    outcomes: &[(HookEventName, HookOutcome)],
+    asked: ScriptedInteractions,
+) -> Ran {
     let hooks = Arc::new(Hooks {
         outcomes: outcomes.iter().cloned().collect(),
         ..Hooks::default()
     });
-    let asked = Arc::new(ScriptedInteractions::allowing());
+    let asked = Arc::new(asked);
     let pipeline = Pipeline::new(gate.clone(), hooks.clone());
     let (progress, _updates) = mpsc::channel(4);
     let execution = pipeline
@@ -266,8 +288,11 @@ async fn invalid_updated_input_is_denied() {
     ));
 }
 
+/// hook 的结论与输入（PermissionRequest 与询问竞速，hooks.md §6.1）：这里没有人能回答，结论只来自 hook；谁先到的裁决见
+/// `pipeline_race_tests.rs`。工作线 HOOKS 之前 hook 先跑完、不询问（D10 的旧写法），这里断言过“没有询问”。
 #[tokio::test]
-async fn permission_request_hooks_answer_before_the_user() {
+async fn permission_request_hooks_decide_when_nobody_answers() {
+    let nobody = || ScriptedInteractions::always(PermissionAnswer::Unavailable);
     let allow = (
         HookEventName::PermissionRequest,
         HookOutcome {
@@ -278,9 +303,9 @@ async fn permission_request_hooks_answer_before_the_user() {
             ..HookOutcome::default()
         },
     );
-    let ran = run(ask_gate(), &[allow]).await;
+    let ran = run_with(ask_gate(), &[allow], nobody()).await;
     assert_eq!(text(&ran.execution.output), "ran id");
-    assert!(ran.asked.is_empty());
+    assert_eq!(ran.asked, ["chain asks"]);
     let deny = (
         HookEventName::PermissionRequest,
         HookOutcome {
@@ -290,7 +315,7 @@ async fn permission_request_hooks_answer_before_the_user() {
             ..HookOutcome::default()
         },
     );
-    let ran = run(ask_gate(), &[deny]).await;
+    let ran = run_with(ask_gate(), &[deny], nobody()).await;
     assert_eq!(text(&ran.execution.output), "Permission denied by hook");
     let names: Vec<_> = ran.events.iter().map(|e| e.name).collect();
     assert_eq!(
@@ -398,5 +423,35 @@ async fn ask_once_questions_skip_permission_request_hooks() {
     assert!(
         !names.contains(&HookEventName::PermissionRequest),
         "{names:?}"
+    );
+}
+
+/// 子代理里的工具的 hook 事件带上下文的顶层会话（21 §14）：prompt hook 按它经宿主取账号凭据；以前事件只有子会话，子代理里取不到。
+#[tokio::test]
+async fn hook_events_carry_the_root_session_of_the_call() {
+    let hooks = Arc::new(Hooks::default());
+    let gate = Gate::new(
+        PermissionDecision::Allow {
+            updated_input: None,
+        },
+        None,
+    );
+    let pipeline = Pipeline::new(gate, hooks.clone());
+    let (progress, _updates) = mpsc::channel(4);
+    let context = ToolUseContext {
+        agent: Some(rust_cli_kernel_api::ids::AgentId::new("agent_1")),
+        root: Some(SessionId::new("sess_root")),
+        ..context(Arc::new(ScriptedInteractions::allowing()))
+    };
+    pipeline
+        .execute(Arc::new(Echo), json!({"command": "ls"}), context, progress)
+        .await;
+    let events = hooks.seen.lock().unwrap().clone();
+    assert!(!events.is_empty());
+    assert!(
+        events
+            .iter()
+            .all(|event| event.context.root == Some(SessionId::new("sess_root"))),
+        "{events:?}"
     );
 }

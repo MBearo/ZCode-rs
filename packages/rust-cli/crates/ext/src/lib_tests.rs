@@ -26,6 +26,12 @@ fn ext(env: MemoryEnvironment, fake: Arc<FakeMcp>, scope: &TaskScope, servers: M
         machines: None,
         spawner: scope.spawner(),
         clock: crate::clock_tests::clock(),
+        admission: None,
+        sign_ins: None,
+        hooks: crate::test_support::no_hooks(),
+        model: crate::test_support::no_model(),
+        default_model: crate::test_support::default_model(),
+        watch: None,
     };
     let config = ExtConfig {
         mcp: McpSettings {
@@ -83,7 +89,7 @@ async fn the_registry_adds_skill_and_mcp_tools_after_the_base() {
             .collect()
     };
     assert_eq!(names(&registry), ["Bash", "Skill"]);
-    ext.start().await;
+    ext.start();
     ext.mcp().wait_ready().await;
     assert_eq!(names(&registry), ["Bash", "Skill", "mcp__files__read"]);
     assert!(registry.find("mcp__files__read").is_some());
@@ -124,7 +130,7 @@ async fn the_wait_tool_follows_pending_servers_and_the_declared_session() {
         servers,
     );
     let registry = ext.registry();
-    ext.start().await;
+    ext.start();
     let names = |tools: Vec<Arc<dyn Tool>>| -> Vec<String> {
         tools.iter().map(|tool| tool.name().to_owned()).collect()
     };

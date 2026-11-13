@@ -93,7 +93,10 @@ async fn interrupt_then_restore(model: Arc<Partial>) -> (crate::test_support::Bu
     let mut events = built.session.subscribe(Some(0));
     built.session.send(submit("c1", "first")).await;
     model.streamed.notified().await;
-    built.session.send(envelope("c2", Command::Interrupt)).await;
+    built
+        .session
+        .send(envelope("c2", Command::Interrupt { target: None }))
+        .await;
     let seen = until(&mut events, finished).await;
     assert!(
         matches!(
@@ -241,7 +244,10 @@ async fn a_shutdown_while_streaming_keeps_no_partial_text_and_no_marker() {
     let view = built.session.view().await.unwrap();
     let texts: Vec<String> = view.messages.iter().map(text_of).collect();
     assert_eq!(texts, ["first"], "nothing after the input");
-    assert!(!view.running, "no queued turn starts after a shutdown");
+    assert!(
+        view.running.is_none(),
+        "no queued turn starts after a shutdown"
+    );
     assert_eq!(view.queue.len(), 1);
     assert!(model.then.requests().is_empty());
 }
@@ -265,7 +271,10 @@ async fn an_interrupted_bash_command_is_restored() {
         matches!(event, KernelEvent::TurnStarted { .. })
     })
     .await;
-    built.session.send(envelope("c2", Command::Interrupt)).await;
+    built
+        .session
+        .send(envelope("c2", Command::Interrupt { target: None }))
+        .await;
     until(&mut events, finished).await;
     let ack = built
         .session

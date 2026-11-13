@@ -9,7 +9,13 @@ import { spawn } from "node:child_process";
 import { chmod, mkdir, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { featureArgs } from "./cargo-features.mjs";
-import { clippyArgs, parseCli, stubEnv, stubLauncher } from "./windows/cross.mjs";
+import {
+  clippyArgs,
+  defaultBuildClippyArgs,
+  parseCli,
+  stubEnv,
+  stubLauncher,
+} from "./windows/cross.mjs";
 
 // 在 packages/rust-cli 下执行：rustup 只从当前目录往上找 rust-toolchain.toml（工作线 F46）。
 const workspace = resolve(import.meta.dirname, "../../packages/rust-cli");
@@ -41,12 +47,27 @@ const env =
   windows && process.platform !== "win32"
     ? { ...process.env, ...stubEnv(await stubTools()) }
     : process.env;
-const args = clippyArgs({ windows, features: await featureArgs(workspace) });
-const child = spawn("cargo", args, { cwd: workspace, env, stdio: "inherit" });
-child.on("error", (error) => {
-  console.error(error.message);
-  process.exitCode = 1;
-});
-child.on("exit", (code) => {
-  process.exitCode = code ?? 1;
-});
+// 两遍：整个工程带上 `cloud`（cargo-features.mjs），再查一遍入口 crate 的缺省构建（不带 `cloud`）。
+const runs = [
+  clippyArgs({ windows, features: await featureArgs(workspace) }),
+  defaultBuildClippyArgs({ windows }),
+];
+
+function run(args) {
+  return new Promise((resolveRun) => {
+    const child = spawn("cargo", args, { cwd: workspace, env, stdio: "inherit" });
+    child.on("error", (error) => {
+      console.error(error.message);
+      resolveRun(1);
+    });
+    child.on("exit", (code) => resolveRun(code ?? 1));
+  });
+}
+
+for (const args of runs) {
+  const code = await run(args);
+  if (code !== 0) {
+    process.exitCode = code;
+    break;
+  }
+}

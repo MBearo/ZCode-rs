@@ -50,7 +50,13 @@ fn entry_rows(t: &TestStore, kind: &str) -> Vec<Vec<Value>> {
 #[tokio::test]
 async fn the_team_project_is_kept_beside_the_node_selection() {
     let t = TestStore::new();
-    t.store.create(meta("ses_team", "/w", "")).await.unwrap();
+    t.store
+        .create(
+            meta("ses_team", "/w", ""),
+            crate::tests::batch(None, vec![]),
+        )
+        .await
+        .unwrap();
     select(&t, "ses_team", team_selection("p-t")).await;
     // Node 的选择只有严格字段（多一个字段 Node 整个选择都不认）。
     let node = entry_rows(&t, "runtime/model_selection");
@@ -77,7 +83,13 @@ async fn the_team_project_is_kept_beside_the_node_selection() {
 #[tokio::test]
 async fn selections_without_a_team_write_nothing_extra() {
     let t = TestStore::new();
-    t.store.create(meta("ses_plain", "/w", "")).await.unwrap();
+    t.store
+        .create(
+            meta("ses_plain", "/w", ""),
+            crate::tests::batch(None, vec![]),
+        )
+        .await
+        .unwrap();
     let mut plain = team_selection("p-t");
     plain.provider = "account:bigmodel-individual-coding-plan".to_owned();
     plain.connection = None;
@@ -89,7 +101,13 @@ async fn selections_without_a_team_write_nothing_extra() {
 #[tokio::test]
 async fn a_model_changed_by_node_drops_the_team_project() {
     let t = TestStore::new();
-    t.store.create(meta("ses_node", "/w", "")).await.unwrap();
+    t.store
+        .create(
+            meta("ses_node", "/w", ""),
+            crate::tests::batch(None, vec![]),
+        )
+        .await
+        .unwrap();
     select(&t, "ses_node", team_selection("p-t")).await;
     // Node 续写时换了模型（Node `persistRuntimeModelSelection`，不碰 rust-cli 的 entry）。
     let node_write = |model: &str| Entry {
@@ -117,7 +135,10 @@ async fn a_model_changed_by_node_drops_the_team_project() {
 #[tokio::test]
 async fn a_broken_record_is_ignored() {
     let t = TestStore::new();
-    t.store.create(meta("ses_bad", "/w", "")).await.unwrap();
+    t.store
+        .create(meta("ses_bad", "/w", ""), crate::tests::batch(None, vec![]))
+        .await
+        .unwrap();
     select(&t, "ses_bad", team_selection("p-t")).await;
     let conn = t.connection();
     for data in [

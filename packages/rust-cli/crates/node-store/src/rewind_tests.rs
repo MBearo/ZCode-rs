@@ -209,6 +209,8 @@ async fn checkpoints_use_node_entries_and_restores_hide_their_turns() {
     );
     let loaded = t.store.load(&sid()).await.unwrap();
     assert_eq!(loaded.checkpoints, [first]);
+    // 撤销过的另列（session-lifecycle.md §10.54）：它的回合的文件改动是已撤销，回合的 diff 照样从它算
+    assert_eq!(loaded.reverted, [second]);
 }
 
 /// 序号按 Node 的事件序号空间：不小于库里已有的最大值（Node 写的 checkpoint），同一批的两个依次加一（修复线 F2；
@@ -297,4 +299,45 @@ async fn remote_checkpoints_use_rust_cli_entries() {
     assert_eq!(count("rust-cli/remote_file_rewind"), 1);
     let loaded = t.store.load(&sid()).await.unwrap();
     assert_eq!(loaded.checkpoints, [local]);
+    assert_eq!(loaded.reverted, [remote]);
+}
+
+/// 分支切点（`StoreQueries::branch_cut`，session-facts.md §2）：没有回退时为空；本工程只写回退游标之后有了、会话事实不变（不推进活动时间）；
+/// Node 改 `revert` 列之后跟着变；没有这个会话是 `NotFound`。
+#[tokio::test]
+async fn the_branch_cut_follows_the_revert_column() {
+    use rust_cli_kernel_api::store::{StoreError, StoreQueries};
+    let t = TestStore::new();
+    two_turns_with_a_write(&t).await;
+    assert_eq!(t.store.branch_cut(&sid()).await.unwrap(), None);
+    let facts = t.store.session_facts(&[sid()]).await.unwrap();
+    t.source.at(5_000);
+    t.store
+        .commit(&sid(), batch(None, vec![cursor("msg_4_u2", 1)]))
+        .await
+        .unwrap();
+    let ours = t.store.branch_cut(&sid()).await.unwrap();
+    assert_eq!(
+        ours.as_deref()
+            .map(serde_json::from_str::<Value>)
+            .transpose()
+            .unwrap(),
+        Some(revert(&t))
+    );
+    assert_eq!(t.store.session_facts(&[sid()]).await.unwrap(), facts);
+    t.connection()
+        .execute(
+            "update session set revert = ?1 where id = ?2",
+            [
+                json!({"messageID": "msg_4_u2", "targetMessageID": "msg_1_u1"}).to_string(),
+                "sess_1".to_owned(),
+            ],
+        )
+        .unwrap();
+    let node = t.store.branch_cut(&sid()).await.unwrap();
+    assert!(node.is_some() && node != ours, "{node:?}");
+    assert!(matches!(
+        t.store.branch_cut(&SessionId::new("sess_9")).await,
+        Err(StoreError::NotFound { .. })
+    ));
 }

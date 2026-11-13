@@ -4,14 +4,12 @@
 use rust_cli_kernel_api::hooks::{HookContext, HookEvent, HookEventName};
 use rust_cli_kernel_api::message::{ContentBlock, Message};
 use rust_cli_kernel_api::model::{ModelSelection, QuerySource};
-use rust_cli_kernel_api::orchestration::QueryError;
+use rust_cli_kernel_api::orchestration::{QueryError, QueryEvent};
+use rust_cli_kernel_api::session_api::{NoticeKind, NoticeLevel};
 use serde_json::{Map, Value, json};
 
 use crate::RunScope;
 use crate::respond::commit;
-
-/// 连续阻塞的上限（缺省值）。
-const BLOCK_CAP: u32 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StopHook {
@@ -89,6 +87,8 @@ pub(crate) async fn stop_hooks(
             run: Some(scope.run.clone()),
             // 会话当前的主模型（owner 是会话 actor，model.md §6.1）。
             selection: view.selection,
+            // 子代理的 SubagentStop 属于启动它的顶层会话（21-request-auth.md §14）
+            root: scope.nested_root(),
         },
         ..HookEvent::new(
             name,
@@ -111,6 +111,8 @@ pub(crate) async fn stop_hooks(
         }
         None => (hooks.await, None),
     };
+    // hook 行的事实（hooks.md §14.3）：会话 actor 挂在这一轮上；子代理的输出端丢掉（SubagentStop）
+    rust_cli_kernel_api::hook_runs::report(scope.sink.as_ref(), name, None, &outcome).await;
     let prevent = outcome.prevent_continuation;
     let mut block = !prevent && !outcome.messages.is_empty();
     for message in outcome.messages {
@@ -129,13 +131,18 @@ pub(crate) async fn stop_hooks(
     if !block {
         return Ok(StopHook::End);
     }
-    if blocked + 1 > BLOCK_CAP {
-        // 应另外显示一条警告（`A hook blocked the turn from ending N consecutive times …`）；
-        // 这里还没有只供显示的提示消息，先记日志（query.md §6）。
-        tracing::warn!(
-            blocked = blocked + 1,
-            "stop hooks blocked the turn too many times"
-        );
+    let blocked = blocked + 1;
+    if scope.parts.limits.stop_hook_cap.exceeded(blocked) {
+        // 修 bug（工作线 HOOKS，Q21）：以前到了上限只记日志、用户看不到为什么回合结束了；现在给用户一条警告再结束。警告只供显示，不进记录与
+        // 之后的请求（query.md §3 的 Stop hooks）。
+        tracing::warn!(blocked, "stop hooks blocked the turn too many times");
+        // 种类与原句里的次数是同一个 `blocked`：要按语言显示整句的前端据它取文案（query.md §3），TUI 照旧显示原句
+        let notice = QueryEvent::Notice {
+            level: NoticeLevel::Warning,
+            text: crate::texts::stop_hook_block_cap(blocked),
+            kind: Some(NoticeKind::StopHookLimit { blocked }),
+        };
+        let _ = scope.sink.emit(notice).await;
         return Ok(StopHook::End);
     }
     Ok(StopHook::Continue)

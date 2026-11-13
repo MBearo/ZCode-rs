@@ -1,22 +1,27 @@
 //! json / stream-json 的输出与 stream-json 的输入（docs/specs/rust-cli/headless.md §3、§4，修复线 F39）：内存里的
 //! 内核与脚本模型，核对事件的种类、顺序与键序。
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use futures_util::stream::{self, BoxStream, StreamExt};
+use rust_cli_base::sync::LockUnpoisoned;
 use rust_cli_kernel_api::env::{EnvPath, WorkspaceRef};
 use rust_cli_kernel_api::ids::EnvironmentId;
+use rust_cli_kernel_api::model::{ModelError, ModelEvent, ModelPort, ModelRequest};
 use rust_cli_kernel_api::permission::PermissionMode;
 use rust_cli_kernel_api::testing::{
     FixedClock, MemoryStore, ScriptedModel, SequentialIds, UnusedEnvironment, environments,
-    selection, text_response, tool_use_response,
+    selection, text_response, tool_use_chunks, tool_use_response,
 };
 use rust_cli_runtime::{Defaults, LocalKernel, Ports};
 use serde_json::Value;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use super::*;
 
-fn kernel(model: ScriptedModel, max_turns: Option<u32>) -> Arc<dyn Kernel> {
+fn kernel(model: impl ModelPort + 'static, max_turns: Option<u32>) -> Arc<dyn Kernel> {
     let store = Arc::new(MemoryStore::default());
     Arc::new(LocalKernel::new(
         Ports {
@@ -34,6 +39,7 @@ fn kernel(model: ScriptedModel, max_turns: Option<u32>) -> Arc<dyn Kernel> {
             search_tools: false,
             task_tools: None,
             limits: Default::default(),
+            additional_directories: Vec::new(),
         },
     ))
 }
@@ -65,6 +71,7 @@ fn options(prompt: &str, output: OutputFormat, verbose: bool) -> PrintOptions {
             version: "0.1.0".to_owned(),
             api_key_source: "none".to_owned(),
         },
+        ids: crate::test_ids(),
     }
 }
 
@@ -150,9 +157,12 @@ async fn stream_json_writes_the_events_in_key_order() {
             "output_style",
             "agents",
             "skills",
+            "plugins",
             "uuid"
         ]
     );
+    // 没有插件时 `plugins` 是空数组，`plugin_errors` 不写（ext.md §4.14）。
+    assert_eq!(init["plugins"], serde_json::json!([]));
     assert_eq!(init["cwd"], "/work");
     assert_eq!(init["permissionMode"], "default");
     assert_eq!(init["model"], "scripted");
@@ -409,6 +419,126 @@ async fn partial_messages_wrap_the_stream() {
     );
 }
 
+type Events = Vec<Result<ModelEvent, ModelError>>;
+
+/// 第一次响应发完 `head` 就停住，等 `release` 才发 `tail`；之后按 `rest` 的顺序回复。
+struct HeldModel {
+    first: Mutex<Option<(Events, Events)>>,
+    rest: Mutex<Vec<Events>>,
+    release: Arc<Notify>,
+}
+
+impl ModelPort for HeldModel {
+    fn stream(
+        &self,
+        _request: ModelRequest,
+        _cancel: CancellationToken,
+    ) -> BoxStream<'static, Result<ModelEvent, ModelError>> {
+        if let Some((head, tail)) = self.first.lock_unpoisoned().take() {
+            let release = self.release.clone();
+            let tail = stream::once(async move {
+                release.notified().await;
+                stream::iter(tail)
+            })
+            .flatten();
+            return stream::iter(head).chain(tail).boxed();
+        }
+        stream::iter(self.rest.lock_unpoisoned().remove(0)).boxed()
+    }
+}
+
+/// D10（工作线 F147）：tool_use 块一开始就写 `content_block_start`（ID、名字、`input: {}`），输入的每个增量各写一个
+/// `input_json_delta`，不等消息完成；消息完成时不再写一遍。模型停在块结束之前时，这些行已经写出。
+#[tokio::test]
+async fn partial_messages_stream_the_tool_input_as_it_arrives() {
+    let chunks = ["{\"file_", "path\": \"/wo", "rk/a\"}"];
+    let mut head = tool_use_chunks("toolu_1", "Read", &chunks);
+    // message_start、块的开始与三个增量先发；块的结束与消息的结束等放行。
+    let tail = head.split_off(2 + chunks.len());
+    let release = Arc::new(Notify::new());
+    let model = HeldModel {
+        first: Mutex::new(Some((head, tail))),
+        rest: Mutex::new(vec![text_response(&["Done."])]),
+        release: release.clone(),
+    };
+    let mut options = options("go", OutputFormat::StreamJson, true);
+    options.output.format.partial = true;
+    let (mut writer, reader) = tokio::io::duplex(1 << 16);
+    let kernel = kernel(model, None);
+    let task = tokio::spawn(async move { run(kernel, options, &mut writer).await });
+    let mut lines = tokio::io::BufReader::new(reader).lines();
+    let mut seen: Vec<Value> = Vec::new();
+    let input_deltas = |seen: &[Value]| {
+        seen.iter()
+            .filter(|event| event["event"]["delta"]["type"] == "input_json_delta")
+            .count()
+    };
+    let streamed = tokio::time::timeout(Duration::from_secs(5), async {
+        while input_deltas(&seen) < chunks.len() {
+            let Some(line) = lines.next_line().await.unwrap() else {
+                break;
+            };
+            seen.push(serde_json::from_str(&line).unwrap());
+        }
+    })
+    .await;
+    assert!(
+        streamed.is_ok(),
+        "the tool input was not streamed before the block ended: {:?}",
+        kinds(&seen)
+    );
+    release.notify_one();
+    while let Some(line) = lines.next_line().await.unwrap() {
+        seen.push(serde_json::from_str(&line).unwrap());
+    }
+    task.await.unwrap().unwrap();
+    assert_eq!(
+        kinds(&seen),
+        [
+            "system/init",
+            "stream_event/message_start",
+            "stream_event/content_block_start",
+            "stream_event/content_block_delta",
+            "stream_event/content_block_delta",
+            "stream_event/content_block_delta",
+            "assistant",
+            "stream_event/content_block_stop",
+            "stream_event/message_delta",
+            "stream_event/message_stop",
+            "user",
+            "stream_event/message_start",
+            "stream_event/content_block_start",
+            "stream_event/content_block_delta",
+            "assistant",
+            "stream_event/content_block_stop",
+            "stream_event/message_delta",
+            "stream_event/message_stop",
+            "result/success"
+        ]
+    );
+    // 同 Anthropic 流里的事件：`content_block_start` 的块是 `type`、`id`、`name`、`input`，增量是 `type`、`partial_json`。
+    let start = &seen[2]["event"];
+    assert_eq!(start["index"], 0);
+    assert_eq!(
+        start["content_block"],
+        serde_json::json!({"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {}})
+    );
+    assert_eq!(
+        keys(&start["content_block"]),
+        ["type", "id", "name", "input"]
+    );
+    let partial: Vec<&str> = seen[3..6]
+        .iter()
+        .map(|event| event["event"]["delta"]["partial_json"].as_str().unwrap())
+        .collect();
+    assert_eq!(partial, chunks);
+    assert_eq!(keys(&seen[3]["event"]["delta"]), ["type", "partial_json"]);
+    assert_eq!(
+        seen[6]["message"]["content"][0]["input"]["file_path"],
+        "/work/a"
+    );
+}
+
 /// 本地命令（`/usage`）：stream-json 是 init、合成的 assistant 与 `num_turns: 0` 的 result（本地命令的键序）；
 /// text 仍是命令的文字。
 #[tokio::test]
@@ -439,6 +569,64 @@ async fn local_commands_write_a_synthetic_reply() {
             .as_str()
             .unwrap()
             .starts_with("Total duration (API)")
+    );
+}
+
+/// 用户调用 `user-invocable: false` 的 skill：不调模型，只提交三条本地消息（ext.md §2.7）。stream-json 照本地命令写 init 与
+/// result（`num_turns: 0`、本地命令的键序、`local_command` 是 `custom`），不回显那条命令输入（headless.md §3.5、§3.6）。
+/// 修复：以前命令输入跟在 caveat 后面、被当作中断标记那类人类消息回显，result 按普通回合写（`num_turns: 2`）。
+#[tokio::test]
+async fn a_skill_users_cannot_invoke_writes_a_local_result() {
+    let facts = rust_cli_kernel_api::env::EnvFacts {
+        cwd: EnvPath::new("/work"),
+        platform: "darwin".to_owned(),
+        os_version: "Darwin 24".to_owned(),
+        shell: "zsh".to_owned(),
+        is_git_repo: false,
+        home: Some(EnvPath::new("/Users/dev")),
+        uid: None,
+    };
+    let env = rust_cli_kernel_api::testing::MemoryEnvironment::new(facts).with_file(
+        "/work/.zcode/skills/hidden/SKILL.md",
+        "---\ndescription: Only the model\nuser-invocable: false\n---\nBody\n",
+    );
+    let store = Arc::new(MemoryStore::default());
+    let kernel: Arc<dyn Kernel> = Arc::new(LocalKernel::new(
+        Ports {
+            model: Arc::new(ScriptedModel::new(Vec::new())),
+            environments: environments(Arc::new(env)),
+            store: store.clone(),
+            artifacts: store,
+            clock: Arc::new(FixedClock(1_767_225_600_000)),
+            ids: Arc::new(SequentialIds::default()),
+        },
+        Defaults {
+            selection: selection().into(),
+            mode: PermissionMode::Default,
+            max_turns: None,
+            search_tools: false,
+            task_tools: None,
+            limits: Default::default(),
+            additional_directories: Vec::new(),
+        },
+    ));
+    let mut output = Vec::new();
+    run(
+        kernel,
+        options("/hidden", OutputFormat::StreamJson, true),
+        &mut output,
+    )
+    .await
+    .unwrap();
+    let events = events(&output);
+    assert_eq!(kinds(&events), ["system/init", "result/success"]);
+    let result = &events[1];
+    assert_eq!(result["num_turns"], 0);
+    assert_eq!(result["local_command"], "custom");
+    assert_eq!(result["result"], "");
+    assert_eq!(
+        &keys(result)[..3],
+        ["is_error", "duration_api_ms", "num_turns"]
     );
 }
 

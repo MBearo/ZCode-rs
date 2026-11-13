@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 
-use rust_cli_kernel_api::env::WorkspaceRef;
+use rust_cli_kernel_api::env::{EnvPath, WorkspaceRef};
 use rust_cli_kernel_api::listing::InvokedSkill;
 use rust_cli_kernel_api::message::{
     ContentBlock, Message, ToolResultContent, UserMessage, UserOrigin,
@@ -101,21 +101,28 @@ fn source_label(source: &SkillSource) -> &'static str {
 /// 调用过的 skill，最近的在前，同名只留最近一次。
 pub(crate) async fn invoked(
     catalog: &SkillCatalog,
-    workspace: &WorkspaceRef,
+    place: (&WorkspaceRef, &[EnvPath]),
     history: &[Message],
 ) -> Vec<InvokedSkill> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
+    // 嵌套目录的 skill 也认（ext.md §2.6.1）：一次取齐，不按名字逐个发现。
+    let mut skills = None;
     for (name, path, content) in calls(history).into_iter().rev() {
         if !seen.insert(name.clone()) {
             continue;
         }
         let path = match path {
             Some(path) => path,
-            None => match catalog.find(workspace, &name).await {
-                Some(skill) => format!("{}:{name}", source_label(&skill.source)),
-                None => name.clone(),
-            },
+            None => {
+                if skills.is_none() {
+                    skills = Some(catalog.skills_seen(place, history).await);
+                }
+                match skills.iter().flatten().find(|skill| skill.name == name) {
+                    Some(skill) => format!("{}:{name}", source_label(&skill.source)),
+                    None => name.clone(),
+                }
+            }
         };
         out.push(InvokedSkill {
             name,

@@ -183,3 +183,63 @@ fn plugins_come_from_the_node_config_and_installed_plugins() {
         assert!(!request.contains(skill), "{skill} should not be listed");
     }
 }
+
+/// 配置值、敏感值、数据目录与 `type: process` 的插件 hook（ext.md §4.9、§4.10、hooks.md §2.2 第 4 条，PLUG-P0）：项目层的配置值盖过
+/// 用户级的；`plugin-secrets.json` 的敏感值进 hook 的环境；数据目录按 Node 的名字建好；插件的 `commands/` 进清单。旧代码不读配置值、
+/// 不建数据目录，`process` 形态的 hook 不运行，插件命令不进清单。
+#[test]
+fn plugin_options_secrets_and_data_reach_the_plugin() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let (home, work) = (base.join("home"), base.join("work"));
+    std::fs::create_dir_all(work.join(".git")).unwrap();
+    let kit = base.join("kit");
+    write(
+        &kit.join(".zcode-plugin/plugin.json"),
+        r#"{"name": "kit", "userConfig": {"color": {"type": "string"}, "token": {"type": "string", "sensitive": true}}}"#,
+    );
+    // 插件命令要写 description 才进 skill 清单（ext.md §4.5.1）。
+    write(
+        &kit.join("commands/hello.md"),
+        "---\ndescription: Say hello\n---\nSay hello\n",
+    );
+    let script = r#"printf '%s|%s|%s' "$ZCODE_PLUGIN_OPTION_COLOR" "$ZCODE_PLUGIN_OPTION_TOKEN" "$ZCODE_PLUGIN_DATA" > "$ZCODE_PROJECT_DIR/env.txt""#;
+    let hook = serde_json::json!({"hooks": {"UserPromptSubmit": [{"hooks": [
+        {"type": "process", "command": "/bin/sh", "args": ["-c", script]}
+    ]}]}});
+    write(&kit.join("hooks/hooks.json"), &hook.to_string());
+    write(
+        &home.join(".zcode/cli/config.json"),
+        &serde_json::json!({"plugins": {"options": {"kit@inline": {"color": "blue"}}}}).to_string(),
+    );
+    write(
+        &work.join(".zcode/config.json"),
+        &serde_json::json!({"plugins": {"options": {"kit@inline": {"color": "red"}}}}).to_string(),
+    );
+    write(
+        &home.join(".zcode/cli/plugin-secrets.json"),
+        &serde_json::json!({"version": 1, "user": {"kit@inline": {"token": "s3cret"}}, "workspaces": {}})
+            .to_string(),
+    );
+    let (server, bodies) = model_server();
+    let output = zcode(
+        &home,
+        &work,
+        &["-p", "hello", "--plugin-dir", &kit.to_string_lossy()],
+        &server,
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let data = home.join(".zcode/cli/plugins/data/kit@inline");
+    assert!(data.is_dir(), "the data directory is missing: {stderr}");
+    assert_eq!(
+        std::fs::read_to_string(work.join("env.txt")).unwrap_or_default(),
+        format!("red|s3cret|{}", data.display()),
+        "{stderr}"
+    );
+    let request = bodies.lock().unwrap().first().cloned().unwrap();
+    assert!(
+        request.contains("kit:hello"),
+        "the plugin command is not listed"
+    );
+}

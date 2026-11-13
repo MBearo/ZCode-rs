@@ -117,10 +117,10 @@ pub fn check(access: FileAccess, path: Option<&str>, inputs: &Inputs<'_>) -> Che
             if sensitive(&resolved, paths.style == PathStyle::Windows) {
                 return ask(texts::file_sensitive(&resolved), AskKind::Safety);
             }
-            // plan 模式下其余写入一律询问，排在 acceptEdits 与 allow 规则之前；
-            // 外层再按 plan 模式交分类器或询问用户。
+            // plan 模式下其余写入一律询问，排在 acceptEdits 与 allow 规则之前。修 bug（C2，auto-classifier.md §3.3）：以前性质是
+            // `Other`，整个工具的 allow 规则能盖过它，自动语义下还交了分类器；对照实现把 plan 本身的询问留给人、allow 规则也盖不过。
             if inputs.mode == PermissionMode::Plan {
-                return ask(texts::file_plan_mode(&resolved), AskKind::Other);
+                return ask(texts::file_plan_mode(&resolved), AskKind::PlanFloor);
             }
             let accepted =
                 inputs.mode == PermissionMode::AcceptEdits && paths.in_working_dirs(&resolved);

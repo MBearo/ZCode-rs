@@ -13,11 +13,16 @@ async fn registry(dir: &std::path::Path) -> (Registry, StoragePaths) {
     let paths = StoragePaths::resolve(&Default::default(), dir, dir);
     let secret = CredentialSecret {
         explicit: Some(RedactedString::new("s")),
+        explicit_file: None,
         platform: "linux".to_owned(),
         home: "/home/dev".to_owned(),
         username: "dev".to_owned(),
     };
-    let credentials = CredentialStore::new(paths.credentials(), &secret);
+    let credentials = CredentialStore::new(
+        paths.credentials(),
+        &secret,
+        crate::test_support::memory_keys(),
+    );
     let registry = Registry::new(
         None,
         paths.provider_config(),
@@ -100,6 +105,7 @@ async fn an_explicit_builtin_file_replaces_the_bundled_copy() {
     write(paths.provider_config().as_path(), PERSONAL).await;
     let secret = CredentialSecret {
         explicit: None,
+        explicit_file: None,
         platform: "linux".to_owned(),
         home: "/home/dev".to_owned(),
         username: "dev".to_owned(),
@@ -108,9 +114,17 @@ async fn an_explicit_builtin_file_replaces_the_bundled_copy() {
     let registry = Registry::new(
         paths.builtin_provider_config().cloned(),
         paths.provider_config(),
-        CredentialStore::new(paths.credentials(), &secret),
-        crate::test_support::offline_account(CredentialStore::new(paths.credentials(), &secret))
-            .await,
+        CredentialStore::new(
+            paths.credentials(),
+            &secret,
+            crate::test_support::memory_keys(),
+        ),
+        crate::test_support::offline_account(CredentialStore::new(
+            paths.credentials(),
+            &secret,
+            crate::test_support::memory_keys(),
+        ))
+        .await,
     );
     // 内置配置为空：个人 provider 没有内置模型规则，模型配置不完整，不可执行。
     assert!(registry.current().await.snapshot.templates.is_empty());
@@ -120,9 +134,61 @@ async fn an_explicit_builtin_file_replaces_the_bundled_copy() {
     let registry = Registry::new(
         missing.builtin_provider_config().cloned(),
         missing.provider_config(),
-        CredentialStore::new(missing.credentials(), &secret),
-        crate::test_support::offline_account(CredentialStore::new(missing.credentials(), &secret))
-            .await,
+        CredentialStore::new(
+            missing.credentials(),
+            &secret,
+            crate::test_support::memory_keys(),
+        ),
+        crate::test_support::offline_account(CredentialStore::new(
+            missing.credentials(),
+            &secret,
+            crate::test_support::memory_keys(),
+        ))
+        .await,
     );
     assert_eq!(registry.current().await.revision, 0);
+}
+
+/// 修 bug（A3-DIGEST 的一致性场景查出，platform.md §3.4）：一次读取记下「已读到」的元数据与格子版本之后、发布新快照之前（解析在阻塞线程上），
+/// 并发的另一次取用看到「没变」，拿到的是旧快照。Host 推了账号层（ACK 之后）马上发送时，缺省模型的重选与回合的取端点就是这样的两次取用：
+/// 回合按旧组合取端点，刚授权的模型报「不可用」。现在发布之后才记下，并发的那一次自己读。
+#[tokio::test]
+async fn a_read_during_a_reread_does_not_get_the_snapshot_before_it() {
+    use rust_cli_kernel_api::external_accounts::{
+        AccountGrant, AccountGrants, AccountLayer, ExternalAccounts,
+    };
+    const START: &str = "account:zai-start-plan";
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, _paths) = registry(dir.path()).await;
+    let accounts = ExternalAccounts::new();
+    let registry = std::sync::Arc::new(registry.with_external(accounts.clone()));
+    let layer = |entitled| AccountLayer {
+        builtin_digest: rust_cli_base::hash::sha256_hex(BUNDLED_BUILTIN.as_bytes()),
+        grants: AccountGrants::from([(
+            START.to_owned(),
+            AccountGrant {
+                entitled,
+                current: Some(true),
+                models: Some(vec![rust_cli_base::models::GLM_5_2_ACCOUNT.to_owned()]),
+            },
+        )]),
+    };
+    accounts.set(layer(false));
+    assert!(models(&*registry.current().await).is_empty());
+    accounts.set(layer(true));
+    let rereading = tokio::spawn({
+        let registry = registry.clone();
+        async move { registry.current().await }
+    });
+    // 等那一次读取记下格子的新版本（解析还可能在阻塞线程上）
+    while *registry.read_layer.lock_unpoisoned() != Some(2) {
+        tokio::task::yield_now().await;
+    }
+    let during = registry.current().await;
+    assert!(
+        models(&during).iter().any(|model| model.starts_with(START)),
+        "{:?}",
+        models(&during)
+    );
+    rereading.await.unwrap();
 }

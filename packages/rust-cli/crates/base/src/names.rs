@@ -29,6 +29,13 @@ pub const LOCAL_RULES_FILE: &str = "AGENTS.local.md";
 /// `config/files.rs`），写入它要确认（policy 的敏感文件，F58）。
 pub const PROJECT_CONFIG_FILE: &str = "zcode.json";
 
+/// .agents Protocol 的目录（用户级 `~/.agents`、项目的 `<目录>/.agents`）：skill 的另一个根（ext 的 `skills`，与 `.zcode` 同级），
+/// 工作区根下的 MCP 声明回落文件（cli 的配置，[`AGENTS_MCP_FILE`]）。
+pub const DOT_AGENTS_DIR: &str = ".agents";
+
+/// 工作区根 `.agents/` 下的 MCP 声明文件（`{"mcpServers": {…}}`）：项目配置一个 MCP 条目都没写时读它（docs/specs/rust-cli/ext.md §3.1）。
+pub const AGENTS_MCP_FILE: &str = "mcp.json";
+
 /// 项目里 `.zcode/` 下的 worktree 目录：EnterWorktree 在这里建（env-local），权限判定认它（tools）。
 pub const WORKTREES_DIR: &str = "worktrees";
 
@@ -37,6 +44,9 @@ pub const AGENTS_DIR: &str = "agents";
 
 /// 项目里 `.zcode/` 下的定时任务文件：env-local 读写，工具的结果文字提到它。
 pub const SCHEDULED_TASKS_FILE: &str = "scheduled_tasks.json";
+
+/// Node `ZCODE_INLINE_PLUGIN_MARKETPLACE`：配置 `plugins.dirs` 与 `--plugin-dir` 的插件 id 的后半（ext.md §4.1）。
+pub const INLINE_MARKETPLACE: &str = "inline";
 
 /// Node 的官方插件市场名（`ZCODE_OFFICIAL_PLUGIN_MARKETPLACE`）：插件 id 的后半、缓存与分片的目录名。platform 的
 /// 已安装清单、ext 的插件选择、入口合并 `plugins` 段都用它（F55：以前三处各写一份）。
@@ -66,6 +76,15 @@ pub mod vars {
     pub const CLAUDE_CODE_SESSION_ID: &str = "CLAUDE_CODE_SESSION_ID";
     pub const ZCODE_SKILL_DIR: &str = "ZCODE_SKILL_DIR";
     pub const CLAUDE_SKILL_DIR: &str = "CLAUDE_SKILL_DIR";
+    /// 插件的数据目录（ext.md §4.9）。
+    pub const ZCODE_PLUGIN_DATA: &str = "ZCODE_PLUGIN_DATA";
+    pub const CLAUDE_PLUGIN_DATA: &str = "CLAUDE_PLUGIN_DATA";
+    /// 插件的 id 与名字（插件 MCP 与 hook 的环境，Node 只给 `ZCODE_` 的名字）。
+    pub const ZCODE_PLUGIN_ID: &str = "ZCODE_PLUGIN_ID";
+    pub const ZCODE_PLUGIN_NAME: &str = "ZCODE_PLUGIN_NAME";
+    /// 插件配置值的环境变量的前缀：`<前缀>_<KEY>`（hook 的环境，ext.md §4.10）。
+    pub const ZCODE_PLUGIN_OPTION: &str = "ZCODE_PLUGIN_OPTION";
+    pub const CLAUDE_PLUGIN_OPTION: &str = "CLAUDE_PLUGIN_OPTION";
 
     /// 文本里的引用写法 `${NAME}`。
     pub fn placeholder(name: &str) -> String {
@@ -96,14 +115,20 @@ pub mod env {
     pub const ZCODE_DATA_BASE_DIR: &str = "ZCODE_DATA_BASE_DIR";
     pub const ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: &str = "ZCODE_BUILTIN_PROVIDER_CONFIG_FILE";
     pub const ZCODE_CREDENTIAL_SECRET: &str = "ZCODE_CREDENTIAL_SECRET";
+    /// 受管的凭据密钥文件（platform.md §13.2）。
+    pub const ZCODE_CREDENTIAL_SECRET_FILE: &str = "ZCODE_CREDENTIAL_SECRET_FILE";
     pub const ZCODE_MODEL_BASE_URL: &str = "ZCODE_MODEL_BASE_URL";
     pub const ZCODE_API_KEY: &str = "ZCODE_API_KEY";
     pub const ZCODE_MODEL: &str = "ZCODE_MODEL";
     pub const ZCODE_STORAGE_DIR: &str = "ZCODE_STORAGE_DIR";
+    /// App 交给 rust 的内置插件目录（安装包里的只读目录，ext.md §4.13）。
+    pub const ZCODE_BUILTIN_PLUGINS_DIR: &str = "ZCODE_BUILTIN_PLUGINS_DIR";
     pub const ZCODE_SESSION_DB_PATH: &str = "ZCODE_SESSION_DB_PATH";
     pub const ZCODE_SESSION_DB: &str = "ZCODE_SESSION_DB";
     pub const ZCODE_RUNTIME_ENV: &str = "ZCODE_RUNTIME_ENV";
     pub const ZCODE_APP_VERSION: &str = "ZCODE_APP_VERSION";
+    /// Host 拉起时给的界面语言（`x-client-language` 优先用它，app-prefs.md §4.4）。
+    pub const ZCODE_CLIENT_LANGUAGE: &str = "ZCODE_CLIENT_LANGUAGE";
     pub const ZCODE_BUBBLEWRAP: &str = "ZCODE_BUBBLEWRAP";
     pub const ZCODE_FILE_LOCK_TIMEOUT: &str = "ZCODE_FILE_LOCK_TIMEOUT";
     pub const ZCODE_USER_DIALOG_TIMEOUT_MS: &str = "ZCODE_USER_DIALOG_TIMEOUT_MS";
@@ -115,9 +140,13 @@ pub mod env {
     pub const BASH_DEFAULT_TIMEOUT_MS: &str = "BASH_DEFAULT_TIMEOUT_MS";
     pub const BASH_MAX_TIMEOUT_MS: &str = "BASH_MAX_TIMEOUT_MS";
     pub const ZCODE_FORK_SUBAGENT: &str = "ZCODE_FORK_SUBAGENT";
+    /// 子代理缺省在后台还是前台（agents.md §8.2.2）。
+    pub const ZCODE_SUBAGENT_BACKGROUND: &str = "ZCODE_SUBAGENT_BACKGROUND";
     pub const IS_SANDBOX: &str = "IS_SANDBOX";
     pub const ZCODE_ENABLE_TASKS: &str = "ZCODE_ENABLE_TASKS";
     pub const ZCODE_ENABLE_TODO_TOOLS: &str = "ZCODE_ENABLE_TODO_TOOLS";
+    // Stop hook 连续阻塞的上限（query.md §3 的 Stop hooks，工作线 HOOKS）。
+    pub const ZCODE_STOP_HOOK_BLOCK_CAP: &str = "ZCODE_STOP_HOOK_BLOCK_CAP";
 
     // 压缩与记忆（compact.md §2、memory.md）。
     pub const DISABLE_COMPACT: &str = "DISABLE_COMPACT";
@@ -135,6 +164,10 @@ pub mod env {
     pub const ZCODE_ENABLE_STREAM_WATCHDOG: &str = "ZCODE_ENABLE_STREAM_WATCHDOG";
     pub const ZCODE_ENABLE_BYTE_WATCHDOG: &str = "ZCODE_ENABLE_BYTE_WATCHDOG";
 
+    // 模型请求的重试次数与非流式回退的开关（provider-errors.md §3.6、§4；前一个与 Node 同名）。
+    pub const ZCODE_MODEL_RETRY_MAX_RETRIES: &str = "ZCODE_MODEL_RETRY_MAX_RETRIES";
+    pub const ZCODE_DISABLE_NONSTREAMING_FALLBACK: &str = "ZCODE_DISABLE_NONSTREAMING_FALLBACK";
+
     // MCP（ext.md）。
     pub const ZCODE_MCP_STARTUP_WAIT_MS: &str = "ZCODE_MCP_STARTUP_WAIT_MS";
     pub const MCP_CONNECTION_NONBLOCKING: &str = "MCP_CONNECTION_NONBLOCKING";
@@ -142,6 +175,9 @@ pub mod env {
     pub const MCP_TIMEOUT: &str = "MCP_TIMEOUT";
     pub const MCP_TOOL_TIMEOUT: &str = "MCP_TOOL_TIMEOUT";
     pub const MAX_MCP_OUTPUT_TOKENS: &str = "MAX_MCP_OUTPUT_TOKENS";
+    pub const MCP_SERVER_CONNECTION_BATCH_SIZE: &str = "MCP_SERVER_CONNECTION_BATCH_SIZE";
+    pub const MCP_REMOTE_SERVER_CONNECTION_BATCH_SIZE: &str =
+        "MCP_REMOTE_SERVER_CONNECTION_BATCH_SIZE";
 
     // 账号服务的地址与产品环境（platform.md §5.4，cli `origins.rs`）。
     pub const ZCODE_ENV: &str = "ZCODE_ENV";
@@ -149,6 +185,8 @@ pub mod env {
     pub const ZCODE_ENDPOINT_ORIGIN: &str = "ZCODE_ENDPOINT_ORIGIN";
     pub const ZCODE_PRODUCTION_BASE_URL: &str = "ZCODE_PRODUCTION_BASE_URL";
     pub const ZCODE_TEST_BASE_URL: &str = "ZCODE_TEST_BASE_URL";
+    /// PG 集成测试的库（`pnpm test:rust-cli:pg` 设置）。
+    pub const ZCODE_TEST_POSTGRES_URL: &str = "ZCODE_TEST_POSTGRES_URL";
     pub const BIGMODEL_API_BASE_URL: &str = "BIGMODEL_API_BASE_URL";
     pub const BIGMODEL_PRODUCTION_API_BASE_URL: &str = "BIGMODEL_PRODUCTION_API_BASE_URL";
     pub const BIGMODEL_TEST_API_BASE_URL: &str = "BIGMODEL_TEST_API_BASE_URL";
@@ -184,12 +222,15 @@ pub mod env {
     pub const _ZCODE_ASSUME_LOOPBACK_EXECUTOR: &str = "_ZCODE_ASSUME_LOOPBACK_EXECUTOR";
     pub const _ZCODE_ASSUME_LOOPBACK_MACHINES: &str = "_ZCODE_ASSUME_LOOPBACK_MACHINES";
     pub const _ZCODE_ASSUME_SSH_MACHINES: &str = "_ZCODE_ASSUME_SSH_MACHINES";
+    /// serve 的握手可以不给中转、用本机执行（只给测试，docs/specs/rust-cli/multi-tenant.md §7）。
+    pub const _ZCODE_ASSUME_SERVE_LOCAL_PRIMARY: &str = "_ZCODE_ASSUME_SERVE_LOCAL_PRIMARY";
     pub const _ZCODE_ASSUME_SSH_CONFIG: &str = "_ZCODE_ASSUME_SSH_CONFIG";
     pub const _ZCODE_ASSUME_SSH_ARTIFACT: &str = "_ZCODE_ASSUME_SSH_ARTIFACT";
     pub const _ZCODE_ASSUME_SSH_EXECUTOR: &str = "_ZCODE_ASSUME_SSH_EXECUTOR";
     pub const _ZCODE_ASSUME_BASE_URL: &str = "_ZCODE_ASSUME_BASE_URL";
     pub const _ZCODE_ASSUME_NPM_REGISTRY: &str = "_ZCODE_ASSUME_NPM_REGISTRY";
-    pub const _ZCODE_ASSUME_RULE_MODEL: &str = "_ZCODE_ASSUME_RULE_MODEL";
+    /// 系统凭据库换成这个文件里的假凭据库（platform.md §13.8，node-interop 用）。
+    pub const _ZCODE_ASSUME_KEYRING_FILE: &str = "_ZCODE_ASSUME_KEYRING_FILE";
 
     // 网络：代理与证书（net、cli `network.rs`；子进程照传）。
     pub const ZCODE_HTTP_PROXY: &str = "ZCODE_HTTP_PROXY";
@@ -199,6 +240,11 @@ pub mod env {
     pub const HTTPS_PROXY: &str = "HTTPS_PROXY";
     pub const NO_PROXY: &str = "NO_PROXY";
     pub const ALL_PROXY: &str = "ALL_PROXY";
+    /// 标准代理变量的小写写法（curl 只认小写的 `http_proxy`；给子进程设代理时两种都设，plugin-store.md §9.4）。
+    pub const HTTP_PROXY_LOWER: &str = "http_proxy";
+    pub const HTTPS_PROXY_LOWER: &str = "https_proxy";
+    pub const ALL_PROXY_LOWER: &str = "all_proxy";
+    pub const NO_PROXY_LOWER: &str = "no_proxy";
     pub const NODE_EXTRA_CA_CERTS: &str = "NODE_EXTRA_CA_CERTS";
     pub const SSL_CERT_FILE: &str = "SSL_CERT_FILE";
     pub const SSL_CERT_DIR: &str = "SSL_CERT_DIR";

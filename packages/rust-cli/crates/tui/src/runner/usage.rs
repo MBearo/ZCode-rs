@@ -44,7 +44,8 @@ pub(super) enum UsageDone {
 }
 
 impl Loop<'_> {
-    pub(super) fn open_usage(&mut self) {
+    /// 设置的 Stats 段显示了（tui-panels.md §4.6）：会话的 API 时长与全时段的统计一起问。
+    pub(super) fn open_stats(&mut self) {
         let kernel = self.kernel.clone();
         let session = self.outbox.session().cloned();
         self.pending.push(
@@ -66,7 +67,7 @@ impl Loop<'_> {
         );
     }
 
-    pub(super) fn usage_range(&mut self, range: ActivityRange, seq: u64) {
+    pub(super) fn stats_range(&mut self, range: ActivityRange, seq: u64) {
         let kernel = self.kernel.clone();
         self.pending.push(
             async move {
@@ -78,9 +79,9 @@ impl Loop<'_> {
     }
 
     /// footer 的请求统计（tui-display.md §2.6）：存储是唯一来源，每次都重查，不在界面里累加；没有会话时不查。查的是现在
-    /// 看的那一个（修复线 F112，tui-panels.md §1.7）：主会话，或正在查看的子代理的子会话（`App::stats_session`）。
+    /// 看的那一个（修复线 F112，tui-panels.md §1.7）：主会话，或正在查看的子代理的子会话（`App::stats_session`）。设置显示
+    /// Status 或 Context 时同一个时刻再问计数与事实（tui-panels.md §4.1）。
     pub(super) fn refresh_stats(&mut self) {
-        // 数字的卡或上下文的页开着时，上下文的计数同一个时刻再问（tui-panels.md §4.1）。
         self.count_context();
         self.session_facts();
         if self.outbox.session().is_none() {
@@ -89,9 +90,7 @@ impl Loop<'_> {
         let Some(session) = self.app.stats_session() else {
             return;
         };
-        // 看的会话已经结束的回合数：速度的历史按它给回合收尾（kernel-api `metering::SpeedHistory`）。
-        let ended = u64::from(self.app.shown().turn_totals().0);
-        let seq = self.app.snapshots.request_stats.begin(ended);
+        let seq = self.app.snapshots.request_stats.begin();
         let kernel = self.kernel.clone();
         self.pending.push(
             async move {
@@ -151,12 +150,12 @@ impl Loop<'_> {
             UsageDone::Opened {
                 metering: Ok(metering),
                 all,
-            } => self.app.open_usage(metering, shown(*all)),
+            } => self.app.stats_opened(metering, shown(*all)),
             UsageDone::Opened {
                 metering: Err(error),
                 ..
             } => self.app.error(i18n::rejected(lang, &error.to_string())),
-            UsageDone::Range { seq, stats } => self.app.usage_range(seq, shown(*stats)),
+            UsageDone::Range { seq, stats } => self.app.stats_range(seq, shown(*stats)),
             // 晚到的旧回执不覆盖新的；存储不支持时没有值。
             UsageDone::Footer { seq, stats } => {
                 self.app.snapshots.request_stats.arrived(seq, stats.ok());

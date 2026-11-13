@@ -11,21 +11,27 @@ use std::time::Instant;
 use rust_cli_tui_kit::app::widgets::fade;
 use rust_cli_tui_kit::app::widgets::playhead::TICK_MS;
 use rust_cli_tui_kit::app::widgets::settings::{Applies, SECTIONS, section, section_index};
+
+use crate::ui::i18n::Lang;
+use crate::ui::i18n_settings::words;
 use rust_cli_tui_kit::theme::scheme::ThemeChoice;
 
 use super::app::{Action, App};
 use crate::machines::SshHost;
 
+mod closing;
 pub mod data;
 pub mod field;
 pub mod frame;
 mod keys;
 pub mod lists;
+pub mod live;
 pub mod machine_words;
 pub mod machines;
 pub mod page;
 pub mod permissions;
 pub mod providers;
+mod rules_zh;
 pub mod sections;
 pub mod tokens;
 
@@ -84,6 +90,16 @@ pub struct Settings {
     pub sign_out: bool,
     /// 测试连接的那一行（按 key）与结果：`None` 是还在测，`Ok` 是用了多少秒（Puffin `SettingsUi.test`）。
     pub test: Option<(String, Option<Result<f64, String>>)>,
+    /// 只读的段（Status、Context、Details、Stats，`live.rs`）的顶行：哪一页与它的顶行，换了页就从头。
+    pub scroll: Option<(Page, usize)>,
+    /// 上一帧窗格能放的行数（`frame.rs` 画的时候记下）：顶行夹到最后一屏、翻一屏按它。
+    pub pane_rows: usize,
+    /// Details 的大纲的开合与选中（按路径；设置关上就丢）。
+    pub context: crate::ui::context_count::ContextPage,
+    /// Stats 段读到的统计（`stats_local.rs`）：段显示时读，设置关上就丢。
+    pub stats: Option<crate::ui::stats_local::LocalStats>,
+    /// 值行打开以来第一次看见的原始的值（键 `段/行`）：关上时与现在的比，说改了什么（`closing.rs`）。
+    pub first: BTreeMap<String, String>,
 }
 
 impl Default for Settings {
@@ -105,6 +121,11 @@ impl Default for Settings {
             width: 120,
             sign_out: false,
             test: None,
+            scroll: None,
+            pane_rows: 0,
+            context: Default::default(),
+            stats: None,
+            first: BTreeMap::new(),
         }
     }
 }
@@ -164,10 +185,12 @@ impl App {
     /// 页从什么建。
     pub fn settings_ctx<'a>(&'a self, ui: &'a Settings, now_ms: u64) -> Ctx<'a> {
         Ctx {
+            lang: self.lang,
             data: &ui.data,
             form: &ui.form,
             home: self.home.as_deref(),
             look: self.ink.choice,
+            left_arrow: self.cockpit_left_arrow,
             machines: self.machines_enabled.then_some(&self.machines[..]),
             ssh_hosts: &ui.ssh_hosts,
             connecting: &self.machines_since,
@@ -179,24 +202,28 @@ impl App {
         }
     }
 
-    /// 显示的页：搜索时是搜索的页。
+    /// 显示的页：搜索时是搜索的页；只读的段是它排好的行（`live.rs`）。
     pub fn settings_view(&self, ui: &Settings, now_ms: u64) -> View {
         let ctx = self.settings_ctx(ui, now_ms);
         if !ui.searching() {
+            if let Some(live) = live::Live::of(&ui.page()) {
+                return self.live_view(ui, live, now_ms);
+            }
             return page::view(&ui.page(), &ctx);
         }
         let hits = page::search(&ui.search.text, &ctx);
         let rows = if hits.is_empty() {
-            vec![Row::Note(format!(
-                "Nothing matches “{}”.",
-                ui.search.text.trim()
-            ))]
+            let word = ui.search.text.trim();
+            vec![Row::Note(match self.lang {
+                Lang::En => format!("Nothing matches “{word}”."),
+                Lang::Zh => format!("没有找到“{word}”。"),
+            })]
         } else {
             let mut rows = Vec::new();
             let mut last = "";
             for (s, r) in hits {
                 if s != last {
-                    rows.push(Row::Heading(section(s).name.to_owned()));
+                    rows.push(Row::Heading(words(self.lang).section(s).name.to_owned()));
                     last = s;
                 }
                 rows.push(r);
@@ -233,15 +260,18 @@ impl App {
         Some((i, rows.swap_remove(i)))
     }
 
-    /// 设置页有值在淡入：按动画节拍重画到它落定。
-    pub fn settings_moving(&self) -> bool {
-        self.settings.as_ref().is_some_and(|ui| {
-            ui.typed.values().any(|t| {
-                t.is_none_or(|t| {
-                    t.elapsed().as_millis() < u128::from(TICK_MS) * fade::TICKS as u128
+    /// 设置页有值在淡入：按动画节拍重画到它落定。`now` 是画出的那一帧的时刻（tui.md §4.1）。只读的段看计数的数
+    /// （`live.rs`）。
+    pub fn settings_moving(&self, now: Instant) -> bool {
+        self.live_moving(now)
+            || self.settings.as_ref().is_some_and(|ui| {
+                ui.typed.values().any(|t| {
+                    t.is_none_or(|t| {
+                        now.saturating_duration_since(t).as_millis()
+                            < u128::from(TICK_MS) * fade::TICKS as u128
+                    })
                 })
             })
-        })
     }
 
     // ---- 打开 ----
@@ -249,9 +279,12 @@ impl App {
     /// `/settings [段或词]`：General、点名的段，或一次搜索。草稿清掉（命令本身）；指名的段直接让页拿到焦点。
     pub(super) fn settings_open(&mut self, words: &str) -> Option<Action> {
         let w = words.trim().to_lowercase();
+        // 段的 id 与两种语言的段名都认（tui-kit.md §4.5「语言」：`/settings 外观` 同 `/settings appearance`）。
+        let zh = crate::ui::i18n_settings::words(Lang::Zh).sections;
         let at = SECTIONS
             .iter()
-            .position(|s| s.id == w || s.name.to_lowercase() == w);
+            .zip(zh.iter())
+            .position(|(s, z)| s.id == w || s.name.to_lowercase() == w || z.name == w);
         let mut ui = Settings {
             section: at.unwrap_or(0),
             in_list: at.is_none(),
@@ -268,7 +301,19 @@ impl App {
             shown(&ui.page())
         };
         self.settings = Some(ui);
+        self.settings_note_values();
         read
+    }
+
+    /// 记下现在看得见的值行的原值（打开时、每段读到时；已经记了的不动）。
+    fn settings_note_values(&mut self) {
+        let Some(ui) = self.settings.as_ref() else {
+            return;
+        };
+        let now = closing::values(&self.settings_ctx(ui, 0));
+        if let Some(ui) = self.settings.as_mut() {
+            closing::note(&mut ui.first, now);
+        }
     }
 
     /// 从 `/machines` 的列表打开设置的 Machines 段，`page` 时再进那一页；`target` 填进添加页的 SSH 目标（Puffin
@@ -295,9 +340,24 @@ impl App {
         read
     }
 
-    /// 关上设置：对话回到原样。
+    /// 关上设置：对话回到原样，改过的值每项一行作为本地命令的结果（tui-kit.md §4.5「关上时说
+    /// 改了什么」）：一行时是输入框上方安静的一行，多行时进 transcript。没改时不说。
     pub fn settings_close(&mut self) {
+        let said = self
+            .settings
+            .as_ref()
+            .map(|ui| {
+                closing::said(
+                    self.lang,
+                    &ui.first,
+                    closing::values(&self.settings_ctx(ui, 0)),
+                )
+            })
+            .unwrap_or_default();
         self.settings = None;
+        if !said.is_empty() {
+            self.info(said.join("\n"));
+        }
     }
 
     /// 段 `at` 的页显示出来：换段，读它。
@@ -330,6 +390,7 @@ impl App {
 
     /// 读到一段。
     pub fn settings_read(&mut self, result: Result<SectionData, String>) {
+        let lang = self.lang;
         let Some(ui) = self.settings.as_mut() else {
             return;
         };
@@ -337,7 +398,12 @@ impl App {
             Ok(data) => {
                 ui.data.insert(data.section(), data);
             }
-            Err(err) => ui.said = Some(Err(format!("Could not read the settings: {err}"))),
+            Err(err) => {
+                ui.said = Some(Err(match lang {
+                    Lang::En => format!("Could not read the settings: {err}"),
+                    Lang::Zh => format!("没能读到设置：{err}"),
+                }))
+            }
         }
         if ui.sign_out
             && let Some(SectionData::Models(m)) = ui.data.get(&data::Section::Models)
@@ -352,9 +418,15 @@ impl App {
                     ui.chosen.insert(page.clone(), "signOut".to_owned());
                     ui.stack.push(page);
                 }
-                None => ui.said = Some(Err("You are not signed in.".to_owned())),
+                None => {
+                    ui.said = Some(Err(lang
+                        .pick("You are not signed in.", "你还没有登录。")
+                        .to_owned()))
+                }
             }
         }
+        // 新读到的段的值行记下原值（关上时比，closing.rs）。
+        self.settings_note_values();
     }
 
     /// `/logout`：Settings › Models › 登录了的家族，停在 Sign out 行（⏎ 退出）。
@@ -374,26 +446,39 @@ impl App {
         write: &Write,
         result: Result<Saved, String>,
     ) -> Option<Action> {
+        let lang = self.lang;
         let no_session = self.session.is_none();
         let ui = self.settings.as_mut()?;
         let why = match result {
             // 添加 provider 失败时的说法同 Puffin `SettingsMsg::Created`。
             Err(err) if matches!(write.change, Change::NewProvider { .. }) => {
-                ui.said = Some(Err(format!("Could not add it: {err}")));
+                ui.said = Some(Err(match lang {
+                    Lang::En => format!("Could not add it: {err}"),
+                    Lang::Zh => format!("没能添加：{err}"),
+                }));
                 return None;
             }
             Err(err) => {
-                ui.said = Some(Err(format!("Could not save: {err}")));
+                ui.said = Some(Err(could_not_save(lang, &err)));
                 return None;
             }
             Ok(why) => why,
         };
+        // 值行的改动当场不说成功（关上时一起说，tui-kit.md §4.5「关上时说改了什么」）；清单与动作的照旧说。
+        let value = matches!(
+            write.change,
+            Change::AutoCompact { .. } | Change::Locale { .. } | Change::DefaultModel { .. }
+        );
         let text = if !write.said.is_empty() {
             write.said.clone()
         } else if write.applies == Applies::Next && no_session {
-            "Saved. Your next session uses it.".to_owned()
+            lang.pick(
+                "Saved. Your next session uses it.",
+                "已保存。你的下一个会话按它做。",
+            )
+            .to_owned()
         } else {
-            write.applies.saved().to_owned()
+            (words(lang).saved)(write.applies).to_owned()
         };
         if write.back {
             ui.stack.pop();
@@ -411,12 +496,20 @@ impl App {
         }
         ui.said = Some(match why {
             // 改规则是先加新的、再删旧的：删没成时新规则已经在，旧的也还在。
-            Some(w) if matches!(write.change, Change::ReplaceRule { .. }) => Err(format!(
-                "Added the new rule, but the old one is still there: {w}"
-            )),
-            Some(w) => Err(format!(
-                "Saved, but this session keeps compacting where it did: {w}"
-            )),
+            Some(w) if matches!(write.change, Change::ReplaceRule { .. }) => Err(match lang {
+                Lang::En => format!("Added the new rule, but the old one is still there: {w}"),
+                Lang::Zh => format!("新规则加上了，但旧的还在：{w}"),
+            }),
+            Some(w) => Err(match lang {
+                Lang::En => format!("Saved, but this session keeps compacting where it did: {w}"),
+                Lang::Zh => format!("已保存，但这个会话仍在原来的位置压缩：{w}"),
+            }),
+            None if value => {
+                ui.said = None;
+                ui.typed.insert(row_key(page, key), None);
+                return Section::of(page::section_of(page))
+                    .map(|s| Action::Settings(Request::Read(vec![s])));
+            }
             None => Ok(text),
         });
         ui.typed.insert(row_key(page, key), None);
@@ -425,39 +518,39 @@ impl App {
 
     /// 编辑器里改完了文件：重读这一段；权限的配置文件在下次启动时才读。
     pub fn settings_edited(&mut self, path: &str, result: Result<(), String>) -> Option<Action> {
+        let lang = self.lang;
         let ui = self.settings.as_mut()?;
         ui.mode = Mode::Browse;
         match result {
             Ok(()) => {
                 let at = page::section_of(&ui.page());
                 if at == "permissions" {
-                    ui.said = Some(Ok(format!(
-                        "Saved {}. ZCode reads it the next time it starts.",
-                        rust_cli_tui_kit::app::widgets::settings::file_name(path)
-                    )));
+                    let file = rust_cli_tui_kit::app::widgets::settings::file_name(path);
+                    ui.said = Some(Ok(match lang {
+                        Lang::En => {
+                            format!("Saved {file}. ZCode reads it the next time it starts.")
+                        }
+                        Lang::Zh => format!("已保存 {file}。ZCode 下次启动时读它。"),
+                    }));
                 }
                 Section::of(at).map(|s| Action::Settings(Request::Read(vec![s])))
             }
             Err(err) => {
-                ui.said = Some(Err(format!("Could not edit it: {err}")));
+                ui.said = Some(Err(match lang {
+                    Lang::En => format!("Could not edit it: {err}"),
+                    Lang::Zh => format!("没能编辑：{err}"),
+                }));
                 None
             }
         }
     }
 
-    /// `theme.json` 写不成：样子已经换上，说为什么。
     /// 测试连接的回答：那一行还在测时才记下（换了行、退了页之后回来的不算，Puffin `SettingsMsg::Tested`）。
     pub fn settings_tested(&mut self, key: &str, result: Result<f64, String>) {
         if let Some(ui) = self.settings.as_mut()
             && ui.test.as_ref().is_some_and(|(k, _)| k == key)
         {
             ui.test = Some((key.to_owned(), Some(result)));
-        }
-    }
-
-    pub fn settings_looked(&mut self, result: Result<(), String>) {
-        if let (Some(ui), Err(err)) = (self.settings.as_mut(), result) {
-            ui.said = Some(Err(format!("Could not save the theme: {err}")));
         }
     }
 
@@ -479,6 +572,7 @@ impl App {
 
     /// 添加页加成了：回到段，选中新的那台，说 `Added gpu-2. Connecting…`。设置关着时为 false。
     pub fn settings_machine_added(&mut self, name: &str) -> bool {
+        let lang = self.lang;
         let Some(ui) = self.settings.as_mut() else {
             return false;
         };
@@ -492,7 +586,10 @@ impl App {
             ui.chosen
                 .insert(Page::Top("machines"), format!("machine:{name}"));
         }
-        ui.said = Some(Ok(machine_words::added_short(name)));
+        ui.said = Some(Ok(match lang {
+            Lang::En => machine_words::added_short(name),
+            Lang::Zh => format!("已添加 {name}，正在连接…"),
+        }));
         true
     }
 
@@ -509,6 +606,7 @@ impl App {
 
     /// 做 `act` 说的；`key` 是它来自的行。
     pub(super) fn settings_run(&mut self, key: &str, act: Act) -> Option<Action> {
+        let lang = self.lang;
         let ui = self.settings.as_mut()?;
         ui.mode = Mode::Browse;
         let page = ui.page();
@@ -573,7 +671,9 @@ impl App {
                     .map(|n| n.trim().to_owned())
                     .unwrap_or_default();
                 if name.is_empty() {
-                    ui.said = Some(Err("Give it a name first.".to_owned()));
+                    ui.said = Some(Err(lang
+                        .pick("Give it a name first.", "先给它起个名字。")
+                        .to_owned()));
                     return None;
                 }
                 Some(Action::Settings(Request::Write {
@@ -587,18 +687,34 @@ impl App {
                 self.settings_close();
                 self.door_sign_in(family)
             }
+            Act::McpSignIn(name) => {
+                self.settings_close();
+                Some(Action::Manage(crate::ui::manage::Manage::McpSignIn(name)))
+            }
             Act::Look(choice) => {
-                // 当场换成选的样子，再写 `theme.json`。
-                ui.said = Some(Ok(Applies::Look.saved().to_owned()));
+                // 当场换成选的样子，再写 `theme.json`；不说成功（关上时说，tui-kit.md §4.5「关上时说改了什么」）。
+                ui.said = None;
                 ui.typed.insert(row_key(&page, key), None);
                 self.apply_theme(choice);
                 Some(Action::Settings(Request::Look(choice)))
+            }
+            Act::LeftArrow(on) => {
+                // 同主题：当场生效（值从那时淡入），再整份写 `cockpit.json`；不说成功，写失败时说（`preference_unsaved`）。
+                ui.said = None;
+                ui.typed.insert(row_key(&page, key), None);
+                self.cockpit_left_arrow = on;
+                Some(Action::Projects(
+                    crate::ui::projects::Request::RememberCockpit(
+                        crate::ui::preferences::Pref::LeftArrow,
+                    ),
+                ))
             }
         }
     }
 
     /// 机器的操作：交给 runner 经机器服务做（`/machines` 同一条路）。
     fn settings_machine_act(&mut self, act: machines::MachineAct) -> Option<Action> {
+        let lang = self.lang;
         use super::machines::MachineRequest;
         use machines::{MachineAct, MachineOp};
         let request = match act {
@@ -633,7 +749,7 @@ impl App {
                     form(machines::DIR),
                 );
                 if ssh.is_empty() {
-                    ui.said = Some(Err(machines::NEEDS_TARGET.to_owned()));
+                    ui.said = Some(Err(machines::needs_target(lang).to_owned()));
                     return None;
                 }
                 let name = if given.is_empty() {
@@ -652,9 +768,13 @@ impl App {
     }
 }
 
-/// 一页显示了：它读的（段的页每次打开都读一次；Machines 读 `~/.ssh/config` 的主机，Appearance 不读）。
+/// 一页显示了：它读的（段的页每次打开都读一次；Machines 读 `~/.ssh/config` 的主机，Appearance 不读）。只读的段问它们要的
+/// （tui-panels.md §4.1）：Status 与 Context 问计数与事实（runner 各自按 wanted 决定问不问），Stats 读本机的统计；Details 是
+/// Context 上 ⏎ 进去的，计数已经在问。
 fn shown(page: &Page) -> Option<Action> {
     match page {
+        Page::Top("status" | "context") => Some(Action::CountContext),
+        Page::Top("stats") => Some(Action::Manage(crate::ui::manage::Manage::Stats)),
         Page::Top("machines") => Some(Action::Settings(Request::Hosts)),
         Page::Top(id) => Section::of(id).map(|s| Action::Settings(Request::Read(vec![s]))),
         _ => None,
@@ -668,4 +788,20 @@ fn read_all(ui: &Settings) -> Option<Action> {
         .filter(|s| !ui.data.contains_key(s))
         .collect();
     (!missing.is_empty()).then(|| Action::Settings(Request::Read(missing)))
+}
+
+#[cfg(test)]
+#[path = "lang_tests.rs"]
+mod lang_tests;
+
+#[cfg(test)]
+#[path = "closing_tests.rs"]
+mod closing_tests;
+
+/// `Could not save: <原因>`（原因是服务或配置带回的原文，不译）。
+fn could_not_save(lang: Lang, err: &str) -> String {
+    match lang {
+        Lang::En => format!("Could not save: {err}"),
+        Lang::Zh => format!("没能保存：{err}"),
+    }
 }

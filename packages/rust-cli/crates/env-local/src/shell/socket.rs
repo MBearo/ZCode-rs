@@ -76,11 +76,11 @@ async fn pump(
     };
     let connected = tokio::select! {
         () = cancel.cancelled() => return true,
-        connected = egress.websocket(&url, &job.socket.protocols) => connected,
+        connected = egress.websocket(&url, (&job.socket.protocols, &[]), websocket::MAX_PAYLOAD) => connected,
     };
     let mut socket = match connected {
         Ok(socket) => socket,
-        Err(WsError::Rejected { status }) => {
+        Err(WsError::Rejected { status, .. }) => {
             lifecycle(errors, &SocketEvent::Rejected { status }).await;
             let closed = SocketEvent::Closed {
                 code: websocket::CLOSE_ABNORMAL,
@@ -107,8 +107,8 @@ async fn pump(
                 let _ = output.write_all(format!("{text}\n").as_bytes()).await;
                 let _ = output.flush().await;
             }
-            Ok(WsFrame::Binary(bytes)) => {
-                let line = format!("[binary frame, {bytes} bytes]\n");
+            Ok(WsFrame::Binary(payload)) => {
+                let line = format!("[binary frame, {} bytes]\n", payload.len());
                 let _ = output.write_all(line.as_bytes()).await;
                 let _ = output.flush().await;
             }

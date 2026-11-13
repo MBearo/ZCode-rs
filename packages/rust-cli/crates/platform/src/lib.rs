@@ -18,9 +18,12 @@ mod auth;
 mod consts;
 mod credentials;
 #[cfg(test)]
+mod external_tests;
+#[cfg(test)]
 mod fake_server_tests;
 pub mod local;
 mod login;
+pub mod mcp_oauth;
 mod option_map;
 mod personal;
 mod providers;
@@ -36,16 +39,21 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use rust_cli_base::secret::RedactedString;
 use rust_cli_kernel_api::clock::Clock;
+use rust_cli_kernel_api::external_accounts::ExternalAccounts;
 use rust_cli_kernel_api::model::{ModelError, ModelSelection};
 use rust_cli_kernel_api::provider::{
-    Credential, EndpointQuery, HeaderRequest, HeaderSource, ModelCapabilities, ModelCatalog,
-    ModelDirectory, ModelEndpoint, ModelEndpoints, ModelLimits, TokenLimits, WireProtocol,
+    AccessDenial, Credential, EndpointQuery, HeaderRequest, HeaderSource, ModelCapabilities,
+    ModelCatalog, ModelDirectory, ModelEndpoint, ModelEndpoints, ModelLimits, RejectedCredential,
+    SuppliedAuth, TokenLimits, WireProtocol,
 };
 use rust_cli_net::Egress;
 use rust_cli_net::header;
 use rust_cli_paths::{StoragePath, StoragePaths};
 
-pub use credentials::{CredentialError, CredentialSecret};
+/// 测试替身（内存里的系统凭据库，platform.md §13.8）。
+#[cfg(any(test, feature = "testing"))]
+pub use credentials::testing;
+pub use credentials::{CredentialError, CredentialSecret, SystemKeyStore};
 pub use login::{LoginError, LoginOutcome, PendingLogin, SetupOutcome};
 /// Node 的平台名（定义在 base，F55）；入口经 platform 取用，路径不变。
 pub use rust_cli_base::js::node_platform;
@@ -55,17 +63,20 @@ use crate::auth::AccountAuth;
 use crate::credentials::CredentialStore;
 use crate::local::Settings;
 pub use crate::providers::catalog::ListedModel;
+pub use crate::providers::catalog::OptionMaps;
 use crate::providers::catalog::{Access, Template};
 pub use crate::providers::site::SiteRules;
 use crate::providers::{Plans, Registry};
 use crate::token::ProjectTokens;
 
-/// 账号服务要用的出口、时钟与地址（入口组装）。
+/// 账号服务要用的出口、时钟、地址与系统凭据库（入口组装）。
 #[derive(Clone)]
 pub struct AccountServices {
     pub egress: Arc<Egress>,
     pub clock: Arc<dyn Clock>,
     pub origins: AccountOrigins,
+    /// 凭据密钥所在的系统凭据库（`enc:v2:os`，platform.md §13.8）。
+    pub keys: Arc<dyn SystemKeyStore>,
 }
 
 /// 把模型与档位存成新会话的缺省（`/effort`，docs/specs/rust-cli/tui-manage.md §2.2）：写个人 Provider 配置
@@ -97,7 +108,7 @@ impl Platform {
     /// `paths` 已按入口读到的 `ZCODE_DATA_BASE_DIR`、`ZCODE_BUILTIN_PROVIDER_CONFIG_FILE` 调整过；`secret` 是
     /// 凭据密钥的材料；`services` 给账号服务（项目令牌、登录）用。
     pub fn new(paths: &StoragePaths, secret: &CredentialSecret, services: AccountServices) -> Self {
-        let credentials = CredentialStore::new(paths.credentials(), secret);
+        let credentials = CredentialStore::new(paths.credentials(), secret, services.keys.clone());
         // 项目令牌的缓存由个人订阅查询与请求期共用（F50）：取目录时换到的令牌，第一次请求直接用。
         let tokens = Arc::new(ProjectTokens::new(
             services.egress.clone(),
@@ -135,6 +146,22 @@ impl Platform {
         }
     }
 
+    /// 个人 provider 配置只用内存里的这一份（serve 每一轮由握手给出，docs/specs/rust-cli/multi-tenant.md §6）：
+    /// 不读、不写个人配置文件。
+    #[must_use]
+    pub fn with_personal_config(mut self, config: Vec<u8>) -> Self {
+        self.registry = self.registry.with_inline_personal(config);
+        self
+    }
+
+    /// 注入外部账号层（platform.md §12，App 的 v5 模式）：之后账号 provider 的权益、当前连接与模型白名单以它为准，
+    /// 不读凭据、不查个人订阅与团队；团队不平铺。TUI 与 `-p` 不注入。
+    #[must_use]
+    pub fn with_external_accounts(mut self, accounts: ExternalAccounts) -> Self {
+        self.registry = self.registry.with_external(accounts);
+        self
+    }
+
     /// 注入账号模型每请求鉴权的来源（缺口 G8，app-protocol.md §5.2）：之后账号模型的凭据与请求头都向它要；
     /// API key 的 provider 不变。
     #[must_use]
@@ -162,9 +189,39 @@ impl Platform {
             .clone()
     }
 
+    /// 预读一次凭据（platform.md §13.12）：v2 文件要系统凭据库时现在取密钥（结果进进程内缓存）。macOS 的 TUI 在启动画面之前
+    /// 调用，让钥匙串的系统弹框出在终端里的提示之后。读的结果不在这里用：读不到、文件损坏时，之后真正读的地方照常报错。
+    pub async fn preload_credentials(&self) {
+        if let Err(error) = self.credentials.read().await {
+            tracing::debug!(%error, "the credentials were not readable at startup");
+        }
+    }
+
     /// 凭据文件 `credentials.json` 的位置。
     pub fn credentials_file(&self) -> &StoragePath {
         self.credentials.file()
+    }
+
+    /// 远程 MCP 服务器的 OAuth（docs/specs/rust-cli/ext.md §3.12）：令牌与账号凭据在同一个文件里、同一份密钥。
+    pub fn mcp_oauth(&self) -> mcp_oauth::McpOAuthClient {
+        mcp_oauth::McpOAuthClient::new(
+            self.credentials.clone(),
+            self.services.egress.clone(),
+            self.services.clock.clone(),
+        )
+    }
+
+    /// 同 [`Self::mcp_oauth`]，凭据库是委托模式（platform.md §13.13）：同一个文件，每个值经 `cipher` 加解密（接 App 的入口：
+    /// 系统凭据库由 Main 独占，ext.md §3.12.9）。
+    pub fn mcp_oauth_delegated(
+        &self,
+        cipher: Arc<dyn rust_cli_kernel_api::credential_cipher::CredentialCipher>,
+    ) -> mcp_oauth::McpOAuthClient {
+        mcp_oauth::McpOAuthClient::new(
+            CredentialStore::delegated(self.credentials.file().clone(), cipher),
+            self.services.egress.clone(),
+            self.services.clock.clone(),
+        )
     }
 
     pub fn settings(&self) -> &Settings {
@@ -181,7 +238,7 @@ impl Platform {
     /// （能力是缺省值）。
     pub async fn site_rules(&self) -> SiteRules {
         match self.registry.builtin_config().await {
-            Ok(builtin) => SiteRules::new(&builtin),
+            Ok(builtin) => SiteRules::new(&builtin).with_max_output_tokens(self.max_output_tokens),
             Err(_) => SiteRules::default(),
         }
     }
@@ -197,29 +254,65 @@ impl Platform {
         self.registry.current().await.snapshot.default.clone()
     }
 
-    /// 这次请求的凭据与附加的请求头：账号模型有注入的来源时向它要（G8），否则自己算（没有附加的请求头）。
+    /// 这次请求的凭据、附加的请求头与凭据的绑定：账号模型有注入的来源时向它要（G8；被拒的凭据带上它的绑定，
+    /// §5.3；这一轮执行覆盖的凭据引用原样带上，§12.2），否则自己算（没有附加的请求头与绑定）。
     async fn request_auth(
         &self,
         template: &Template,
         selection: &ModelSelection,
-        rejected: Option<&RedactedString>,
-        session: Option<&rust_cli_kernel_api::ids::SessionId>,
-    ) -> Result<(Option<RedactedString>, Vec<(String, RedactedString)>), ModelError> {
+        rejected: Option<(&RedactedString, Option<&String>)>,
+        sessions: (
+            Option<&rust_cli_kernel_api::ids::SessionId>,
+            Option<&rust_cli_kernel_api::ids::SessionId>,
+        ),
+        (denied, execution): (Option<&AccessDenial>, Option<&str>),
+    ) -> Result<SuppliedAuth, ModelError> {
+        let (session, root) = sessions;
+        // 闲时、高速卡的凭据只在这一轮（platform.md §12.2）：向来源要套餐的凭据会拿到普通套餐的令牌、发到别的端点。没有这一轮的凭据引用时
+        // 照 Node 的 `ModelRequestAuthMissing` 报稳定的鉴权失败，不问来源；有引用时带着它问来源（来源按它现取）。
+        if let Access::Account { mode, .. } = &template.access
+            && account::PER_TURN_MODES.contains(&mode.as_str())
+            && execution.is_none()
+        {
+            return Err(ModelError::Authentication {
+                message: format!(
+                    "{}: {}/{} needs the credentials of this turn, which the request does not carry",
+                    account::MODEL_REQUEST_AUTH_MISSING,
+                    selection.provider,
+                    selection.model
+                ),
+            });
+        }
         if let (Access::Account { account_type, mode }, Some(source)) =
             (&template.access, &self.header_source)
         {
-            let supplied = source
+            return source
                 .request_auth(HeaderRequest {
                     selection: selection.clone(),
                     account_type: account_type.clone(),
                     mode: mode.clone(),
                     session: session.cloned(),
-                    rejected_fingerprint: rejected.map(|key| token::fingerprint(key.expose())),
+                    root: root.cloned(),
+                    rejected: rejected.map(|(key, binding)| RejectedCredential {
+                        fingerprint: token::fingerprint(key.expose()),
+                        binding: binding.cloned(),
+                    }),
+                    denied: denied.cloned(),
+                    execution: execution.map(str::to_owned),
                 })
-                .await?;
-            return Ok((supplied.api_key, supplied.headers));
+                .await;
         }
-        Ok((Some(self.credential(template, rejected).await?), Vec::new()))
+        // 拒绝访问之后（§5.3）：自己算的凭据换不出别的，只有注入的来源能判定；调用方交出原来的拒绝
+        if denied.is_some() {
+            return Err(no_source_for_denial());
+        }
+        let key = self
+            .credential(template, rejected.map(|(key, _)| key))
+            .await?;
+        Ok(SuppliedAuth {
+            api_key: Some(key),
+            ..SuppliedAuth::default()
+        })
     }
 
     async fn credential(
@@ -275,7 +368,14 @@ impl ModelEndpoints for Platform {
             rejected,
             output_limit,
             session,
+            root,
+            denied,
+            execution,
         } = query;
+        // 拒绝访问之后再问（§5.3）：没有注入的来源时不读配置、不做 IO，直接失败（TUI、`-p` 的请求因此与以前相同）
+        if denied.is_some() && self.header_source.is_none() {
+            return Err(no_source_for_denial());
+        }
         let current = self.registry.current().await;
         let Some(template) = current.snapshot.find(selection) else {
             // 这个团队项目已过期 / 未分配：照 App 的文案提示（platform.md §9.2）。
@@ -294,18 +394,27 @@ impl ModelEndpoints for Platform {
                 ),
             });
         };
-        let max_output = [self.max_output_tokens, output_limit]
-            .into_iter()
-            .flatten()
-            .min();
+        let max_output = providers::catalog::output_cap(self.max_output_tokens, output_limit);
         let body_patches = template.patches(selection.reasoning.as_deref(), max_output)?;
-        let previous = match rejected.map(|endpoint| &endpoint.credential) {
-            Some(Credential::ApiKey(previous)) => Some(previous),
-            Some(Credential::None) | None => None,
-        };
-        let (key, supplied) = self
-            .request_auth(template, selection, previous, session)
+        let previous = rejected.and_then(|endpoint| match &endpoint.credential {
+            Credential::ApiKey(previous) => Some((previous, endpoint.binding.as_ref())),
+            Credential::None => None,
+        });
+        let SuppliedAuth {
+            api_key: key,
+            headers: supplied,
+            binding,
+            single_use,
+        } = self
+            .request_auth(
+                template,
+                selection,
+                previous,
+                (session, root),
+                (denied, execution),
+            )
             .await?;
+        let previous = previous.map(|(key, _)| key);
         // 被拒的凭据重新读到的还是同一个（手工 key 不会自己变）：不再重试，直接报鉴权失败。
         if let (Some(previous), Some(key)) = (previous, &key)
             && previous.expose() == key.expose()
@@ -349,6 +458,9 @@ impl ModelEndpoints for Platform {
             body_patches,
             capabilities: template.capabilities,
             renewable: matches!(template.access, Access::Account { .. }),
+            binding,
+            single_use,
+            access: template.endpoint_access.clone(),
         })
     }
 
@@ -360,9 +472,25 @@ impl ModelEndpoints for Platform {
             .find(selection)
             .map(|template| template.capabilities)
     }
+
+    /// 模板的档位（同一个查找；MODEL-OPTIONS 的 MO-2，model-options.md §12.2）：子代理对档与旁路请求取第一档用它。
+    async fn reasoning_levels(&self, selection: &ModelSelection) -> Option<Vec<String>> {
+        let current = self.registry.current().await;
+        current
+            .snapshot
+            .find(selection)
+            .map(|template| template.options.levels.clone())
+    }
 }
 
 /// 去掉 `authorization` 与 `x-api-key`（名字不分大小写，Node `MODEL_AUTH_HEADER_NAMES`）。
+/// 拒绝访问之后没有能问的来源（§5.3）：model 的 transport 不把这句交给用户，交出的是原来的拒绝。
+fn no_source_for_denial() -> ModelError {
+    ModelError::Authentication {
+        message: "no credential source can answer an access denial".to_owned(),
+    }
+}
+
 fn without_auth_headers(headers: &mut Vec<(String, RedactedString)>) {
     headers.retain(|(name, _)| {
         !name.eq_ignore_ascii_case(header::AUTHORIZATION)

@@ -113,7 +113,10 @@ async fn an_interrupt_during_the_prompt_hook_keeps_the_input_and_marks_it() {
     let mut events = built.session.subscribe(Some(0));
     built.session.send(submit("c1", "first")).await;
     entered.notified().await;
-    built.session.send(envelope("c2", Command::Interrupt)).await;
+    built
+        .session
+        .send(envelope("c2", Command::Interrupt { target: None }))
+        .await;
     let seen = until(&mut events, finished).await;
     assert!(
         matches!(

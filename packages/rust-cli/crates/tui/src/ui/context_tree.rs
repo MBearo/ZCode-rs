@@ -6,6 +6,8 @@ use std::collections::BTreeSet;
 use rust_cli_kernel_api::context_usage::{CategoryKind, ContextUsage};
 use rust_cli_tui_kit::app::widgets::stats;
 
+use super::i18n::Lang;
+
 /// 一行的路径：顶层是组的键（`messages`、`tools`…），下面是名字（规则文件是内核给的完整路径）。
 pub type Path = Vec<String>;
 
@@ -60,6 +62,15 @@ impl Node {
         }
     }
 
+    /// 名字固定的一行（类别、组）：路径里这一段是英文的名字（刷新与换语言后对得上），显示的按界面语言
+    /// （tui-kit.md §4.5「语言」）。
+    fn fixed(l: Lang, name: &str, note: impl Into<String>, tokens: u64) -> Self {
+        Self {
+            name: shown_name(l, name).to_owned(),
+            ..Self::leaf(name, note, tokens)
+        }
+    }
+
     fn with(mut self, kids: Vec<Node>) -> Self {
         self.kids = sorted(kids);
         self
@@ -72,12 +83,60 @@ fn sorted(mut kids: Vec<Node>) -> Vec<Node> {
     kids
 }
 
-/// `n 个东西`：1 时单数。
-fn many(n: usize, unit: &str) -> String {
-    if n == 1 {
-        format!("1 {unit}")
-    } else {
-        format!("{n} {unit}s")
+/// `n 个东西`：1 时单数；中文是量词与名词（[`zh_unit`]）。
+fn many(l: Lang, n: usize, unit: &str) -> String {
+    match l {
+        Lang::Zh => format!("{n} {}", zh_unit(unit)),
+        Lang::En if n == 1 => format!("1 {unit}"),
+        Lang::En => format!("{n} {unit}s"),
+    }
+}
+
+fn zh_unit(unit: &str) -> &'static str {
+    match unit {
+        "call" => "次调用",
+        "kind" => "类",
+        "tool" => "个工具",
+        "agent" => "个代理",
+        "server" => "个服务器",
+        "section" => "段",
+        "file" => "个文件",
+        "skill" => "个技能",
+        _ => "个",
+    }
+}
+
+/// 名字固定的行的中文（组、类别、内核给的消息种类）；别的名字（工具、文件、技能）不译。
+fn shown_name(l: Lang, name: &str) -> &str {
+    if l == Lang::En {
+        return name;
+    }
+    match name {
+        "System" => "系统",
+        "Tools" => "工具",
+        "Skills" => "技能",
+        "Messages" => "消息",
+        "System prompt" => "系统提示词",
+        "Memory files" => "规则文件",
+        "System tools" => "系统工具",
+        "Custom agents" => "自定义代理",
+        "Server instructions" => "服务器说明",
+        "Your messages" => "你的消息",
+        "Replies" => "回答",
+        "Thinking" => "思考",
+        "Tool calls" => "工具调用",
+        "Tool results" => "工具结果",
+        "Attachments" => "附件",
+        "Summary" => "摘要",
+        other => other,
+    }
+}
+
+/// `3 more on demand` 与它的 `not loaded`。
+fn on_demand(l: Lang, n: usize) -> (String, &'static str) {
+    match l {
+        Lang::En => (format!("{n} more on demand"), "not loaded"),
+        Lang::Zh => (format!("另有 {n} 个按需加载"), "未加载"),
     }
 }
 
@@ -114,51 +173,53 @@ pub fn breakdown(usage: &ContextUsage) -> Vec<(String, u64)> {
         .collect()
 }
 
-/// 组的键 → 页上的名字。
-pub fn group_name(key: &str) -> &'static str {
-    match key {
+/// 组的键 → 页上的名字（按界面语言）。
+pub fn group_name(l: Lang, key: &str) -> &'static str {
+    let en = match key {
         "system" => "System",
         "tools" => "Tools",
         "MCP" => "MCP",
         "skills" => "Skills",
         _ => "Messages",
-    }
+    };
+    shown_name(l, en)
 }
 
-fn messages(usage: &ContextUsage) -> Node {
+fn messages(l: Lang, usage: &ContextUsage) -> Node {
     let calls: u64 = usage.tool_results.iter().map(|t| t.calls).sum();
     let kids = usage
         .messages
         .iter()
         .map(|m| {
             if m.kind == "Tool results" && !usage.tool_results.is_empty() {
-                Node::leaf(&m.kind, many(calls as usize, "call"), m.tokens).with(
+                Node::fixed(l, &m.kind, many(l, calls as usize, "call"), m.tokens).with(
                     usage
                         .tool_results
                         .iter()
-                        .map(|t| Node::leaf(&t.tool, many(t.calls as usize, "call"), t.tokens))
+                        .map(|t| Node::leaf(&t.tool, many(l, t.calls as usize, "call"), t.tokens))
                         .collect(),
                 )
             } else {
-                Node::leaf(&m.kind, "", m.tokens)
+                Node::fixed(l, &m.kind, "", m.tokens)
             }
         })
         .collect::<Vec<_>>();
     let note = if kids.is_empty() {
         String::new()
     } else {
-        many(kids.len(), "kind")
+        many(l, kids.len(), "kind")
     };
-    Node::leaf("Messages", note, 0).with(kids)
+    Node::fixed(l, "Messages", note, 0).with(kids)
 }
 
-fn tools(usage: &ContextUsage) -> Node {
-    let mut system = Node::leaf(
+fn tools(l: Lang, usage: &ContextUsage) -> Node {
+    let mut system = Node::fixed(
+        l,
         "System tools",
         if usage.system_tools.is_empty() {
             String::new()
         } else {
-            many(usage.system_tools.len(), "tool")
+            many(l, usage.system_tools.len(), "tool")
         },
         category(usage, "System tools"),
     );
@@ -168,18 +229,20 @@ fn tools(usage: &ContextUsage) -> Node {
         .map(|t| Node::leaf(&t.name, "", t.tokens))
         .collect();
     if !listed.is_empty() && !usage.deferred_tools.is_empty() {
+        let (name, note) = on_demand(l, usage.deferred_tools.len());
         let mut more = Node::leaf(
-            format!("{} more on demand", usage.deferred_tools.len()),
-            "not loaded",
+            name,
+            note,
             usage.deferred_tools.iter().map(|t| t.tokens).sum(),
         );
         more.quiet = true;
         listed.push(more);
     }
     system = system.with(listed);
-    let agents = Node::leaf(
+    let agents = Node::fixed(
+        l,
         "Custom agents",
-        many(usage.agents.len(), "agent"),
+        many(l, usage.agents.len(), "agent"),
         category(usage, "Custom agents"),
     )
     .with(
@@ -191,19 +254,19 @@ fn tools(usage: &ContextUsage) -> Node {
     );
     let mut note = Vec::new();
     if !usage.system_tools.is_empty() {
-        note.push(many(usage.system_tools.len(), "tool"));
+        note.push(many(l, usage.system_tools.len(), "tool"));
     }
     if !usage.agents.is_empty() {
-        note.push(many(usage.agents.len(), "agent"));
+        note.push(many(l, usage.agents.len(), "agent"));
     }
     let kids = [system, agents]
         .into_iter()
         .filter(|n| n.tokens > 0)
         .collect();
-    Node::leaf("Tools", note.join(" · "), 0).with(kids)
+    Node::fixed(l, "Tools", note.join(" · "), 0).with(kids)
 }
 
-fn mcp(usage: &ContextUsage) -> Node {
+fn mcp(l: Lang, usage: &ContextUsage) -> Node {
     // 已加载的工具按服务器分，服务器按第一次出现的次序。
     let mut servers: Vec<(String, Vec<Node>)> = Vec::new();
     for tool in usage.mcp_tools.iter().filter(|t| !t.deferred) {
@@ -222,29 +285,26 @@ fn mcp(usage: &ContextUsage) -> Node {
         .into_iter()
         .map(|(server, tools)| {
             let tokens = tools.iter().map(|t| t.tokens).sum();
-            Node::leaf(server, many(tools.len(), "tool"), tokens).with(tools)
+            Node::leaf(server, many(l, tools.len(), "tool"), tokens).with(tools)
         })
         .collect();
     let deferred: Vec<_> = usage.mcp_tools.iter().filter(|t| t.deferred).collect();
     if !deferred.is_empty() {
-        let mut more = Node::leaf(
-            format!("{} more on demand", deferred.len()),
-            "not loaded",
-            category(usage, "MCP tools (deferred)"),
-        );
+        let (name, note) = on_demand(l, deferred.len());
+        let mut more = Node::leaf(name, note, category(usage, "MCP tools (deferred)"));
         more.quiet = true;
         kids.push(more);
     }
     let instructions = category(usage, "MCP server instructions");
     if instructions > 0 {
-        kids.push(Node::leaf("Server instructions", "", instructions));
+        kids.push(Node::fixed(l, "Server instructions", "", instructions));
     }
     let mut node = Node::leaf(
         "MCP",
         if count == 0 {
             String::new()
         } else {
-            many(count, "server")
+            many(l, count, "server")
         },
         0,
     )
@@ -253,13 +313,14 @@ fn mcp(usage: &ContextUsage) -> Node {
     node
 }
 
-fn system(usage: &ContextUsage, places: &Places<'_>) -> Node {
-    let prompt = Node::leaf(
+fn system(l: Lang, usage: &ContextUsage, places: &Places<'_>) -> Node {
+    let prompt = Node::fixed(
+        l,
         "System prompt",
         if usage.prompt_sections.is_empty() {
             String::new()
         } else {
-            many(usage.prompt_sections.len(), "section")
+            many(l, usage.prompt_sections.len(), "section")
         },
         category(usage, "System prompt"),
     )
@@ -270,9 +331,10 @@ fn system(usage: &ContextUsage, places: &Places<'_>) -> Node {
             .map(|s| Node::leaf(&s.name, "", s.tokens))
             .collect(),
     );
-    let mut memory = Node::leaf(
+    let mut memory = Node::fixed(
+        l,
         "Memory files",
-        many(usage.memory_files.len(), "file"),
+        many(l, usage.memory_files.len(), "file"),
         category(usage, "Memory files"),
     )
     .with(
@@ -287,20 +349,24 @@ fn system(usage: &ContextUsage, places: &Places<'_>) -> Node {
             .collect(),
     );
     memory.pointer = Some("/memory");
+    let prompt_word = l.pick("prompt", "提示词");
     let note = if usage.memory_files.is_empty() {
-        "prompt".to_owned()
+        prompt_word.to_owned()
     } else {
-        format!("prompt · {}", many(usage.memory_files.len(), "file"))
+        format!(
+            "{prompt_word} · {}",
+            many(l, usage.memory_files.len(), "file")
+        )
     };
     let kids = [prompt, memory]
         .into_iter()
         .filter(|n| n.tokens > 0)
         .collect();
-    Node::leaf("System", note, 0).with(kids)
+    Node::fixed(l, "System", note, 0).with(kids)
 }
 
-fn skills(usage: &ContextUsage) -> Node {
-    let mut node = Node::leaf("Skills", many(usage.skills.len(), "skill"), 0).with(
+fn skills(l: Lang, usage: &ContextUsage) -> Node {
+    let mut node = Node::fixed(l, "Skills", many(l, usage.skills.len(), "skill"), 0).with(
         usage
             .skills
             .iter()
@@ -319,20 +385,20 @@ fn skills(usage: &ContextUsage) -> Node {
 }
 
 /// 大纲的顶层：卡的五个组，次序与档同卡的图例（kit `stats::groups`）；为 0 的组不列。
-pub fn outline(usage: &ContextUsage, places: &Places<'_>) -> Vec<Node> {
+pub fn outline(l: Lang, usage: &ContextUsage, places: &Places<'_>) -> Vec<Node> {
     stats::groups(&breakdown(usage))
         .into_iter()
         .enumerate()
         .map(|(rank, (key, tokens))| {
             let mut node = match key {
-                "system" => system(usage, places),
-                "tools" => tools(usage),
-                "MCP" => mcp(usage),
-                "skills" => skills(usage),
-                _ => messages(usage),
+                "system" => system(l, usage, places),
+                "tools" => tools(l, usage),
+                "MCP" => mcp(l, usage),
+                "skills" => skills(l, usage),
+                _ => messages(l, usage),
             };
             node.key = key.to_owned();
-            node.name = group_name(key).to_owned();
+            node.name = group_name(l, key).to_owned();
             node.tokens = tokens;
             node.rank = Some(rank);
             node

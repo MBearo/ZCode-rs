@@ -43,11 +43,19 @@ fn turn(n: &str) -> Vec<KernelEvent> {
         KernelEvent::TurnStarted {
             turn: TurnId::new(n),
             command: None,
+            origin: rust_cli_kernel_api::session_api::TurnOrigin::Input,
+            started_at: 0,
+            works: Vec::new(),
         },
         KernelEvent::TurnFinished {
             turn: TurnId::new(n),
             outcome: TurnOutcome::Success,
             usage: None,
+            time: rust_cli_kernel_api::session_api::TurnTime {
+                ended_at: 0,
+                active_ms: 0,
+            },
+            files: Vec::new(),
         },
     ]
 }

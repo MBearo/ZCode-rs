@@ -12,9 +12,7 @@ use std::sync::Arc;
 
 use rust_cli_base::clock::SystemClock;
 use rust_cli_kernel_api::env::{EnvPath, WorkspaceRef};
-use rust_cli_kernel_api::ids::{
-    EnvironmentId, MessageId, OwnerEpoch, SessionId, ToolUseId, TraceId,
-};
+use rust_cli_kernel_api::ids::{EnvironmentId, MessageId, SessionId, ToolUseId, TraceId};
 use rust_cli_kernel_api::message::{
     AssistantMessage, AttachmentMessage, CompactBoundary, CompactTrigger, ContentBlock, Message,
     PreservedSegment, StopReason, SystemMessage, ToolResultContent, Usage, UserMessage, UserOrigin,
@@ -176,7 +174,6 @@ pub enum Keep {
 
 fn batch(facts: Vec<Fact>) -> FactBatch {
     FactBatch {
-        owner_epoch: OwnerEpoch::LOCAL,
         command: None,
         facts,
         turn: None,
@@ -194,18 +191,21 @@ fn appended(messages: Vec<Message>) -> Vec<Fact> {
 pub async fn seed(store: &NodeStore, root: &Path, turns: usize, after: &[(usize, Keep)]) -> usize {
     let session = SessionId::new(SESSION);
     store
-        .create(SessionMeta {
-            id: session.clone(),
-            kind: SessionKind::Interactive,
-            parent: None,
-            workspace: WorkspaceRef {
-                environment: EnvironmentId::new(rust_cli_node_store::LOCAL_ENVIRONMENT),
-                root: EnvPath::new(root.to_str().unwrap()),
+        .create(
+            SessionMeta {
+                id: session.clone(),
+                kind: SessionKind::Interactive,
+                parent: None,
+                workspace: WorkspaceRef {
+                    environment: EnvironmentId::new(rust_cli_node_store::LOCAL_ENVIRONMENT),
+                    root: EnvPath::new(root.to_str().unwrap()),
+                },
+                title: "Compacted work".to_owned(),
+                trace: TraceId::new(SESSION),
+                created_at_ms: 1_000_000,
             },
-            title: "Compacted work".to_owned(),
-            trace: TraceId::new(SESSION),
-            created_at_ms: 1_000_000,
-        })
+            rust_cli_kernel_api::testing::no_facts(),
+        )
         .await
         .unwrap();
     let setup = vec![
@@ -308,6 +308,7 @@ pub async fn kernel(home: &Path, root: &Path) -> rust_cli_runtime::LocalKernel {
         search_tools: false,
         task_tools: None,
         limits: Default::default(),
+        additional_directories: Vec::new(),
     };
     rust_cli_runtime::LocalKernel::new(ports, defaults)
 }

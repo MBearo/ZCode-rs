@@ -29,6 +29,7 @@ use rust_cli_env_local::LocalEnvironment;
 use rust_cli_kernel_api::env::{EnvPath, WorkspaceRef};
 use rust_cli_kernel_api::ids::{CommandId, EnvironmentId, SessionId};
 use rust_cli_kernel_api::message::{ContentBlock, Message, SystemMessage};
+use rust_cli_kernel_api::model::ModelError;
 use rust_cli_kernel_api::model::{CONTENT_BLOCKED, ModelPort, ModelSelection};
 use rust_cli_kernel_api::permission::PermissionMode;
 use rust_cli_kernel_api::provider::{ModelEndpoints, ModelLimits};
@@ -139,9 +140,11 @@ impl Sandbox {
                 client_version: "0.0.0-test".to_owned(),
                 usage_quota_url: None,
             },
+            keys: std::sync::Arc::new(rust_cli_platform::testing::MemoryKeyStore::default()),
         };
         let secret = CredentialSecret {
             explicit: Some(RedactedString::new("test-secret")),
+            explicit_file: None,
             platform: rust_cli_platform::node_platform().to_owned(),
             home: self.home.to_string_lossy().into_owned(),
             username: "dev".to_owned(),
@@ -182,6 +185,7 @@ impl Sandbox {
             search_tools: false,
             task_tools: None,
             limits: Default::default(),
+            additional_directories: Vec::new(),
         };
         let limits: Arc<dyn ModelLimits> = platform;
         let compact = CompactConfig {
@@ -204,6 +208,9 @@ impl Sandbox {
                 selection: selection(),
                 mode: PermissionMode::BypassPermissions,
                 plan: false,
+                persistence: rust_cli_kernel_api::session_api::Persistence::Immediate,
+                additional_directories: Vec::new(),
+                preferences: Default::default(),
             })
             .await
             .unwrap();
@@ -214,8 +221,9 @@ impl Sandbox {
                 id: CommandId::new("cmd_errors"),
                 command: Command::Submit {
                     text: "read a.txt".to_owned(),
-                    attachments: Vec::new(),
+                    extras: Default::default(),
                     delivery: Delivery::Queue,
+                    target: None,
                 },
             })
             .await;
@@ -344,7 +352,11 @@ async fn a_zhipu_quota_code_ends_the_turn_at_once() {
     assert_eq!(
         outcome,
         TurnOutcome::Failed {
-            message: "API Error: Credit balance or quota exhausted · 已达到套餐用量上限".to_owned()
+            message: "API Error: Credit balance or quota exhausted · 已达到套餐用量上限".to_owned(),
+            // 带上中性的模型错误（session-lifecycle.md §10.9）：前端按类别出额度横幅，不解析文字。
+            cause: Some(ModelError::QuotaExhausted {
+                message: "已达到套餐用量上限".to_owned()
+            }),
         }
     );
     let requests = fixture.main_requests();
@@ -380,7 +392,8 @@ async fn zhipu_sensitive_keeps_the_text_and_fails_with_the_reason() {
     assert_eq!(
         outcome,
         TurnOutcome::Failed {
-            message: CONTENT_BLOCKED.to_owned()
+            message: CONTENT_BLOCKED.to_owned(),
+            cause: None,
         }
     );
     assert_eq!(fixture.main_requests().len(), 1);
@@ -423,7 +436,10 @@ async fn openai_quota_and_content_filter() {
         TurnOutcome::Failed {
             message:
                 "API Error: Credit balance or quota exhausted · You exceeded your current quota"
-                    .to_owned()
+                    .to_owned(),
+            cause: Some(ModelError::QuotaExhausted {
+                message: "You exceeded your current quota".to_owned()
+            }),
         }
     );
     assert_eq!(fixture.main_requests().len(), 1);
@@ -436,7 +452,8 @@ async fn openai_quota_and_content_filter() {
     assert_eq!(
         outcome,
         TurnOutcome::Failed {
-            message: CONTENT_BLOCKED.to_owned()
+            message: CONTENT_BLOCKED.to_owned(),
+            cause: None,
         }
     );
     assert_eq!(fixture.main_requests().len(), 1);
@@ -477,5 +494,44 @@ fn print_mode_reads_the_assumed_base_url() {
         stdout.contains("API Error: Credit balance or quota exhausted · 已达到套餐用量上限"),
         "{stdout}"
     );
+    assert_eq!(fixture.main_requests().len(), 1);
+}
+
+/// 真实进程：`ZCODE_MODEL_RETRY_MAX_RETRIES=0`（Node 的变量，provider-errors.md §4）时 500 不重试，只发一次请求，退出码 1。
+/// 以前 rust 不读它，回放的单次 500 被重试十次（19-accept.md 的 R-RETRY-ENV）。
+#[test]
+fn print_mode_reads_the_retry_cap() {
+    let sandbox = Sandbox::new();
+    let fixture = sse::serve_with(vec![
+        sse::Reply::Status {
+            status: 500,
+            body: json!({"type": "error", "error": {"type": "api_error", "message": "boom"}})
+                .to_string(),
+        },
+        sse::Reply::Status {
+            status: 500,
+            body: json!({"type": "error", "error": {"type": "api_error", "message": "boom"}})
+                .to_string(),
+        },
+    ]);
+    let mut command = rust_cli_proc::std_command(env!("CARGO_BIN_EXE_zcode-rs"));
+    command
+        .args(["-p", "hi"])
+        .current_dir(&sandbox.work)
+        .env_clear()
+        .keep_system()
+        .env("HOME", &sandbox.home)
+        .env("USERPROFILE", &sandbox.home)
+        .env("PATH", "/usr/bin:/bin")
+        .env("ZCODE_DATA_BASE_DIR", &sandbox.home)
+        .env("ZCODE_MODEL_BASE_URL", &fixture.url)
+        .env("ZCODE_API_KEY", "test-key")
+        .env("ZCODE_MODEL", GLM_5)
+        .env("ZCODE_MODEL_RETRY_MAX_RETRIES", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = command.output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert_eq!(fixture.main_requests().len(), 1);
 }

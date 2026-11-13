@@ -45,6 +45,7 @@ use rust_cli_kernel_api::clock::{Clock, Ids};
 use rust_cli_kernel_api::env::EnvFacts;
 use rust_cli_kernel_api::env_files::PathStyle;
 use rust_cli_kernel_api::env_registry::EnvironmentRegistry;
+use rust_cli_kernel_api::frontend_prompt::{self, FrontendPrompt};
 use rust_cli_kernel_api::ids::MessageId;
 use rust_cli_kernel_api::listing::{ListingEntry, ListingSource, Listings};
 use rust_cli_kernel_api::machine::Git;
@@ -59,12 +60,12 @@ use rust_cli_prompts::{models, reminder};
 use serde_json::Value;
 
 pub use analysis::{Analysis, MemoryFile, PromptSection};
-pub use config::{Attribution, ContextConfig, OutputStyle, Surface};
+pub use config::{Attribution, ContextConfig, Surface};
 
 use crate::instructions::{Lookup, Memo};
-use crate::render::since_boundary;
+use crate::render::{attachments, since_boundary};
 use crate::rules::{RuleFile, Scope};
-use crate::system::{AGENT_TOOL, BASH_TOOL, PromptFacts, SKILL_TOOL, system_blocks};
+use crate::system::{AGENT_TOOL, BASH_TOOL, PromptFacts, SKILL_TOOL, StaticFacts, system_blocks};
 
 /// 组装上下文需要的端口。上下文都在本机：会话的工作区、规则文件、自动记忆与 git 状态都经本机的端口读
 /// （runtime 从注册表的本机取，remote-exec.md §3、§15.8.1）。
@@ -107,6 +108,8 @@ pub struct PromptAssembler {
     tasks: Late<Arc<dyn TaskReader>>,
     /// 连上的远端机器（R3，remote-exec.md §20.5.3）：机器清单提醒读它的快照；没有时不提醒。
     machines: Option<Arc<dyn EnvironmentRegistry>>,
+    /// 前端层（context.md §15.5）：前端上下文段与 `@` 插件的引用的内容；没有时（测试、嵌入）这两个槽位不发。
+    frontend_prompt: Option<Arc<dyn FrontendPrompt>>,
 }
 
 /// 当步 attachment 属于哪个循环（docs/specs/rust-cli/agents.md §4.3）。
@@ -158,7 +161,15 @@ impl PromptAssembler {
             changed: None,
             tasks: Late::new(),
             machines: None,
+            frontend_prompt: None,
         }
+    }
+
+    /// 接上前端层（context.md §15.5）：入口为每套内核装的那一份。
+    #[must_use]
+    pub fn with_frontend_prompt(mut self, frontend_prompt: Arc<dyn FrontendPrompt>) -> Self {
+        self.frontend_prompt = Some(frontend_prompt);
+        self
     }
 
     /// 接上执行环境的注册表：连上、断开远端机器时发机器清单提醒（remote-exec.md §20.5.3）。
@@ -182,6 +193,28 @@ impl PromptAssembler {
         self
     }
 
+    /// 这一步组装 system 的事实：发请求（`build`）与 `/context`（`analysis`）共用这一个构造（context.md §15.10，F8：以前两处
+    /// 逐字段相同，加一种输入要改两处）。
+    fn prompt_facts<'a>(
+        &'a self,
+        request: &'a ContextRequest,
+        listings: &Listings,
+    ) -> PromptFacts<'a> {
+        // system 的输入来自会话钉住的那一份（context.md §15.3）：续写沿用第一次的，压缩之后才换。
+        let pin = &request.prompt.system;
+        PromptFacts {
+            statics: StaticFacts {
+                system_turns: crate::system::facts_system_turns(request),
+            },
+            shell_escape: pin.shell_escape,
+            tool_names: &request.tool_names,
+            has_skills: !listings.skills.is_empty(),
+            memory_dir: self.memory_dir(request),
+            custom: pin.custom.as_deref(),
+            append: pin.append.as_deref(),
+        }
+    }
+
     fn scope<'a>(&'a self, request: &'a ContextRequest, facts: &EnvFacts) -> Scope<'a> {
         Scope {
             files: self.ports.files.as_ref(),
@@ -192,11 +225,20 @@ impl PromptAssembler {
         }
     }
 
+    /// 这一步的自动记忆目录：内核有记忆目录、会话没有关掉自动记忆时才有（app-prefs.md §4.3）。记忆段、MEMORY.md 与 `/context`
+    /// 的明细都按它。
+    fn memory_dir(&self, request: &ContextRequest) -> Option<&str> {
+        self.config
+            .memory_dir
+            .as_deref()
+            .filter(|_| request.preferences.auto_memory)
+    }
+
     /// 读一次规则文件（启动时的层级加自动记忆），不经缓存。
     async fn load_rule_files(&self, request: &ContextRequest, facts: &EnvFacts) -> Vec<RuleFile> {
         let scope = self.scope(request, facts);
         let mut loaded = scope.startup(&facts.platform).await;
-        if let Some(dir) = &self.config.memory_dir
+        if let Some(dir) = self.memory_dir(request)
             && let Some(memory) = scope.auto_memory(dir).await
         {
             loaded.push(memory);
@@ -228,6 +270,44 @@ impl PromptAssembler {
             text: reminder::wrap(&text),
             data,
         }
+    }
+
+    /// `plugin_reference` 提醒（context.md §15.11）：前端层从输入里解析出引用的插件，内核查它们这一刻的能力（同 skill 提及，
+    /// 插件目录答不出时当作没有），前端层写成提醒。没有引用时不查插件目录。
+    async fn plugin_reference(
+        &self,
+        request: &ContextRequest,
+        typed: &str,
+    ) -> Option<AttachmentMessage> {
+        let prompt = self.frontend_prompt.as_ref()?;
+        let ids = prompt.plugin_references(typed);
+        if ids.is_empty() {
+            return None;
+        }
+        let found = self
+            .ports
+            .listings
+            .plugin_references(request, &ids)
+            .await
+            .unwrap_or_default();
+        prompt
+            .plugin_reference(found)
+            .map(|found| self.attachment(frontend_prompt::PLUGIN_REFERENCE_SOURCE, found))
+    }
+
+    /// 这一步的前端上下文（context.md §15.6）：前端层按 `history`（最近一次压缩边界之后）里最后宣布的那一条算增量。
+    fn frontend_context(
+        &self,
+        request: &ContextRequest,
+        history: &[Message],
+    ) -> Option<AttachmentMessage> {
+        let announced = attachments(history, frontend_prompt::CONTEXT_SOURCE)
+            .last()
+            .map(|attachment| &attachment.data);
+        self.frontend_prompt
+            .as_ref()?
+            .context(&request.workspace, &request.session, announced)
+            .map(|found| self.attachment(frontend_prompt::CONTEXT_SOURCE, found))
     }
 
     /// 执行环境的事实（规则文件与会话上下文按项目根）。暂时给不出（例如还没实现、远端断开）时为 None：
@@ -289,10 +369,10 @@ impl PromptAssembler {
         let input = (thread == Thread::Main)
             .then(|| input_reminders::turn_input(history))
             .flatten();
-        // 输入中间的 skill 提及（工作线 F82）：TUI 里键入的输入、有 Skill 工具时，排在最前面（提及那一组在
-        // `environment` 之前，context.md §4.4）。
+        // 输入中间的 skill 提及（工作线 F82）：前端说输入是人类键入的（TUI、App，context.md §15.5）、有 Skill 工具时，排在
+        // 最前面（提及那一组在 `environment` 之前，context.md §4.4）。
         if let Some(typed) = input.as_ref().and_then(input_reminders::typed)
-            && self.config.surface == Surface::Interactive
+            && request.prompt.live.traits.typed_mentions
             && has_tool(SKILL_TOOL)
         {
             let names = self
@@ -306,14 +386,22 @@ impl PromptAssembler {
                 out.push(self.attachment(input_reminders::SKILL_MENTION, found));
             }
         }
+        // `@` 插件的引用（context.md §15.11）：前端层从人类键入的输入里解析出引用时；没有引用时不问插件目录。
+        if let Some(typed) = input.as_ref().and_then(input_reminders::typed) {
+            out.extend(self.plugin_reference(request, typed).await);
+        }
         let facts = self.facts(request).await;
         // 主工作目录是这个会话的当前目录：子代理的子会话在派生时取父会话当时的目录（F19，tools-files.md §3.3），
         // 与运行开始那一组（`subagent_start`）同一来源。
         let shown = self.shown_facts(request, facts.as_ref()).await;
         if let Some(found) = shown.as_ref().and_then(|shown| {
-            environment::announce(history, shown, &self.config.additional_directories)
+            environment::announce(history, shown, &request.additional_directories)
         }) {
             out.push(self.attachment(environment::SOURCE, found));
+        }
+        // 前端上下文（context.md §15.6）：紧跟环境段、在机器清单之前；只给主线程。
+        if thread == Thread::Main {
+            out.extend(self.frontend_context(request, history));
         }
         // 机器清单（R3，remote-exec.md §20.5.3）：紧跟环境段；只在有变化时发。
         if let Some(registry) = &self.machines {
@@ -370,12 +458,16 @@ impl PromptAssembler {
                 &request.session,
                 self.ports.shell.as_ref(),
             );
-            let additional = self.config.additional_directories.as_slice();
+            let additional = request.additional_directories.as_slice();
             for found in nested::announce(seen, (facts, additional), history, &files).await {
                 out.push(self.attachment(nested::SOURCE, found));
             }
         }
         if has_tool(SKILL_TOOL) {
+            // 嵌套目录的 skill（ext.md §2.6.1）：在 skill_listing 之前（对照实现的同一条 system 消息里先是它）。
+            for found in listings::dynamic_skills(session, &listings.dynamic_skills) {
+                out.push(self.attachment(listings::DYNAMIC_SKILL, found));
+            }
             out.extend(
                 listings::skills(session, &listings.skills)
                     .map(|found| self.attachment(listings::SKILLS, found)),
@@ -399,8 +491,8 @@ impl PromptAssembler {
         }
         // 静默提醒只给主线程。
         let silent_turns = thread == Thread::Main
-            && models::shape(&request.selection.model)
-                .is_some_and(|shape| shape.silent_turn_reminder);
+            && models::behavior(&request.selection.model)
+                .is_some_and(|behavior| behavior.silent_turn_reminder);
         if let Some(found) = silent::announce(history, silent_turns) {
             out.push(self.attachment(silent::SOURCE, found));
         }
@@ -437,7 +529,7 @@ impl PromptAssembler {
                     .map(|found| self.attachment(instructions::SOURCE, found)),
             );
             // `--system-prompt` 时 systemContext 为空：不发 git 状态（cli-args.md §4.2）。
-            if self.config.custom_system_prompt.is_none() {
+            if request.prompt.system.custom.is_none() {
                 let git = self.ports.git.as_ref();
                 out.extend(
                     session_context::announce(git, &request.workspace, facts, history)
@@ -471,17 +563,7 @@ impl ContextBuilder for PromptAssembler {
             .listings
             .listings_for(&request, since_boundary(history))
             .await?;
-        let facts = PromptFacts {
-            surface: self.config.surface,
-            system_turns: crate::system::facts_system_turns(&request),
-            tool_names: &request.tool_names,
-            has_skills: !listings.skills.is_empty(),
-            memory_dir: self.config.memory_dir.as_deref(),
-            output_style: self.config.output_style.as_ref(),
-            custom: self.config.custom_system_prompt.as_deref(),
-            append: self.config.append_system_prompt.as_deref(),
-        };
-        let system = system_blocks(&facts);
+        let system = system_blocks(&self.prompt_facts(&request, &listings));
         // 当步的 attachment 在 `start_attachments` / `turn_attachments`（query.md §1.1；子代理同样，F16）；摘要请求见
         // `auxiliary.rs`（context.md §4.1）。
         let attachments = if let Some(thread) = Thread::of(&request.source) {

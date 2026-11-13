@@ -1,6 +1,7 @@
 //! 按机器分开的会话状态（remote-exec.md §20.7）：远端机器上的后台通知 ack 到那台机器、会话关闭也通知它；跨机器的
 //! `/rewind` 全部 prepare 再 apply，prepare 失败整体拒绝，apply 中途失败逐台报告。
 
+use rust_cli_kernel_api::admission::Refusal;
 use rust_cli_kernel_api::ids::MachineName;
 use std::sync::Arc;
 
@@ -25,6 +26,13 @@ struct WritingOnDevA(Arc<TestMachines>);
 
 #[async_trait]
 impl Tool for WritingOnDevA {
+    fn classifier_input(
+        &self,
+        _input: &serde_json::Value,
+    ) -> rust_cli_kernel_api::classifier::ClassifierInput {
+        rust_cli_kernel_api::classifier::ClassifierInput::Skip
+    }
+
     fn name(&self) -> &str {
         "RemoteWrite"
     }
@@ -63,7 +71,7 @@ impl Tool for WritingOnDevA {
             .put_file(&workspace, context.operation.clone(), put)
             .await?;
         let artifact = json!({"files": [{"path": path, "existedBefore": before.is_some(),
-            "beforeContent": before, "afterContent": after, "structuredPatch": []}],
+            "beforeContent": before, "afterContent": after, "structuredPatch": []}], "toolName": "Write",
             "machine": "dev-a"});
         let reference = context
             .artifacts
@@ -212,7 +220,7 @@ async fn a_conflict_on_one_machine_rejects_the_whole_rewind() {
         .send(envelope("r1", rewind(&prompt)))
         .await;
     assert!(
-        matches!(&ack, Ack::Rejected { reason }
+        matches!(&ack, Ack::Rejected { refusal: Refusal::Unavailable, reason }
             if reason == "dev-a: Cannot restore code: /home/dev/proj/b.txt was changed after ZCode edited it"),
         "{ack:?}"
     );
@@ -232,7 +240,7 @@ async fn a_disconnected_machine_rejects_the_rewind() {
         .send(envelope("r1", rewind(&prompt)))
         .await;
     assert!(
-        matches!(&ack, Ack::Rejected { reason }
+        matches!(&ack, Ack::Rejected { refusal: Refusal::Unavailable, reason }
             if reason == "Cannot restore code: Machine \"dev-a\" is not connected."),
         "{ack:?}"
     );
@@ -249,7 +257,7 @@ async fn an_apply_failure_reports_each_machine() {
         .send(envelope("r1", rewind(&prompt)))
         .await;
     assert!(
-        matches!(&ack, Ack::Rejected { reason } if reason == "local: restored\ndev-a: disk full"),
+        matches!(&ack, Ack::Rejected { refusal: Refusal::Unavailable, reason } if reason == "local: restored\ndev-a: disk full"),
         "{ack:?}"
     );
     // 本机已经改回，记下了；dev-a 没改；对话不动。

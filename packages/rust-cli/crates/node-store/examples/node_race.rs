@@ -21,9 +21,7 @@ use anyhow::{Context, Result, bail};
 use rust_cli_base::clock::SystemClock;
 use rust_cli_kernel_api::clock::Ids;
 use rust_cli_kernel_api::env::{EnvPath, WorkspaceRef};
-use rust_cli_kernel_api::ids::{
-    CommandId, EnvironmentId, MessageId, OwnerEpoch, SessionId, TraceId,
-};
+use rust_cli_kernel_api::ids::{CommandId, EnvironmentId, MessageId, SessionId, TraceId};
 use rust_cli_kernel_api::message::{
     AssistantMessage, ContentBlock, Message, StopReason, Usage, UserMessage, UserOrigin,
 };
@@ -78,9 +76,17 @@ async fn touch(store: &NodeStore) -> Result<()> {
     Ok(())
 }
 
+/// 建会话时没有初始事实。
+fn empty() -> FactBatch {
+    FactBatch {
+        command: None,
+        facts: Vec::new(),
+        turn: None,
+    }
+}
+
 fn batch(facts: Vec<Fact>) -> FactBatch {
     FactBatch {
-        owner_epoch: OwnerEpoch::LOCAL,
         command: Some(CommandId::new("race")),
         facts,
         // 没有回合锚点：按库推导当前轮（node-store.md §4，修复线 F6；与互操作夹具相同）。
@@ -119,15 +125,18 @@ fn reply(id: MessageId, text: String) -> Fact {
 async fn create(store: &NodeStore) -> Result<SessionId> {
     let id = ids().session();
     store
-        .create(SessionMeta {
-            id: id.clone(),
-            kind: SessionKind::Interactive,
-            parent: None,
-            workspace: workspace(),
-            title: String::new(),
-            trace: TraceId::new(id.as_str()),
-            created_at_ms: now_ms(),
-        })
+        .create(
+            SessionMeta {
+                id: id.clone(),
+                kind: SessionKind::Interactive,
+                parent: None,
+                workspace: workspace(),
+                title: String::new(),
+                trace: TraceId::new(id.as_str()),
+                created_at_ms: now_ms(),
+            },
+            crate::empty(),
+        )
         .await?;
     let selection = ModelSelection::new("p", "m");
     let facts = vec![

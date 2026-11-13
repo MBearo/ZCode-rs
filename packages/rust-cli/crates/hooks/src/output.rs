@@ -353,10 +353,14 @@ pub(crate) fn process(
                 result.permission_request = Some(if allow {
                     PermissionRequestDecision::Allow {
                         updated_input: decision.get("updatedInput").cloned(),
+                        remember: crate::permission_updates::parse(
+                            decision.get("updatedPermissions"),
+                        ),
                     }
                 } else {
                     PermissionRequestDecision::Deny {
                         message: string(decision, "message"),
+                        interrupt: decision.get("interrupt") == Some(&Value::Bool(true)),
                     }
                 });
                 if allow {

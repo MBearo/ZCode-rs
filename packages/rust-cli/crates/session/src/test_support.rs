@@ -115,6 +115,8 @@ pub(crate) struct Built {
     pub _scope: TaskScope,
     pub store: Arc<MemoryStore>,
     pub session: Session,
+    /// 会话 actor 记 fork 继承的目录的那一份（fork_tests.rs）。
+    pub forks: Arc<crate::ForkDirectories>,
 }
 
 pub(crate) struct Setup {
@@ -143,20 +145,31 @@ pub(crate) struct Setup {
     pub commands: Arc<dyn rust_cli_kernel_api::user_command::UserCommands>,
     /// `@` 提及与 bash 模式（tui-input.md §1.1、§2.2）；缺省没有。
     pub inputs: Arc<dyn rust_cli_kernel_api::user_input::UserInputs>,
+    /// 前端层（引用与页面状态的写法，input_tests.rs）；缺省没有。
+    pub frontend_prompt: Option<Arc<dyn rust_cli_kernel_api::frontend_prompt::FrontendPrompt>>,
     /// 子代理的信号（tasks_tests.rs）；缺省没有子代理。
     pub agents: Arc<dyn rust_cli_kernel_api::agents::AgentSignals>,
     /// `/cd` 说明里新目录的规则文件（workspace_tests.rs）；缺省没有。
     pub directory_rules: Arc<dyn rust_cli_kernel_api::orchestration::DirectoryRules>,
     /// 冷加载时的当前轮（turn_anchor_tests.rs）；缺省没有。
     pub turn: Option<rust_cli_kernel_api::store::TurnAnchor>,
+    /// 冷加载时的效果记录：输入的消息与它的命令（effect_tests.rs）；缺省没有。
+    pub sources: Vec<rust_cli_kernel_api::store::InputSource>,
     /// 冷加载时当前轮以错误结束（resume_sentinel_tests.rs）；缺省否。
     pub last_turn_failed: bool,
     /// 跨会话（peers_tests.rs）；缺省关闭。
     pub peers: crate::PeerDeps,
     /// 父会话关闭之后的询问入口（detached_tests.rs）；缺省没有。
     pub detached: Option<Arc<crate::DetachedAsks>>,
+    /// 停止或失败之后扣住排队的输入（hold_tests.rs）；缺省关。
+    pub hold_queue: bool,
     /// 共用的存储（重开会话的测试）；缺省每次新建。
     pub store: Option<Arc<MemoryStore>>,
+    pub store_port: Option<Arc<dyn SessionStore>>,
+    /// 输入账本；不给时是不持久的 `NoJournal`。
+    pub journal: Option<Arc<dyn rust_cli_kernel_api::input_journal::InputJournal>>,
+    pub policy: rust_cli_kernel_api::session_policy::SessionPolicy,
+    pub pending_inputs: Vec<rust_cli_kernel_api::input_journal::JournalInput>,
     /// 会话 actor 看到的存储外面再包一层全委托的代理（记下每一批、让某一批失败，peer_merged_tests.rs）；缺省不包。
     pub store_hooks: Option<Arc<dyn rust_cli_kernel_api::testing::StoreHooks>>,
     /// 执行环境的注册表（R3）；缺省只有本机（[`Setup::machine`] 与 [`Setup::local`]）。
@@ -165,6 +178,16 @@ pub(crate) struct Setup {
     pub root: &'static str,
     /// 会话 actor 的时钟（回合结束那一行的用时，duration_tests.rs 拨动它）；缺省固定在 1000。
     pub clock: Arc<dyn rust_cli_kernel_api::clock::Clock>,
+    /// 主循环的时钟（执行器开工与结束的时刻，tool_time_tests.rs 用逐次前进的时钟）；缺省固定在 0。
+    pub query_clock: Arc<dyn rust_cli_kernel_api::clock::Clock>,
+    /// 会话 actor 的压缩器（手动压缩，compact_queue_tests.rs）；缺省 `NeverCompact`（压缩以失败结束）。
+    pub compactor: Arc<dyn rust_cli_kernel_api::orchestration::Compactor>,
+    /// 主循环的压缩器（自动压缩，loop_compaction_tests.rs）；缺省 `NeverCompact`（不压缩）。
+    pub loop_compactor: Arc<dyn rust_cli_kernel_api::orchestration::Compactor>,
+    /// 起始的附加工作目录（dirs_tests.rs）；缺省没有。
+    pub additional_directories: Vec<EnvPath>,
+    /// 冷加载时 ExitPlanMode 给出的计划（fork_as_tests.rs）；缺省没有。
+    pub plans: Vec<rust_cli_kernel_api::plan::ShownPlan>,
 }
 
 impl Setup {
@@ -189,17 +212,29 @@ impl Setup {
             context: None,
             commands: Arc::new(rust_cli_kernel_api::user_command::NoUserCommands),
             inputs: Arc::new(rust_cli_kernel_api::user_input::NoUserInputs),
+            frontend_prompt: None,
             agents: Arc::new(rust_cli_kernel_api::agents::NoAgentSignals),
             directory_rules: Arc::new(rust_cli_kernel_api::orchestration::NoDirectoryRules),
             turn: None,
+            sources: Vec::new(),
             last_turn_failed: false,
             peers: crate::PeerDeps::off(),
             detached: None,
+            hold_queue: false,
             store: None,
+            store_port: None,
+            journal: None,
+            policy: rust_cli_kernel_api::session_policy::SessionPolicy::default(),
+            pending_inputs: Vec::new(),
             store_hooks: None,
             machines: None,
             root: "/work",
             clock: Arc::new(FixedClock(1_000)),
+            query_clock: Arc::new(FixedClock(0)),
+            compactor: Arc::new(NeverCompact),
+            loop_compactor: Arc::new(NeverCompact),
+            additional_directories: Vec::new(),
+            plans: Vec::new(),
         }
     }
 
@@ -221,7 +256,10 @@ impl Setup {
         let mut meta = meta();
         meta.workspace.root = EnvPath::new(self.root);
         if self.stored && !reused {
-            store.create(meta.clone()).await.unwrap();
+            store
+                .create(meta.clone(), rust_cli_kernel_api::testing::no_facts())
+                .await
+                .unwrap();
         }
         let ids = Arc::new(SequentialIds::default());
         let side_model = self.side_model.unwrap_or_else(|| self.model.clone());
@@ -241,10 +279,10 @@ impl Setup {
             }),
             tools: Arc::new(ListTools(self.tools)),
             executor: Arc::new(DirectExecutor),
-            compactor: Arc::new(NeverCompact),
+            compactor: self.loop_compactor,
             hooks: self.hooks.clone(),
             ids: ids.clone(),
-            clock: Arc::new(rust_cli_kernel_api::testing::FixedClock(0)),
+            clock: self.query_clock,
             machines: machines.clone(),
             artifacts: self.artifacts.clone(),
             operations: rust_cli_kernel_api::env::Operations::new(
@@ -253,6 +291,7 @@ impl Setup {
             ),
             non_interactive: false,
             limits: rust_cli_query::RequestLimits::default(),
+            prefixes: None,
         }));
         let session_store: Arc<dyn SessionStore> = match self.store_hooks {
             Some(hooks) => Arc::new(rust_cli_kernel_api::testing::StoreProxy::new(
@@ -261,13 +300,19 @@ impl Setup {
             )),
             None => store.clone(),
         };
+        let forks = Arc::new(crate::ForkDirectories::default());
         let session = Session::spawn(
             SessionDeps {
-                store: session_store,
+                store: self.store_port.unwrap_or(session_store),
+                journal: self
+                    .journal
+                    .unwrap_or_else(|| Arc::new(rust_cli_kernel_api::input_journal::NoJournal)),
+                policy: self.policy,
                 ids: ids.clone(),
                 runner,
-                compactor: Arc::new(NeverCompact),
+                compactor: self.compactor,
                 machines,
+                tools: Arc::new(rust_cli_kernel_api::testing::NoTools),
                 max_turns: None,
                 agents: self.agents,
                 cron: self.cron,
@@ -285,17 +330,33 @@ impl Setup {
                 directory_rules: self.directory_rules,
                 peers: self.peers,
                 detached: self.detached,
+                hold_queue: self.hold_queue,
+                forks: forks.clone(),
+                frontend_prompt: self.frontend_prompt,
             },
             SessionState {
+                pending_inputs: self.pending_inputs,
                 meta,
                 messages: self.messages,
                 earlier: self.earlier,
                 selection: selection(),
                 mode: PermissionMode::Default.into(),
                 checkpoints: self.checkpoints,
+                reverted: Vec::new(),
                 start: self.start,
                 turn: self.turn,
                 last_turn_failed: self.last_turn_failed,
+                turns: Vec::new(),
+                inputs: Vec::new(),
+                sources: self.sources,
+                output_heads: Vec::new(),
+                tool_times: Vec::new(),
+                plans: self.plans,
+                draft: None,
+                additional_directories: self.additional_directories,
+                preferences: Default::default(),
+                session_rules: Vec::new(),
+                prompt: crate::PromptPin::created(Default::default()),
             },
             self.opened,
         );
@@ -303,6 +364,7 @@ impl Setup {
             _scope: scope,
             store,
             session,
+            forks,
         }
     }
 }
@@ -319,8 +381,9 @@ pub(crate) fn submit(id: &str, text: &str) -> CommandEnvelope {
         id,
         Command::Submit {
             text: text.to_owned(),
-            attachments: Vec::new(),
+            extras: Default::default(),
             delivery: Delivery::Queue,
+            target: None,
         },
     )
 }

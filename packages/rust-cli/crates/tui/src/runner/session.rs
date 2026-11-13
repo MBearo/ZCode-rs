@@ -87,6 +87,8 @@ pub(super) enum Done {
     },
     /// 入口注入的服务（界面语言等，`services.rs`）。
     Service(super::services::ServiceDone),
+    /// 状态栏第 2 行的分支与行数（`working_tree.rs`）。
+    WorkingTree(super::working_tree::TreeDone),
     /// 内核给出的 skill 命令（斜杠补全与发送前的判断，tui.md §6）。
     Commands(Vec<rust_cli_kernel_api::user_command::UserCommand>),
     /// `@` 面板的回答（`at_files.rs`，tui-input.md §1.2）。
@@ -192,6 +194,11 @@ impl Loop<'_> {
             selection: self.app.view.selection().clone(),
             mode: self.app.view.mode(),
             plan: self.app.view.plan(),
+            persistence: rust_cli_kernel_api::session_api::Persistence::Immediate,
+            // 视图里的附加目录（还没有会话时是 `/add-dir` 的草稿，`/clear` 之后是上一个会话的）带到新会话，同工作区
+            // （session-dirs.md §5.4）。
+            additional_directories: self.app.view.additional_directories().to_vec(),
+            preferences: Default::default(),
         };
         self.pending.push(
             async move {
@@ -239,8 +246,11 @@ impl Loop<'_> {
     pub(super) fn fetch_commands(&mut self) {
         let kernel = self.kernel.clone();
         let workspace = self.app.view.workspace().clone();
-        self.pending
-            .push(async move { Done::Commands(kernel.user_commands(&workspace).await) }.boxed());
+        let additional = self.app.view.additional_directories().to_vec();
+        self.pending.push(
+            async move { Done::Commands(kernel.user_commands(&workspace, &additional).await) }
+                .boxed(),
+        );
     }
 
     pub(super) fn on_done(&mut self, done: Done) {
@@ -296,6 +306,7 @@ impl Loop<'_> {
             Done::Panel(done) => self.on_panel(done),
             Done::Projects(done) => self.on_projects(done),
             Done::Usage(done) => self.on_usage(done),
+            Done::WorkingTree(done) => self.on_working_tree(done),
             Done::Machines(done) => self.on_machines(done),
             Done::Settings(done) => self.on_settings(done),
             Done::PlanUsage(answer) => {
@@ -366,18 +377,31 @@ impl Loop<'_> {
                     result: CommandResult::Restored { message, .. },
                 },
             ) => self.restored(&message),
-            (Sent::RestoreCancelled, Ack::Accepted { .. } | Ack::Rejected { .. } | Ack::Duplicate) => {}
+            (
+                Sent::RestoreCancelled,
+                Ack::Accepted { .. }
+                | Ack::Rejected { .. }
+                | Ack::OutcomeUnknown { .. }
+                | Ack::Duplicate { .. },
+            ) => {}
             // ⌫ 取回：出队成功后文字放回输入框；已经发出时说内核给的原因。
             (Sent::Dequeue(text), Ack::Accepted { .. }) => {
                 self.app.taking = None;
                 self.app.composer.restore_input(&text, Vec::new());
             }
-            (Sent::Dequeue(_), Ack::Rejected { reason }) => {
+            (Sent::Dequeue(_), Ack::Rejected { reason, .. }) => {
                 self.app.taking = None;
                 self.app.info(reason);
             }
-            (Sent::Dequeue(_), Ack::Duplicate) => self.app.taking = None,
-            (Sent::RewindFork, Ack::Rejected { reason }) => self.app.rewound(Err(reason)),
+            (Sent::Dequeue(_), Ack::Duplicate { .. }) => self.app.taking = None,
+            // 云端提交结果未确认（不是拒绝）：取回同样要结束“取回中”，原因原样显示。
+            (Sent::Dequeue(_), Ack::OutcomeUnknown { reason }) => {
+                self.app.taking = None;
+                self.app.error(reason);
+            }
+            // 云端提交结果未确认（不是拒绝）：原样显示，不加 `Not done` 前缀。
+            (_, Ack::OutcomeUnknown { reason }) => self.app.error(reason),
+            (Sent::RewindFork, Ack::Rejected { reason, .. }) => self.app.rewound(Err(reason)),
             (
                 Sent::RewindFork,
                 Ack::Accepted {
@@ -385,14 +409,14 @@ impl Loop<'_> {
                 },
             ) => self.rewind_forked(&forked),
             // 选择器在失败时显示 `Failed to restore …`。
-            (Sent::Rewind(_), Ack::Rejected { reason }) => {
+            (Sent::Rewind(_), Ack::Rejected { reason, .. }) => {
                 self.app.error(format!("Failed to restore:\n{reason}"));
             }
-            (Sent::GenerateName, Ack::Rejected { reason }) => self.app.info(reason),
+            (Sent::GenerateName, Ack::Rejected { reason, .. }) => self.app.info(reason),
             // 回答被拒绝：Puffin 的 `Could not answer: 原因`，那个请求的回答重新可选（tui-kit.md §4.2「请求」）。
-            (Sent::Resolve(ask), Ack::Rejected { reason }) => self.app.answer_failed(&ask, &reason),
+            (Sent::Resolve(ask), Ack::Rejected { reason, .. }) => self.app.answer_failed(&ask, &reason),
             // `!` 命令被拒绝：⏎ 时画的块不会被接替，拿掉（Puffin `Msg::ShellStarted` 出错时）。
-            (Sent::Submit(shell), Ack::Rejected { reason }) => {
+            (Sent::Submit(shell), Ack::Rejected { reason, .. }) => {
                 if !shell.is_empty() {
                     self.app.view.drop_shell(&shell);
                 }
@@ -406,7 +430,7 @@ impl Loop<'_> {
                 | Sent::Rename(_)
                 | Sent::Fork
                 | Sent::QuietRename,
-                Ack::Rejected { reason },
+                Ack::Rejected { reason, .. },
             ) => self.app.error(i18n::rejected(lang, &reason)),
             (
                 Sent::GenerateName,
@@ -456,7 +480,7 @@ impl Loop<'_> {
                 | Sent::Fork
                 | Sent::RewindFork
                 | Sent::QuietRename,
-                Ack::Duplicate,
+                Ack::Duplicate { .. },
             ) => {}
         }
     }

@@ -271,6 +271,7 @@ impl Vt {
         let d = Decor {
             underline: self.underline,
             link: self.link.clone(),
+            copy: None,
         };
         let style = self.style();
         if w == 2 {

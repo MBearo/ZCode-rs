@@ -8,11 +8,23 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 
 use super::OpsOverride;
-use crate::ids::{InteractionId, ToolUseId};
+use crate::ids::{AgentId, InteractionId, SessionId, ToolUseId};
 use crate::orchestration::{
-    Answer, InteractionAnswer, InteractionRequest, Interactions, OrchestrationError,
+    Answer, AskedBy, InteractionAnswer, InteractionRequest, Interactions, OrchestrationError,
     PermissionAnswer,
 };
+
+/// 一个子代理发起询问时带的来源（[`AskedBy`]）：类型是 `agent_type`，会话、描述是固定的测试值。
+pub fn asked_by(agent_type: &str) -> AskedBy {
+    AskedBy {
+        agent: AgentId::new("agent_test"),
+        agent_type: agent_type.to_owned(),
+        session: SessionId::new("sess_subagent_test"),
+        parent: SessionId::new("sess_parent_test"),
+        description: "Test task".to_owned(),
+        tool_use: Some(ToolUseId::new("toolu_agent_test")),
+    }
+}
 
 /// 按顺序给出脚本里的回答；脚本用完后给 [`ScriptedInteractions::always`] 的回答，没有时返回 `Failed`（等同于交互被
 /// 取消）。记下收到的请求与撤回的询问；没有会话级的入口。它也是会话操作的替身（[`OpsOverride`]）：`set_plan` 只记录、
@@ -24,6 +36,9 @@ pub struct ScriptedInteractions {
     then: Option<Answer>,
     asked: Mutex<Vec<InteractionRequest>>,
     withdrawn: Mutex<Vec<ToolUseId>>,
+    /// 替用户回答的询问（`answer_ask`），按顺序。
+    settled: Mutex<Vec<ToolUseId>>,
+    applied: Mutex<Vec<crate::permission_updates::PermissionUpdate>>,
     plans: Mutex<Vec<bool>>,
 }
 
@@ -60,6 +75,16 @@ impl ScriptedInteractions {
         self.withdrawn.lock_unpoisoned().clone()
     }
 
+    /// 替用户回答过的询问（`answer_ask`），按顺序。
+    pub fn settled(&self) -> Vec<ToolUseId> {
+        self.settled.lock_unpoisoned().clone()
+    }
+
+    /// 请落的权限更新（`apply_permission_updates`），按顺序接起来。
+    pub fn applied(&self) -> Vec<crate::permission_updates::PermissionUpdate> {
+        self.applied.lock_unpoisoned().clone()
+    }
+
     /// 收到的 plan 开关请求，按顺序（修复线 F20）。
     pub fn plans(&self) -> Vec<bool> {
         self.plans.lock_unpoisoned().clone()
@@ -93,6 +118,20 @@ impl Interactions for ScriptedInteractions {
         self.withdrawn.lock_unpoisoned().push(tool_use.clone());
     }
 
+    /// 询问当场按脚本回答了：替答的总是后到（已回答）。
+    async fn answer_ask(&self, tool_use: &ToolUseId, _answer: Answer) -> bool {
+        self.settled.lock_unpoisoned().push(tool_use.clone());
+        false
+    }
+
+    async fn apply_permission_updates(
+        &self,
+        updates: Vec<crate::permission_updates::PermissionUpdate>,
+    ) -> Result<(), OrchestrationError> {
+        self.applied.lock_unpoisoned().extend(updates);
+        Ok(())
+    }
+
     fn lasting(&self) -> Option<Arc<dyn Interactions>> {
         None
     }
@@ -100,7 +139,7 @@ impl Interactions for ScriptedInteractions {
 
 #[async_trait]
 impl OpsOverride for ScriptedInteractions {
-    async fn set_plan(&self, enabled: bool) -> Result<(), OrchestrationError> {
+    async fn set_plan(&self, enabled: bool, _by: &ToolUseId) -> Result<(), OrchestrationError> {
         self.plans.lock_unpoisoned().push(enabled);
         Ok(())
     }
@@ -123,6 +162,21 @@ impl Interactions for NoOneToAsk {
     }
 
     async fn cancel_ask(&self, _tool_use: &ToolUseId) {}
+
+    /// 询问当场答了“没有人能回答”：没有待回答的询问。
+    async fn answer_ask(&self, _tool_use: &ToolUseId, _answer: Answer) -> bool {
+        false
+    }
+
+    /// 不持有会话：没有落更新的 owner。
+    async fn apply_permission_updates(
+        &self,
+        _updates: Vec<crate::permission_updates::PermissionUpdate>,
+    ) -> Result<(), OrchestrationError> {
+        Err(OrchestrationError::Unsupported {
+            what: "permission updates".to_owned(),
+        })
+    }
 
     fn lasting(&self) -> Option<Arc<dyn Interactions>> {
         None
@@ -148,6 +202,17 @@ pub trait AskOverride: Send + Sync {
         self.asks().cancel_ask(tool_use).await;
     }
 
+    async fn answer_ask(&self, tool_use: &ToolUseId, answer: Answer) -> bool {
+        self.asks().answer_ask(tool_use, answer).await
+    }
+
+    async fn apply_permission_updates(
+        &self,
+        updates: Vec<crate::permission_updates::PermissionUpdate>,
+    ) -> Result<(), OrchestrationError> {
+        self.asks().apply_permission_updates(updates).await
+    }
+
     fn lasting(&self) -> Option<Arc<dyn Interactions>> {
         self.asks().lasting()
     }
@@ -164,6 +229,17 @@ impl<T: AskOverride> Interactions for T {
 
     async fn cancel_ask(&self, tool_use: &ToolUseId) {
         AskOverride::cancel_ask(self, tool_use).await;
+    }
+
+    async fn answer_ask(&self, tool_use: &ToolUseId, answer: Answer) -> bool {
+        AskOverride::answer_ask(self, tool_use, answer).await
+    }
+
+    async fn apply_permission_updates(
+        &self,
+        updates: Vec<crate::permission_updates::PermissionUpdate>,
+    ) -> Result<(), OrchestrationError> {
+        AskOverride::apply_permission_updates(self, updates).await
     }
 
     fn lasting(&self) -> Option<Arc<dyn Interactions>> {

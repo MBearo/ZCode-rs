@@ -30,7 +30,10 @@ async fn seeded() -> TestStore {
     {
         let mut session = meta(id, root, "");
         session.created_at_ms = 1000 + index as u64;
-        test.store.create(session).await.unwrap();
+        test.store
+            .create(session, crate::tests::batch(None, vec![]))
+            .await
+            .unwrap();
         test.source.at(9000 - index as u64 * 1000);
         test.store
             .commit(
@@ -89,11 +92,17 @@ async fn the_query_follows_the_app_task_list() {
     let mut child = meta("sess_child", "/w/app", "");
     child.kind = SessionKind::Subagent;
     child.parent = Some(SessionId::new("sess_a"));
-    test.store.create(child).await.unwrap();
+    test.store
+        .create(child, crate::tests::batch(None, vec![]))
+        .await
+        .unwrap();
     let mut fork = meta("sess_fork", "/w/app", "Fork of x");
     fork.kind = SessionKind::Fork;
     fork.parent = Some(SessionId::new("sess_a"));
-    test.store.create(fork).await.unwrap();
+    test.store
+        .create(fork, crate::tests::batch(None, vec![]))
+        .await
+        .unwrap();
     let conn = test.connection();
     conn.execute(
         "update session set workspace_id = 'remote:ssh:host:/w/app' where id = 'sess_c'",
@@ -179,7 +188,10 @@ async fn deleting_is_a_soft_delete_like_node() {
 #[tokio::test]
 async fn the_first_prompt_is_the_first_real_user_text() {
     let test = TestStore::new();
-    test.store.create(meta("sess_p", "/w", "")).await.unwrap();
+    test.store
+        .create(meta("sess_p", "/w", ""), crate::tests::batch(None, vec![]))
+        .await
+        .unwrap();
     let long = "é".repeat(600);
     test.store
         .commit(

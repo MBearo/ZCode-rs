@@ -36,6 +36,8 @@ fn hook_context(request: &CompactRequest) -> HookContext {
         agent: request.agent.clone(),
         // prompt hook 的缺省模型经小模型槽位从它得出（model.md §6.1）。
         selection: Some(request.selection.clone()),
+        // 子代理里的压缩属于启动它的顶层会话：prompt hook 的请求按它经宿主取凭据（21-request-auth.md §14）
+        root: request.root.clone(),
         ..HookContext::default()
     }
 }
@@ -79,6 +81,7 @@ pub(crate) async fn session_start(
     let event = HookEvent {
         context: HookContext {
             agent: request.agent.clone(),
+            root: request.root.clone(),
             ..HookContext::default()
         },
         ..HookEvent::new(

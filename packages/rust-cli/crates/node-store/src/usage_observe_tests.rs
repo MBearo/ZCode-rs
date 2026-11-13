@@ -1,8 +1,9 @@
 //! 用量是观测（usage.md §2.5，工作线 F77）：用量行写不进去时只回退它自己，同批的消息、工具结果与回合结果照常提交，
 //! 记一条带原因的 warn。现场：库跑过开发分支的迁移，`model_usage` 没有 `variant` 列。
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt::Debug;
-use std::sync::{Arc, Mutex};
+use std::sync::Once;
 
 use rust_cli_kernel_api::ids::{MessageId, SessionId, ToolUseId};
 use rust_cli_kernel_api::message::{ContentBlock, Message, StopReason, UserMessage, UserOrigin};
@@ -58,19 +59,39 @@ async fn stored(t: &TestStore) -> Vec<String> {
         .collect()
 }
 
-/// 当前线程上的 warn 事件，每条是字段名 → 值（`Debug` 的文字；消息在 `message`）。
-#[derive(Clone, Default)]
-struct Warnings(Arc<Mutex<Vec<BTreeMap<&'static str, String>>>>);
+/// 一条 warn 事件：字段名 → 值（`Debug` 的文字；消息在 `message`）。
+type Fields = BTreeMap<&'static str, String>;
 
-impl Warnings {
-    fn take(&self) -> Vec<BTreeMap<&'static str, String>> {
-        std::mem::take(&mut self.0.lock().unwrap())
-    }
+thread_local! {
+    /// 当前线程在 [`warnings_during`] 里收到的 warn；不在收集时为空。
+    static COLLECTED: RefCell<Option<Vec<Fields>>> = const { RefCell::new(None) };
 }
 
-impl Subscriber for Warnings {
-    fn enabled(&self, _: &Metadata<'_>) -> bool {
-        true
+/// `run` 期间当前线程上的 warn 事件。
+///
+/// 修 bug（FLAKES，usage.md §9）：以前用 `with_default` 装只在本线程的订阅者。tracing 的回调点兴趣是全局缓存，进程里
+/// 只登记了一个订阅者时，回调点第一次命中时的兴趣按命中线程的缺省订阅者算。同模块别的测试在存储的阻塞线程上先命中
+/// 同一个 warn（那个线程没有订阅者），兴趣缓存成 never，本线程的订阅者收不到。现在装测试进程的全局订阅者（只装一次），
+/// 它在每个线程上都是缺省的，回调点在哪个线程登记都按它算；事件按线程交给正在收集的一方。
+fn warnings_during<T>(run: impl FnOnce() -> T) -> (T, Vec<Fields>) {
+    static INSTALLED: Once = Once::new();
+    INSTALLED.call_once(|| {
+        tracing::subscriber::set_global_default(ThreadWarnings).unwrap();
+        // 装的过程中（订阅者已登记、全局缺省还没设上）别的线程登记的回调点按“没有订阅者”缓存成了 never：重算一次。
+        tracing::callsite::rebuild_interest_cache();
+    });
+    COLLECTED.with_borrow_mut(|collected| *collected = Some(Vec::new()));
+    let result = run();
+    let logged = COLLECTED.with_borrow_mut(Option::take).unwrap_or_default();
+    (result, logged)
+}
+
+/// 测试进程的全局订阅者：warn 事件交给命中线程正在收集的 [`COLLECTED`]，别的丢掉。
+struct ThreadWarnings;
+
+impl Subscriber for ThreadWarnings {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        *metadata.level() == Level::WARN
     }
 
     fn new_span(&self, _: &Attributes<'_>) -> Id {
@@ -82,14 +103,16 @@ impl Subscriber for Warnings {
     fn record_follows_from(&self, _: &Id, _: &Id) {}
 
     fn event(&self, event: &Event<'_>) {
-        if *event.metadata().level() != Level::WARN {
-            return;
-        }
-        let mut fields = BTreeMap::new();
-        event.record(&mut |field: &Field, value: &dyn Debug| {
-            fields.insert(field.name(), format!("{value:?}"));
+        COLLECTED.with_borrow_mut(|collected| {
+            let Some(collected) = collected else {
+                return;
+            };
+            let mut fields = BTreeMap::new();
+            event.record(&mut |field: &Field, value: &dyn Debug| {
+                fields.insert(field.name(), format!("{value:?}"));
+            });
+            collected.push(fields);
         });
-        self.0.lock().unwrap().push(fields);
     }
 
     fn enter(&self, _: &Id) {}
@@ -192,19 +215,18 @@ async fn the_skipped_usage_is_logged_with_its_reason() {
     started(&t, "sess_1").await;
     commit(&t, vec![user("msg_u1", "hi")]).await;
     break_schema(&t, RENAMED_VARIANT);
-    let warnings = Warnings::default();
     let facts = vec![
         assistant("msg_a1", vec![text("hello")], None),
         model_call("msg_a1"),
     ];
-    // 同步调用提交（存储平时在阻塞线程里调它），订阅者只在当前线程。
+    // 同步调用提交（存储平时在阻塞线程里调它），只收当前线程上的 warn。
     let mut conn = t.connection();
     let ids = fixed_ids(&t.source);
-    let committed = tracing::subscriber::with_default(warnings.clone(), || {
-        crate::facts::commit(&mut conn, &sid(), &batch(None, facts), &ids)
+    let (committed, logged) = warnings_during(|| {
+        crate::facts::commit(&mut conn, &sid(), (&batch(None, facts), ""), &ids)
+            .map(|(receipt, _)| receipt)
     });
     assert!(committed.is_ok(), "{committed:?}");
-    let logged = warnings.take();
     assert_eq!(logged.len(), 1, "{logged:?}");
     assert_eq!(logged[0]["event"], "\"usage.model.write.failed\"");
     assert_eq!(logged[0]["session"], "sess_1");

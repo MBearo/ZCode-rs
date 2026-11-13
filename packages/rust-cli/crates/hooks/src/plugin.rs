@@ -1,9 +1,11 @@
-//! 插件提供的 hooks（docs/specs/rust-cli/hooks.md §2.2 第 5–7 条）。
+//! 插件提供的 hooks（docs/specs/rust-cli/hooks.md §2.2 第 1–4 条）。
 //!
-//! 插件的 `hooks/hooks.json` 与 manifest `hooks` 由 ext 读好（文件形状 `{"hooks": {…}}`），runtime 在
-//! 插件加载后经 [`crate::HookEngine::register_plugins`] 交进来。与设置快照分开登记：入口层换设置
-//! 快照时不会冲掉插件 hooks。
+//! 插件的 `hooks/hooks.json` 与 manifest `hooks` 由 ext 读好（文件形状 `{"hooks": {…}}`），runtime 在构造引擎时经
+//! [`crate::HookEngine::with_plugins`] 一次交进来。与设置快照分开：入口层换设置快照时不会冲掉插件 hooks。
 
+use std::sync::Arc;
+
+use rust_cli_base::plugin::PluginContext;
 use serde_json::Value;
 
 use crate::config::{HookCommand, HooksSettings};
@@ -11,24 +13,23 @@ use crate::config::{HookCommand, HooksSettings};
 /// 一个插件的 hooks。
 #[derive(Debug, Clone, PartialEq)]
 pub struct PluginHooks {
-    pub plugin: String,
-    /// 插件目录（`${CLAUDE_PLUGIN_ROOT}`）。
-    pub root: String,
-    /// 全部文件按顺序合并；command hook 都带着插件目录。
+    /// 插件的上下文（`${*_PLUGIN_ROOT}`、数据目录、配置值），每个 command hook 都带着它。
+    pub context: Arc<PluginContext>,
+    /// 全部文件按顺序合并。
     pub settings: HooksSettings,
 }
 
 impl PluginHooks {
     /// 合并一个插件的 hooks 文件：同一事件的 matcher 按文件顺序拼接，
     /// `hooks` 为空的 matcher 跳过。返回值与警告。
-    pub fn from_json(plugin: &str, root: &str, files: &[Value]) -> (Self, Vec<String>) {
+    pub fn from_json(context: Arc<PluginContext>, files: &[Value]) -> (Self, Vec<String>) {
         let mut settings = HooksSettings::default();
         let mut warnings = Vec::new();
         for file in files {
             let (parsed, more) = HooksSettings::from_json(file);
             warnings.extend(
                 more.into_iter()
-                    .map(|warning| format!("{plugin}: {warning}")),
+                    .map(|warning| format!("{}: {warning}", context.name)),
             );
             for (event, matchers) in parsed.hooks {
                 let mut matchers: Vec<_> = matchers
@@ -37,7 +38,7 @@ impl PluginHooks {
                     .collect();
                 for hook in matchers.iter_mut().flat_map(|matcher| &mut matcher.hooks) {
                     if let HookCommand::Command(command) = hook {
-                        command.plugin_root = Some(root.to_owned());
+                        command.plugin = Some(context.clone());
                     }
                 }
                 match settings.hooks.iter_mut().find(|(known, _)| *known == event) {
@@ -47,14 +48,7 @@ impl PluginHooks {
                 }
             }
         }
-        (
-            Self {
-                plugin: plugin.to_owned(),
-                root: root.to_owned(),
-                settings,
-            },
-            warnings,
-        )
+        (Self { context, settings }, warnings)
     }
 }
 

@@ -9,8 +9,10 @@ use rust_cli_kernel_api::model::{ModelError, ModelSelection};
 use std::sync::Arc;
 
 use rust_cli_kernel_api::provider::{
-    Credential, EndpointQuery, ModelCapabilities, ModelEndpoint, ModelEndpoints, WireProtocol,
+    Credential, EndpointAccess, EndpointQuery, ModelCapabilities, ModelEndpoint, ModelEndpoints,
+    WireProtocol,
 };
+use serde_json::Value;
 
 /// 显式给出的 Anthropic 端点（入口从 `ZCODE_MODEL_BASE_URL` / `ZCODE_API_KEY` 构造）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,8 +35,8 @@ impl From<AnthropicEndpoint> for ModelEndpoint {
             credential: Credential::ApiKey(endpoint.api_key),
             headers: Vec::new(),
             body_patches: Vec::new(),
-            // 没有能力来源时（测试）按缺省的语义：对话中间的 system 消息原样发出，模型接受图片
-            // 与 PDF。入口给了能力来源（[`FixedEndpoint::with_capabilities`]）时每次按模型改写。
+            // 没有规则时（测试）按缺省的语义：对话中间的 system 消息原样发出，模型接受图片
+            // 与 PDF。入口给了规则（[`FixedEndpoint::with_rules`]）时每次按模型改写。
             capabilities: ModelCapabilities {
                 supports_mid_conversation_system: true,
                 supports_image: true,
@@ -42,51 +44,75 @@ impl From<AnthropicEndpoint> for ModelEndpoint {
                 ..ModelCapabilities::default()
             },
             renewable: false,
+            binding: None,
+            single_use: false,
+            // 显式覆盖的端点不来自 Provider 配置：没有接入方式（请求处理按 base URL 判定）
+            access: EndpointAccess::default(),
         }
     }
 }
 
-/// 按模型 ID 给出能力（显式覆盖：入口用内置配置的通用规则算，docs/specs/rust-cli/model.md §6、§11）。
-pub type CapabilityRules = Arc<dyn Fn(&str) -> ModelCapabilities + Send + Sync>;
+/// 显式覆盖的规则（入口用内置配置的通用规则算，docs/specs/rust-cli/model.md §6、§9、§11；model-options.md §12.3）：
+/// 按选择里的模型给能力、档位与请求补丁（`/model` 可以换模型）。
+pub trait EndpointRules: Send + Sync {
+    fn capabilities(&self, model: &str) -> ModelCapabilities;
+    /// 可选的档位；答不出时 None。
+    fn reasoning_levels(&self, model: &str) -> Option<Vec<String>>;
+    /// 这次请求的补丁（`output_limit` 是查询交来的上限，[`EndpointQuery::output_limit`]）。
+    fn patches(
+        &self,
+        selection: &ModelSelection,
+        output_limit: Option<u64>,
+    ) -> Result<Vec<Value>, ModelError>;
+}
 
 /// 固定端点：每次请求都给同一份，请求体的 `model` 取选择里的模型。
 pub struct FixedEndpoint {
     template: ModelEndpoint,
-    capabilities: Option<CapabilityRules>,
+    rules: Option<Arc<dyn EndpointRules>>,
 }
 
 impl FixedEndpoint {
     pub fn new(template: impl Into<ModelEndpoint>) -> Self {
         Self {
             template: template.into(),
-            capabilities: None,
+            rules: None,
         }
     }
 
-    /// 能力来源（修复线 F23）：端点上的能力项与 [`ModelEndpoints::capabilities`] 都按选择里的模型从它取，
-    /// 不再写死（`/model` 可以换模型）。
-    pub fn with_capabilities(mut self, rules: CapabilityRules) -> Self {
-        self.capabilities = Some(rules);
+    /// 规则（修复线 F23 的能力；MO-3 起还有档位与补丁）：端点上的能力项与补丁、[`ModelEndpoints::capabilities`] 与
+    /// [`ModelEndpoints::reasoning_levels`] 都按选择里的模型从它取。
+    ///
+    /// 修改（MO-3）：以前只有能力来源，显式覆盖一律没有补丁，没有卡片的模型（GLM 等）一个推理字段都不发。
+    pub fn with_rules(mut self, rules: Arc<dyn EndpointRules>) -> Self {
+        self.rules = Some(rules);
         self
     }
 }
 
 #[async_trait]
 impl ModelEndpoints for FixedEndpoint {
-    /// 固定端点没有补丁、凭据不会换：只看查询里的选择。
+    /// 凭据不会换：只看查询里的选择与上限。
     async fn endpoint(&self, query: EndpointQuery<'_>) -> Result<ModelEndpoint, ModelError> {
         let mut endpoint = self.template.clone();
         endpoint.model.clone_from(&query.selection.model);
-        if let Some(rules) = &self.capabilities {
-            endpoint.capabilities = rules(&query.selection.model);
+        if let Some(rules) = &self.rules {
+            endpoint.capabilities = rules.capabilities(&query.selection.model);
+            endpoint.body_patches = rules.patches(query.selection, query.output_limit)?;
         }
         Ok(endpoint)
     }
 
     async fn capabilities(&self, selection: &ModelSelection) -> Option<ModelCapabilities> {
-        self.capabilities
+        self.rules
             .as_ref()
-            .map(|rules| rules(&selection.model))
+            .map(|rules| rules.capabilities(&selection.model))
+    }
+
+    async fn reasoning_levels(&self, selection: &ModelSelection) -> Option<Vec<String>> {
+        self.rules
+            .as_ref()
+            .and_then(|rules| rules.reasoning_levels(&selection.model))
     }
 }
 

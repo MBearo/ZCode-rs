@@ -5,7 +5,6 @@ use rusqlite::Connection;
 use rust_cli_kernel_api::metering::{LastRequest, RequestStats};
 use rust_cli_kernel_api::store::StoreError;
 
-use crate::OrStorage;
 use crate::repo::usage_reports as reports;
 
 fn count(value: i64) -> u64 {
@@ -13,9 +12,9 @@ fn count(value: i64) -> u64 {
 }
 
 pub fn request_stats(conn: &Connection, session: &str) -> Result<RequestStats, StoreError> {
-    let totals = reports::request_totals(conn, session).storage()?;
+    let totals = reports::request_totals(conn, session).map_err(crate::storage)?;
     let last = reports::last_request(conn, session)
-        .storage()?
+        .map_err(crate::storage)?
         .map(|row| LastRequest {
             output_tokens: row.output_tokens.map(count),
             duration_ms: row.duration_ms.map(count),

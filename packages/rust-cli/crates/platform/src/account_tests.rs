@@ -1,12 +1,14 @@
 //! 官方账号模型的 overlay 与请求期凭据（platform.md §5），键名与 Node 独立 CLI 相同。
 
+use std::sync::Arc;
+
 use rust_cli_paths::StoragePaths;
 use serde_json::json;
 
 use super::*;
-use crate::credentials::{Cipher, CredentialSecret, CredentialStore};
+use crate::credentials::testing::MemoryKeyStore;
+use crate::credentials::{CredentialSecret, CredentialStore};
 use crate::providers::BUNDLED_BUILTIN;
-use crate::test_support::write;
 
 const ZAI: &str = "account:zai-individual-coding-plan";
 const BIGMODEL: &str = "account:bigmodel-individual-coding-plan";
@@ -14,6 +16,7 @@ const BIGMODEL: &str = "account:bigmodel-individual-coding-plan";
 fn secret() -> CredentialSecret {
     CredentialSecret {
         explicit: Some(RedactedString::new("test-secret")),
+        explicit_file: None,
         platform: "linux".to_owned(),
         home: "/home/dev".to_owned(),
         username: "dev".to_owned(),
@@ -24,24 +27,20 @@ fn secret() -> CredentialSecret {
 async fn credentials(record: &[(&str, &str)]) -> (tempfile::TempDir, Credentials) {
     let dir = tempfile::tempdir().unwrap();
     let paths = StoragePaths::resolve(&Default::default(), dir.path(), dir.path());
-    let cipher = Cipher::new(&secret());
-    let encrypted: serde_json::Map<String, Value> = record
-        .iter()
-        .enumerate()
-        .map(|(index, (key, value))| {
-            let iv = [u8::try_from(index).unwrap(); 12];
-            (
-                (*key).to_owned(),
-                json!(cipher.encrypt_with_iv(value, iv).unwrap()),
-            )
+    let store = CredentialStore::new(
+        paths.credentials(),
+        &secret(),
+        Arc::new(MemoryKeyStore::default()),
+    );
+    store
+        .mutate(|credentials| {
+            for (key, value) in record {
+                credentials.set(key, value);
+            }
+            Ok(())
         })
-        .collect();
-    write(
-        paths.credentials().as_path(),
-        Value::Object(encrypted).to_string(),
-    )
-    .await;
-    let store = CredentialStore::new(paths.credentials(), &secret());
+        .await
+        .unwrap();
     let read = store.read().await.unwrap();
     (dir, read)
 }
@@ -85,11 +84,6 @@ fn keys_match_node() {
     assert_eq!(
         manual_key("account:x", "key-ab12"),
         "account-provider:coding-plan:account:x:account:key-ab12:api-key"
-    );
-    // encodeURIComponent 的保留字符与 UTF-8 编码。
-    assert_eq!(
-        encode_uri_component("a b/é!*'()~._-"),
-        "a%20b%2F%C3%A9!*'()~._-"
     );
 }
 
@@ -241,6 +235,7 @@ async fn plain_credentials(record: &[(&str, &str)]) -> (tempfile::TempDir, Crede
     let store = crate::credentials::CredentialStore::new(
         paths.credentials(),
         &crate::fake_server_tests::secret(),
+        crate::test_support::memory_keys(),
     );
     let credentials = store.read().await.unwrap();
     (dir, credentials)

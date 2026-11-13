@@ -26,6 +26,7 @@ async fn short_conversation_is_summarized_whole_without_a_tail() {
             true,
             &CancellationToken::new(),
             None,
+            &crate::Unmetered,
         )
         .await
         .unwrap();
@@ -67,6 +68,7 @@ async fn longer_conversation_keeps_the_last_round_verbatim() {
             true,
             &CancellationToken::new(),
             None,
+            &crate::Unmetered,
         )
         .await
         .unwrap();
@@ -97,6 +99,7 @@ async fn prompt_too_long_preserves_more_rounds_then_succeeds() {
             true,
             &CancellationToken::new(),
             None,
+            &crate::Unmetered,
         )
         .await
         .unwrap();
@@ -124,6 +127,7 @@ async fn not_enough_messages_and_exhaustion_use_the_user_texts() {
             true,
             &cancel,
             None,
+            &crate::Unmetered,
         )
         .await
         .unwrap_err();
@@ -135,7 +139,8 @@ async fn not_enough_messages_and_exhaustion_use_the_user_texts() {
                 &request(Vec::new(), CompactTrigger::Manual),
                 true,
                 &cancel,
-                None
+                None,
+                &crate::Unmetered
             )
             .await
             .unwrap_err()
@@ -157,6 +162,7 @@ async fn not_enough_messages_and_exhaustion_use_the_user_texts() {
             true,
             &cancel,
             None,
+            &crate::Unmetered,
         )
         .await
         .unwrap_err();
@@ -185,6 +191,7 @@ async fn recently_touched_files_are_reread_with_the_read_tool() {
             true,
             &CancellationToken::new(),
             None,
+            &crate::Unmetered,
         )
         .await
         .unwrap();

@@ -3,7 +3,7 @@
 use rust_cli_base::civil;
 
 use super::*;
-use crate::ui::{export, goal, notify, retry_status, usage_local_data};
+use crate::ui::{export, goal, notify, retry_status, stats_local_data};
 
 /// 收拢前的实现（逐字照抄，只改了名字）。
 mod old {
@@ -169,7 +169,7 @@ fn day_numbers_match_the_civil_calendar() {
     for day in first..=last {
         let (year, month, date) = civil::civil_from_days(day);
         let text = format!("{year:04}-{month:02}-{date:02}");
-        assert_eq!(usage_local_data::day_number(&text), Some(day), "{text}");
+        assert_eq!(stats_local_data::day_number(&text), Some(day), "{text}");
         assert_eq!(old::day_number(&text), Some(day), "{text}");
         // 周日为 0（1970-01-01 是周四）。
         assert_eq!(
@@ -180,7 +180,7 @@ fn day_numbers_match_the_civil_calendar() {
     }
     for text in ["", "2026", "2026-10", "2026-x-01", "2026-10-y"] {
         assert_eq!(
-            usage_local_data::day_number(text),
+            stats_local_data::day_number(text),
             old::day_number(text),
             "{text}"
         );

@@ -14,7 +14,7 @@ use super::*;
 pub(crate) fn activity(view: &SessionView) -> SessionActivity {
     if !view.pending.is_empty() {
         SessionActivity::NeedsInput
-    } else if view.running || !view.background.is_empty() {
+    } else if view.running.is_some() || !view.background.is_empty() {
         SessionActivity::Working
     } else {
         SessionActivity::Ready

@@ -80,7 +80,7 @@ fn list_lines(screen: &str, title: &str, last: &str) -> Vec<String> {
         .collect()
 }
 
-/// 打开 `/model`，选团队 B（当前是 fixture 的 scripted，在最后一项；往上一项），再打开一次看 `current` 在哪一项。返回两次
+/// 打开 `/model`，选团队 B（当前是 fixture 的 scripted，在最后一项；往上一项），再打开一次看 `✓` 在哪一项。返回两次
 /// 打开时的列表与模型端口。
 async fn pick_second_team(
     lang: &'static str,
@@ -109,13 +109,10 @@ async fn pick_second_team(
         // 等 footer 换成新模型（会话的 `ModelChanged` 到了）再重开：列表的 ✔ 取打开时视图里的选择，模型以内核为准
         // （tui.md §4.1）。缺陷修复（工作线 F87）：以前列表一关就重开，事件还没到时 ✔ 仍在 scripted 上，偶发失败。
         ui.wait("the session to switch the model", |s| {
-            !s.contains(title)
-                && s.lines()
-                    .last()
-                    .is_some_and(|footer| footer.contains(GLM_5_3_ACCOUNT))
+            !s.contains(title) && super::support::status_row(s).contains(GLM_5_3_ACCOUNT)
         })
         .await;
-        // 再打开：`current` 只在团队 B（同一 provider 与模型的团队 A 不算当前）。
+        // 再打开：`✓` 只在团队 B（同一 provider 与模型的团队 A 不算当前）。
         ui.submit("/model");
         let screen = ui.wait_for(title).await;
         record.lock().unwrap().1 = list_lines(&screen, title, "Fixture");
@@ -166,7 +163,8 @@ fn snapshot(lines: &[String], expected: &str) {
     assert_eq!(got, expected.trim_matches('\n'), "\n{got}");
 }
 
-// 照 Puffin 的模型选择器（tui-kit.md §4.2）：provider 列在前（宽到能分出各团队，§6）、模型 id、当前的后面 `current`；
+// 照 Puffin 的模型选择器（tui-kit.md §4.2）：provider 列在前（宽到能分出各团队，§6）、模型 id；在用的模型名前面紧贴 `✓`
+// （画在 provider 列末尾的两格里，2026-11-12 起；以前行尾写 `current`）；
 // 没有头一行、指针与搜索行（过滤的词在草稿里，tui-kit.md §4.0「板」；这里只比到 Fixture 那一行）。
 /// 选择器的第一行（没有头一行时从它起比）。
 const FIRST_ROW: &str = "BigModel Individual Coding Plan";
@@ -174,13 +172,13 @@ const EN_FIRST: &str = "
    BigModel Individual Coding Plan   <model>
    BigModel Team Plan · 团队 A       <model>
    BigModel Team Plan · 团队 B       <model>
-   Fixture                           scripted   current
+   Fixture                         ✓ scripted
 ";
 
 const EN_CHOSEN: &str = "
    BigModel Individual Coding Plan   <model>
    BigModel Team Plan · 团队 A       <model>
-   BigModel Team Plan · 团队 B       <model>    current
+   BigModel Team Plan · 团队 B     ✓ <model>
    Fixture                           scripted
 ";
 
@@ -188,12 +186,12 @@ const ZH_FIRST: &str = "
    BigModel Individual Coding Plan   <model>
    BigModel 团队套餐 · 团队 A        <model>
    BigModel 团队套餐 · 团队 B        <model>
-   Fixture                           scripted   当前
+   Fixture                         ✓ scripted
 ";
 
 const ZH_CHOSEN: &str = "
    BigModel Individual Coding Plan   <model>
    BigModel 团队套餐 · 团队 A        <model>
-   BigModel 团队套餐 · 团队 B        <model>    当前
+   BigModel 团队套餐 · 团队 B      ✓ <model>
    Fixture                           scripted
 ";

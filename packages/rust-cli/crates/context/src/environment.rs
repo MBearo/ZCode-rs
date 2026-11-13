@@ -9,7 +9,9 @@ use rust_cli_prompts::texts::{self, render};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::render::{Bullet, attachments, bullets, escape};
+use rust_cli_prompts::reminder::escape;
+
+use crate::render::{Bullet, attachments, bullets};
 
 pub(crate) const SOURCE: &str = "environment";
 

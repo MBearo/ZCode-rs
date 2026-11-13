@@ -11,8 +11,10 @@ use rust_cli_base::sync::LockUnpoisoned;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
+use rust_cli_kernel_api::admission::Refusal;
+use rust_cli_kernel_api::background::{OutputTail, OutputUnreadable};
 use rust_cli_kernel_api::env::{Origin, WorkspaceRef};
-use rust_cli_kernel_api::env_files::{ReadText, TextRead};
+use rust_cli_kernel_api::env_files::{ReadTail, ReadText, TextRead};
 use rust_cli_kernel_api::env_shell::{self, BackgroundStatus, BackgroundTask};
 use rust_cli_kernel_api::ids::{MachineName, SessionId};
 use rust_cli_kernel_api::machine::MachineEnv;
@@ -25,6 +27,11 @@ use crate::actor::Actor;
 
 /// 输出文件超过这个大小时不读（详情页只显示末尾）。
 const OUTPUT_MAX_BYTES: u64 = 1 << 20;
+
+/// UTF-8 的后续字节（`10xxxxxx`）：高两位是 `UTF8_CONTINUATION`；一个字符至多 3 个后续字节。
+const UTF8_CONTINUATION_MASK: u8 = 0b1100_0000;
+const UTF8_CONTINUATION: u8 = 0b1000_0000;
+const UTF8_MAX_CONTINUATION: usize = 3;
 
 /// 每台远端机器最后一次问到的后台命令（F96）：机器名 → 条目。锁只在取放时拿着，不跨 await。
 #[derive(Default)]
@@ -265,6 +272,68 @@ pub(crate) async fn shell_detail(
     })
 }
 
+/// 一项后台命令的输出文件最后至多 `tail_bytes` 字节（`work.bashOutput`，docs/specs/rust-cli/session-lifecycle.md §10.44）：按本机、
+/// 再按连上的远端机器找 `<outputs>/<任务>.output`（与 Shell 详情同一个顺序），哪台都没有时是 `NotFound`。只读末尾的字节
+/// （`Files::read_tail`），文件多大都能读（session-lifecycle.md §10.44）。在调用方的任务里跑，不占用 actor。
+pub(crate) async fn work_tail(
+    deps: &SessionDeps,
+    workspace: &WorkspaceRef,
+    session: &SessionId,
+    task: &str,
+    tail_bytes: usize,
+) -> Result<OutputTail, OutputUnreadable> {
+    for place in places(deps, workspace) {
+        let Some(dir) = place
+            .machine
+            .shell()
+            .shell_state(&place.workspace, session)
+            .await
+            .ok()
+            .and_then(|state| state.outputs)
+        else {
+            continue;
+        };
+        let path = output_path(&dir, task);
+        let request = ReadTail {
+            path: path.clone(),
+            max_bytes: tail_bytes as u64,
+        };
+        return match place
+            .machine
+            .files()
+            .read_tail(&place.workspace, request)
+            .await
+        {
+            Ok(tail) => {
+                let truncated = tail.total_bytes > tail.bytes.len() as u64;
+                Ok(OutputTail {
+                    path,
+                    text: tail_text(&tail.bytes, truncated),
+                    truncated,
+                })
+            }
+            Err(rust_cli_kernel_api::env::EnvError::NotFound { .. }) => continue,
+            Err(_) => Err(OutputUnreadable::Io),
+        };
+    }
+    Err(OutputUnreadable::NotFound)
+}
+
+/// 末尾的字节换成文字：切掉了前面（`cut`）、切口又落在多字节字符的中间时，去掉开头那几个后续字节（UTF-8 的后续字节是
+/// `10xxxxxx`，一个字符至多 3 个），从下一个字符开始；其余按 UTF-8 有损解码（坏字节换成替换字符）。
+fn tail_text(bytes: &[u8], cut: bool) -> String {
+    let start = if cut {
+        bytes
+            .iter()
+            .take(UTF8_MAX_CONTINUATION)
+            .take_while(|byte| (*byte & UTF8_CONTINUATION_MASK) == UTF8_CONTINUATION)
+            .count()
+    } else {
+        0
+    };
+    String::from_utf8_lossy(&bytes[start..]).into_owned()
+}
+
 /// 输出文件的末尾（最多 [`SHELL_DETAIL_LINES`] 行）与总行数；还没有文件时是空的，太大时不预览。
 async fn output_preview(place: &Place, path: &rust_cli_kernel_api::env::EnvPath) -> ShellOutput {
     let request = ReadText {
@@ -325,24 +394,31 @@ async fn output_tail(place: &Place, path: &rust_cli_kernel_api::env::EnvPath) ->
 }
 
 impl Actor {
-    /// `Command::StopTask`：用户停止一个后台任务，走 agents 的 TaskStop 路径。
-    pub(crate) async fn stop_task(&self, task: String) -> Ack {
+    /// 停一项后台任务，走 agents 的 TaskStop 路径（用户的 `/tasks` 与 v5 编辑之前的停止，§10.55）。`Err` 是给用户看的文字（找不到、不在跑）。
+    pub(crate) async fn stop_background(&self, task: &str) -> Result<String, String> {
         let operation = self.deps.operations.next(
             self.meta.workspace.environment.clone(),
             Origin::User {
                 session: Some(self.meta.id.clone()),
             },
         );
-        match self
-            .deps
+        self.deps
             .agents
-            .stop_task(&self.meta.id, &task, operation)
+            .stop_task(&self.meta.id, task, operation)
             .await
-        {
-            Ok(message) => Ack::Accepted {
-                result: CommandResult::Stopped { message },
-            },
-            Err(reason) => Ack::Rejected { reason },
+    }
+
+    /// `Command::StopTask`：用户停止一个后台任务，走 agents 的 TaskStop 路径。
+    pub(crate) async fn stop_task(&mut self, task: String) -> Ack {
+        match self.stop_background(&task).await {
+            Ok(message) => {
+                self.command_stopped(&task);
+                Ack::Accepted {
+                    result: CommandResult::Stopped { message },
+                }
+            }
+            // 找不到或不在跑（给用户看的文字由 agents 给出）。
+            Err(reason) => crate::actor::rejected(Refusal::NotFound, reason),
         }
     }
 }

@@ -43,8 +43,16 @@ impl App {
     /// 一格滚轮：按最上层的可滚动视图分发（tui-select.md §4.1）。列表类每格 1 项，滚动类按加速的行数。`/theme` 的列表
     /// 移了焦点时预览，交给 runner 重画（同按键，`slash_theme.rs` 的 `theme_preview`）。
     pub fn wheel(&mut self, down: bool) -> Option<Action> {
-        // 设置页不随滚轮动（Puffin 设置开着时滚轮进 `settings_key`，它不收）：页的行随选择滚到看得见。
+        // 设置页不随滚轮动（Puffin 设置开着时滚轮进 `settings_key`，它不收）：页的行随选择滚到看得见。只读的段（Status、Context、
+        // Stats，tui-panels.md §4.1）没有可选的行，滚轮滚它们的页；Details 跟着选中滚，滚轮不动它。
         if self.settings.is_some() {
+            let rows = self.pointer.wheel.rows() as isize;
+            if self
+                .settings_live()
+                .is_some_and(|live| live != super::settings::live::Live::Details)
+            {
+                self.live_scroll(if down { rows } else { -rows });
+            }
             return None;
         }
         let step: isize = if down { 1 } else { -1 };
@@ -65,17 +73,7 @@ impl App {
             }
             return None;
         }
-        // 统计的页：滚显示的标签，Context 不动选中（stats_page.rs）。
-        if self.stats_page_wheel(lines) {
-            return None;
-        }
         match &self.overlay {
-            Some(Overlay::Usage(_)) => {
-                let max_top = self.page_rows.1.saturating_sub(self.page_rows.0);
-                if let Some(Overlay::Usage(view)) = self.overlay.as_mut() {
-                    view.wheel(lines, max_top);
-                }
-            }
             Some(Overlay::Diff(_)) => self.diff_wheel(lines),
             Some(Overlay::List(_)) => {
                 if let Some(Overlay::List(list)) = self.overlay.as_mut() {

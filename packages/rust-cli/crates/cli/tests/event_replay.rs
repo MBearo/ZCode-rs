@@ -246,6 +246,7 @@ fn kernel(home: PathBuf, scratch: PathBuf, release: oneshot::Receiver<()>) -> Lo
                 fork_subagent: Some(false),
                 ..Default::default()
             },
+            additional_directories: Vec::new(),
         },
     )
 }
@@ -333,6 +334,9 @@ async fn a_late_subscriber_folds_the_same_screen_from_fewer_events() {
             selection: selection(),
             mode: PermissionMode::BypassPermissions,
             plan: false,
+            persistence: rust_cli_kernel_api::session_api::Persistence::Immediate,
+            additional_directories: Vec::new(),
+            preferences: Default::default(),
         })
         .await
         .unwrap();
@@ -343,8 +347,9 @@ async fn a_late_subscriber_folds_the_same_screen_from_fewer_events() {
             id: CommandId::new("cmd_1"),
             command: Command::Submit {
                 text: "go".to_owned(),
-                attachments: Vec::new(),
+                extras: Default::default(),
                 delivery: Delivery::Queue,
+                target: None,
             },
         })
         .await;

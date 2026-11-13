@@ -259,6 +259,15 @@ fn the_cli_config_and_the_hook_trust_store_follow_the_node_cli() {
         paths.hook_trust_store(None).as_path(),
         Path::new("/home/dev/.zcode/security/workspace-hook-trust-v1.json")
     );
+    // 工作区 MCP 的信任记录与它同一个目录（18-mcp-trust.md §12.3）
+    assert_eq!(
+        paths.mcp_trust_store(None).as_path(),
+        Path::new("/home/dev/.zcode/security/workspace-mcp-trust-v1.json")
+    );
+    assert_eq!(
+        paths.mcp_trust_store(Some("store")).as_path(),
+        Path::new("/home/dev/store/security/workspace-mcp-trust-v1.json")
+    );
     // 相对路径相对 home（不随 cwd 漂移），`~/` 展开，绝对路径原样，空白视为没有。
     assert_eq!(
         paths.hook_trust_store(Some("store")).as_path(),
@@ -352,4 +361,30 @@ fn the_telemetry_state_follows_the_data_base_dir() {
         moved.telemetry_lock().as_path(),
         Path::new("/data/.zcode/v2/telemetry-state.lock")
     );
+}
+
+/// 一个会话的文件位置（node-store.md §5.3）：Node 的四个子目录与两份模型轨迹在附件目录的上一层，任务清单在存储根下。
+#[test]
+fn session_data_lives_where_node_and_rust_write_it() {
+    let data = resolve(None, None).session_data("ses_1");
+    let dirs: Vec<&Path> = data.directories.iter().map(StoragePath::as_path).collect();
+    assert_eq!(
+        dirs,
+        [
+            Path::new("/home/dev/.zcode/cli/artifacts/ses_1"),
+            Path::new("/home/dev/.zcode/cli/exec/ses_1"),
+            Path::new("/home/dev/.zcode/cli/agents/ses_1"),
+            Path::new("/home/dev/.zcode/cli/sessions/ses_1"),
+        ]
+    );
+    let files: Vec<&Path> = data.files.iter().map(StoragePath::as_path).collect();
+    assert_eq!(
+        files,
+        [
+            Path::new("/home/dev/.zcode/cli/debug/model-io-ses_1.jsonl"),
+            Path::new("/home/dev/.zcode/cli/rollout/model-io-ses_1.jsonl"),
+            Path::new("/home/dev/.zcode/tasks/ses_1.json"),
+        ]
+    );
+    assert_eq!(data.root.as_path(), Path::new("/home/dev/.zcode"));
 }

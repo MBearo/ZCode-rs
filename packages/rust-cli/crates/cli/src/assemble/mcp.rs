@@ -4,8 +4,8 @@
 //! `--mcp-config` 是 `mcpServers` 的形状（`${VAR}` 展开）；文件经执行环境端口读。
 
 use rust_cli_ext::mcp::{
-    DEFAULT_CONNECT_WAIT_MS, McpScope, McpServer, McpSettings, McpStartup, parse_servers_keeping,
-    prewait_ms, required_servers, wait_for_deferrable,
+    DEFAULT_CONNECT_WAIT_MS, McpBatch, McpScope, McpServer, McpSettings, McpStartup,
+    parse_servers_keeping, prewait_ms, required_servers, wait_for_deferrable,
 };
 
 use crate::assemble::mcp_machines::McpBindings;
@@ -129,6 +129,15 @@ fn positive_ms(env: &EnvSnapshot, name: &str, default: u64) -> u64 {
         .and_then(|value| u64::try_from(value).ok())
         .filter(|value| *value > 0)
         .map_or(default, |value| value.min(MAX_MS))
+}
+
+/// 至少 1 的个数，缺省 `default`（ext.md §3.3.4：非有限值、0 与负数按没设）。
+fn positive_count(env: &EnvSnapshot, name: &str, default: usize) -> usize {
+    env.get(name)
+        .and_then(env_int)
+        .and_then(|value| usize::try_from(value).ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(default)
 }
 
 /// 三值布尔：`1` / `true` / `yes` / `on` 为真，`0` / `false` / `no` / `off`
@@ -288,6 +297,21 @@ pub(crate) async fn settings(
         // 握手的 `clientInfo.version`：入口的版本是唯一来源（docs/specs/rust-cli/version.md §4）。
         client_version: crate::VERSION.to_owned(),
         startup: startup(snapshot, (explicit, prewait), connect_timeout_ms, allowed),
+        // 首次连接同时进行的上限（ext.md §3.3.4）。
+        batch: McpBatch {
+            local: positive_count(
+                snapshot,
+                rust_cli_base::names::env::MCP_SERVER_CONNECTION_BATCH_SIZE,
+                defaults.batch.local,
+            ),
+            remote: positive_count(
+                snapshot,
+                rust_cli_base::names::env::MCP_REMOTE_SERVER_CONNECTION_BATCH_SIZE,
+                defaults.batch.remote,
+            ),
+        },
+        // 授权伪工具的远程会话那一段（ext.md §3.12.16）：同 TUI 判远程 shell 的规则
+        remote_shell: crate::frontends::tui_inputs::remote_shell(snapshot),
     }
 }
 

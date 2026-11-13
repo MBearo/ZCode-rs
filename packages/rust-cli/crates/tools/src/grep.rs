@@ -4,6 +4,7 @@
 //! 默认配置下不暴露这个工具（tools-files.md §1.1）。
 
 use async_trait::async_trait;
+use rust_cli_kernel_api::classifier::ClassifierInput;
 use rust_cli_kernel_api::env::EnvPath;
 use rust_cli_kernel_api::env_files::{FileKind, GrepMode, GrepOutcome, GrepSearch};
 use rust_cli_kernel_api::machine_param::MachineParam;
@@ -75,6 +76,10 @@ impl Default for GrepTool {
 
 #[async_trait]
 impl Tool for GrepTool {
+    fn classifier_input(&self, input: &Value) -> ClassifierInput {
+        crate::classifier_input::grep(input)
+    }
+
     fn name(&self) -> &str {
         NAME
     }

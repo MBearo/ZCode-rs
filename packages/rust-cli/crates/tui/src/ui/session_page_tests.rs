@@ -1,5 +1,6 @@
-//! Session 标签（tui-panels.md §4.1、§4.5）：`/status` 直接打开它，卡上 ⇥ 打开它，页上 ⇥ 换标签且各自的状态留着；行按
-//! 卡的排法，事实到了才有 MCP、账号、分支与 hooks；⏎ 复制会话 ID；查看子代理时写子代理，Context 不能去。
+//! 设置的 Status 段（tui-panels.md §4.1、§4.5；以前是统计的页的 Session 标签）：`/status` 打开它，esc 关上设置；`/status`、
+//! `/stats`、`/context` 不是别名；事实到了才有 MCP、账号、分支与 hooks；⏎ 复制会话 ID；查看子代理时写子代理。行照以前的页从
+//! 第 3 列起（设置的窗格排好之后去掉这 3 列，`settings/live.rs`）。
 use std::time::Instant;
 
 use crossterm::event::KeyCode;
@@ -15,8 +16,9 @@ use super::*;
 use crate::machines::{ExecutorInfo, MachineRow, MachineStatus};
 use crate::services::{Family, FamilyStatus, MemoryFile, PlanConnection};
 use crate::ui::agents::{AgentList, Viewing};
+use crate::ui::app::Action;
 use crate::ui::context_tree::tests::sample;
-use crate::ui::stats_page::StatsPage;
+use crate::ui::settings::page::Page;
 use crate::ui::test_support::{app, key};
 use crate::view::Transcript;
 
@@ -49,6 +51,7 @@ fn server(name: &str, state: McpServerState, tools: usize, reason: Option<&str>)
         reason: reason.map(str::to_owned),
         tools,
         machine: Default::default(),
+        auth: None,
     }
 }
 
@@ -94,80 +97,54 @@ fn text(app: &App, width: usize) -> Vec<String> {
         .collect()
 }
 
-/// 槽（经 `page_frame::body`：刚复制了时它换上那一句）。
-fn slot(app: &App) -> String {
-    crate::ui::page_frame::body(app, 100, Instant::now(), 0)
-        .and_then(|b| b.slot)
-        .unwrap_or_default()
+/// 设置的状态栏（最后一行）：右边是这一页的键，刚复制了时是那一句。
+/// 状态栏第 1 行（这一页的键）：倒数第 2 行，最后一行是目录与标题（tui-display.md §2.6）。
+fn keys(app: &mut App) -> String {
+    app.settings_frame(Instant::now(), 0, 100, 40)
+        .expect("the settings")
         .iter()
-        .map(|s| s.text.as_ref())
-        .collect()
+        .rev()
+        .nth(1)
+        .map(|l| StyledLine::plain(l).trim_end().to_owned())
+        .unwrap_or_default()
 }
 
-fn stats_page(app: &App) -> StatsPage {
-    match &app.overlay {
-        Some(Overlay::Card(Card::StatsPage(page))) => page.clone(),
-        other => panic!("not the page: {other:?}"),
-    }
-}
-
-/// `/status` 打开卡与 Session 标签，`/stats all` 打开 Context，`/stats` 只开卡；esc 都回到卡。
+/// `/status` 打开设置的 Status 段（页有焦点）、要问它的计数与事实；esc 关上设置。`/stats`、`/context` 是别的段，不问事实。
 #[test]
-fn status_opens_the_session_tab_and_esc_goes_back_to_the_card() {
+fn status_opens_its_settings_section() {
     let mut app = started();
     assert_eq!(app.slash("/status"), Some(Action::CountContext));
-    assert_eq!(app.stats_tab(), Some(Tab::Session));
+    let ui = app.settings.as_ref().expect("the settings");
+    assert_eq!(ui.page(), Page::Top("status"));
+    assert!(!ui.in_list);
     assert!(app.session_facts_wanted());
-    app.card_key(key(KeyCode::Esc));
-    assert!(matches!(app.overlay, Some(Overlay::Card(Card::Stats(_)))));
+    app.settings_key(key(KeyCode::Esc));
+    assert!(app.settings.is_none());
     assert!(!app.session_facts_wanted());
-    let _ = app.slash("/stats all");
-    assert_eq!(app.stats_tab(), Some(Tab::Context));
-    assert!(!app.session_facts_wanted(), "only the Session tab asks");
-    app.overlay = None;
     let _ = app.slash("/stats");
-    assert!(matches!(app.overlay, Some(Overlay::Card(Card::Stats(_)))));
+    assert_eq!(app.settings.as_ref().unwrap().page(), Page::Top("stats"));
+    assert!(!app.session_facts_wanted());
+    let _ = app.slash("/context");
+    assert_eq!(app.settings.as_ref().unwrap().page(), Page::Top("context"));
+    assert!(!app.session_facts_wanted(), "only Status asks");
 }
 
-/// 卡的槽是 `⏎ context  ⇥ session`；卡上 ⇥ 打开 Session 并要问它的事实；页上 ⇥ 换标签，Context 的开合留着。
+/// 状态栏右边是 Status 的键：`⏎ copy id`，没有以前的 `⇥ context`。
 #[test]
-fn tab_moves_between_the_tabs_and_keeps_each_ones_state() {
+fn the_status_keys_have_copy_id_and_no_tab() {
     let mut app = started();
-    let _ = app.open_stats();
-    let card_slot: String = app
-        .card_layer(100, 0, 0)
-        .expect("the card")
-        .1
-        .iter()
-        .map(|s| s.text.as_ref())
-        .collect();
-    assert!(card_slot.contains("context"), "{card_slot}");
-    assert!(card_slot.contains("session"), "{card_slot}");
-    assert_eq!(
-        app.card_key(key(KeyCode::Tab)),
-        Some(Some(Action::SessionFacts))
-    );
-    assert_eq!(app.stats_tab(), Some(Tab::Session));
-    assert!(slot(&app).contains("copy id"), "{}", slot(&app));
-    assert!(slot(&app).contains("context"), "{}", slot(&app));
-    // 去 Context，打开一行，再来回一次：开着的仍开着。
-    app.context_counted(Some(SessionId::new(ID)), Ok(sample()), Instant::now(), 0);
-    assert_eq!(app.card_key(key(KeyCode::Tab)), Some(None));
-    assert_eq!(app.stats_tab(), Some(Tab::Context));
-    assert!(slot(&app).contains("session"), "{}", slot(&app));
-    app.card_key(key(KeyCode::Right));
-    assert_eq!(stats_page(&app).context.open.len(), 1);
-    assert_eq!(
-        app.card_key(key(KeyCode::Tab)),
-        Some(Some(Action::SessionFacts))
-    );
-    app.card_key(key(KeyCode::Tab));
-    assert_eq!(stats_page(&app).context.open.len(), 1);
+    let _ = app.slash("/status");
+    let keys = keys(&mut app);
+    assert!(keys.contains("⏎ copy id"), "{keys}");
+    assert!(keys.contains("esc close"), "{keys}");
+    // 左边是模式的 `⇧⇥`；右边这一页的键里没有 ⇥。
+    let right = &keys[keys.find("↑↓ scroll").expect("the page keys")..];
+    assert!(!right.contains('⇥'), "{keys}");
 }
 
-/// 面包屑的右端是两个标签；行按 §4.5：标题、完整的 ID、模型与窗口、账号、模式、目录与分支、版本与新版本、MCP、规则文件、hooks。
+/// 行按 §4.5：标题、完整的 ID、模型与窗口、账号、模式、目录与分支、版本与新版本、MCP、规则文件、hooks。
 #[test]
-fn the_session_tab_lists_the_facts() {
+fn the_status_section_lists_the_facts() {
     let mut app = started();
     titled(&mut app);
     app.newer_release = Some("0.1.85".into());
@@ -176,7 +153,7 @@ fn the_session_tab_lists_the_facts() {
         display: "~/.zcode/AGENTS.md".into(),
         path: "/Users/dev/.zcode/AGENTS.md".into(),
     }];
-    let _ = app.open_stats_page(Tab::Session);
+    let _ = app.slash("/status");
     let before = text(&app, 100);
     assert!(
         before.iter().any(|l| l == "   Checking the servers…"),
@@ -189,8 +166,8 @@ fn the_session_tab_lists_the_facts() {
     let has = |want: &str| {
         assert!(lines.iter().any(|l| l == want), "{want:?} in {lines:#?}");
     };
-    assert!(lines[1].starts_with("   Stats  ›  Session"), "{lines:#?}");
-    assert!(lines[1].ends_with("Context   Session"), "{lines:#?}");
+    // 没有面包屑：设置页有自己的（以前是 `Stats  ›  Session` 与两个标签）。
+    assert!(!lines.iter().any(|l| l.contains("Stats  ›")), "{lines:#?}");
     has("   Session    Fix the footer spacing");
     has(&format!("              {ID}"));
     has("   Model      scripted   Z.ai");
@@ -303,25 +280,25 @@ fn machines_are_listed_when_there_are_any() {
     );
 }
 
-/// ⏎ 复制完整的会话 ID，槽里说一句到下一个键；没有会话时 ⏎ 什么也不做、槽里没有它。
+/// ⏎ 复制完整的会话 ID，状态栏右边说一句到下一个键；没有会话时 ⏎ 什么也不做、状态栏里没有它。
 #[test]
 fn enter_copies_the_session_id() {
     let mut main = started();
-    let _ = main.open_stats_page(Tab::Session);
+    let _ = main.slash("/status");
     assert_eq!(
-        main.card_key(key(KeyCode::Enter)),
-        Some(Some(Action::Copy(ID.into())))
+        main.settings_key(key(KeyCode::Enter)),
+        Some(Action::Copy(ID.into()))
     );
-    assert_eq!(slot(&main), "Copied the session ID");
+    assert!(keys(&mut main).ends_with("Copied the session ID"));
     let mut fresh = app();
-    let _ = fresh.open_stats_page(Tab::Session);
-    assert_eq!(fresh.card_key(key(KeyCode::Enter)), Some(None));
-    assert!(!slot(&fresh).contains("copy id"), "{}", slot(&fresh));
+    let _ = fresh.slash("/status");
+    assert_eq!(fresh.settings_key(key(KeyCode::Enter)), None);
+    assert!(!keys(&mut fresh).contains("copy id"));
 }
 
-/// 查看子代理时：写子代理的会话，Context 是 line 色、⇥ 不去它；不问事实（它们是主会话的）。
+/// 查看子代理时：写子代理的会话；不问事实与计数（它们是主会话的）。
 #[test]
-fn while_viewing_a_subagent_the_tab_shows_the_subagent() {
+fn while_viewing_a_subagent_status_shows_the_subagent() {
     let mut app = started();
     titled(&mut app);
     app.snapshots.agents = AgentList {
@@ -340,6 +317,9 @@ fn while_viewing_a_subagent_the_tab_shows_the_subagent() {
             activity: None,
             parked: false,
             machine: Default::default(),
+            tool_use: None,
+            started_at_ms: 0,
+            ended_at_ms: None,
         }],
         at: Some(0),
         shown: 0,
@@ -358,15 +338,9 @@ fn while_viewing_a_subagent_the_tab_shows_the_subagent() {
             crate::view::test_workspace(),
         ),
     });
-    // 卡上 ⏎ 不开 Context；⇥ 开 Session。
-    let _ = app.open_stats();
-    assert_eq!(app.card_key(key(KeyCode::Enter)), Some(None));
-    assert!(matches!(app.overlay, Some(Overlay::Card(Card::Stats(_)))));
-    app.card_key(key(KeyCode::Tab));
-    assert_eq!(app.stats_tab(), Some(Tab::Session));
+    let _ = app.slash("/status");
     assert!(!app.session_facts_wanted());
-    assert_eq!(app.card_key(key(KeyCode::Tab)), Some(None));
-    assert_eq!(app.stats_tab(), Some(Tab::Session));
+    assert_eq!(app.context_wanted(), None);
     let lines = text(&app, 100);
     assert!(
         lines
@@ -387,10 +361,9 @@ fn while_viewing_a_subagent_the_tab_shows_the_subagent() {
     );
     assert!(!lines.iter().any(|l| l.starts_with("   Directory")));
     assert_eq!(
-        app.card_key(key(KeyCode::Enter)),
-        Some(Some(Action::Copy("sess_child".into())))
+        app.settings_key(key(KeyCode::Enter)),
+        Some(Action::Copy("sess_child".into()))
     );
-    assert!(!slot(&app).contains("context"), "{}", slot(&app));
 }
 
 /// 自己加的 provider 写目录里的名字，不写它的 UUID；长的服务器名字把第二列推后（至多行宽的一半）；规则文件的种类对齐。

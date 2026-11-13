@@ -40,3 +40,11 @@ fn truncation_matches_the_old_copies() {
     }
     assert!(matches!(truncate_utf16("short", 60), Cow::Borrowed(_)));
 }
+
+#[test]
+fn subsequences_keep_the_order() {
+    assert!(is_subsequence("gco", "git-checkout"));
+    assert!(is_subsequence("", "x"));
+    assert!(!is_subsequence("ocg", "git-checkout"));
+    assert!(!is_subsequence("xx", "x"));
+}

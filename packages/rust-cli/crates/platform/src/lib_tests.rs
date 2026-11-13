@@ -1,6 +1,7 @@
 //! 平台层对内核暴露的两个端口（platform.md §4）：目录、默认选择与每请求的端点。
 
 use rust_cli_base::{hosts, models};
+use rust_cli_kernel_api::provider::EndpointAccess;
 use serde_json::json;
 
 use super::*;
@@ -13,6 +14,7 @@ const IDENTITY: &str = "key-0123456789abcdef01234567";
 fn secret() -> CredentialSecret {
     CredentialSecret {
         explicit: Some(RedactedString::new("test-secret")),
+        explicit_file: None,
         platform: "linux".to_owned(),
         home: "/home/dev".to_owned(),
         username: "dev".to_owned(),
@@ -59,6 +61,42 @@ async fn the_catalog_and_default_come_from_the_configuration() {
     );
 }
 
+/// serve（docs/specs/rust-cli/multi-tenant.md §6）：每一轮的个人 provider 配置由握手给出，只在内存里用。
+/// 目录与缺省选择同读文件时一样；provider 配置文件既不读也不写。
+#[tokio::test]
+async fn an_inline_personal_configuration_replaces_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = StoragePaths::resolve(&Default::default(), dir.path(), dir.path());
+    let services = crate::test_support::offline_services().await;
+    let platform = Platform::new(&paths, &secret(), services)
+        .with_personal_config(PERSONAL.as_bytes().to_vec());
+    let catalog = platform.catalog().await;
+    let names: Vec<String> = catalog
+        .models
+        .iter()
+        .map(|model| format!("{}/{}", model.provider, model.model))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            format!("personal:responses/{}", models::GPT_5_4),
+            format!("personal:gateway/{}", models::GLM_5),
+            "personal:gateway/custom-chat".to_owned(),
+            format!("personal:anthropic/{}", models::OPUS_5),
+        ]
+    );
+    assert_eq!(
+        platform.default_selection().await,
+        Some(selection("personal:gateway", "custom-chat", Some("low")))
+    );
+    assert!(
+        rust_cli_fs::read_optional(paths.provider_config().as_path())
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
 #[tokio::test]
 async fn api_key_providers_resolve_with_headers_and_patches() {
     let dir = tempfile::tempdir().unwrap();
@@ -87,6 +125,14 @@ async fn api_key_providers_resolve_with_headers_and_patches() {
         json!({"max_completion_tokens": 8192})
     );
     assert!(!endpoint.renewable && !endpoint.capabilities.supports_mid_conversation_system);
+    // 接入方式原样进端点（model.md §5.4：入口注入的请求处理据它判定）。
+    assert_eq!(
+        endpoint.access,
+        EndpointAccess {
+            kind: "api-key".to_owned(),
+            mode: String::new(),
+        }
+    );
     // `inputFormat.supportsImage` 为假：适配器把图片换成占位文字（model.md §10.5）。
     assert!(!endpoint.capabilities.supports_image);
 
@@ -117,6 +163,24 @@ async fn api_key_providers_resolve_with_headers_and_patches() {
         )))
         .await;
     assert!(matches!(missing, Err(ModelError::InvalidRequest { .. })));
+}
+
+/// 档位查询（MODEL-OPTIONS 的 MO-2，model-options.md §12.2）：模板的档位按配置顺序，与目录项相同；不在快照里的模型答不出。
+#[tokio::test]
+async fn reasoning_levels_come_from_the_template() {
+    let dir = tempfile::tempdir().unwrap();
+    let (platform, _paths) = platform(dir.path()).await;
+    let catalog = platform.catalog().await;
+    let gateway = selection("personal:gateway", models::GLM_5, None);
+    let listed = catalog
+        .models
+        .iter()
+        .find(|entry| entry.provider == gateway.provider && entry.model == gateway.model)
+        .map(|entry| entry.reasoning_levels.clone());
+    assert!(listed.as_ref().is_some_and(|levels| !levels.is_empty()));
+    assert_eq!(platform.reasoning_levels(&gateway).await, listed);
+    let gone = selection("personal:gateway", "gone", None);
+    assert_eq!(platform.reasoning_levels(&gone).await, None);
 }
 
 /// 请求交来的输出上限进 `maxOutputTokens` 补丁的输入（工作线 F95，platform.md §3.3）：取配置的 max、
@@ -184,6 +248,13 @@ async fn account_models_take_the_credential_on_every_request() {
     );
     assert!(first.renewable);
     assert_eq!(first.base_url, hosts::ZAI_ANTHROPIC);
+    assert_eq!(
+        first.access,
+        EndpointAccess {
+            kind: "zhipu-account".to_owned(),
+            mode: "individual-coding-plan".to_owned(),
+        }
+    );
     // 同一个 key 被拒：不能续期。
     assert!(matches!(
         platform
@@ -231,6 +302,8 @@ impl rust_cli_kernel_api::provider::HeaderSource for Supplied {
         Ok(rust_cli_kernel_api::provider::SuppliedAuth {
             api_key: Some(RedactedString::new(format!("sk-host-{count}"))),
             headers: vec![("x-host-sign".to_owned(), RedactedString::new("signed"))],
+            binding: Some(format!("scope-{count}")),
+            single_use: false,
         })
     }
 }
@@ -254,13 +327,17 @@ async fn an_injected_header_source_supplies_account_credentials() {
     .await;
     let select = selection(ZAI, models::GLM_5_3_ACCOUNT, Some("high"));
     let session = rust_cli_kernel_api::ids::SessionId::new("session_1");
+    let root = rust_cli_kernel_api::ids::SessionId::new("session_root");
     let first = platform
         .endpoint(EndpointQuery {
             session: Some(&session),
+            root: Some(&root),
             ..EndpointQuery::new(&select)
         })
         .await
         .unwrap();
+    // 来源给的绑定跟着凭据进端点，平台层不解释它（platform.md §5.3）
+    assert_eq!(first.binding.as_deref(), Some("scope-1"));
     assert_eq!(
         first.credential,
         Credential::ApiKey(RedactedString::new("sk-host-1"))
@@ -292,11 +369,17 @@ async fn an_injected_header_source_supplies_account_credentials() {
     let seen = source.0.lock().unwrap().clone();
     assert_eq!(seen.len(), 2);
     assert_eq!(seen[0].session, Some(session.clone()));
-    assert_eq!(seen[0].rejected_fingerprint, None);
+    assert_eq!(seen[0].root, Some(root.clone()));
+    assert_eq!(seen[0].rejected, None);
+    // 401 之后：被拒凭据的指纹与它的绑定一起带回来源
     assert_eq!(
-        seen[1].rejected_fingerprint.as_deref(),
-        Some(token::fingerprint("sk-host-1").as_str())
+        seen[1].rejected,
+        Some(rust_cli_kernel_api::provider::RejectedCredential {
+            fingerprint: token::fingerprint("sk-host-1"),
+            binding: Some("scope-1".to_owned()),
+        })
     );
+    assert_eq!(renewed.binding.as_deref(), Some("scope-2"));
     assert!(!seen[0].account_type.is_empty() && !seen[0].mode.is_empty());
     // API key 的 provider 照旧用配置里的 key，不问来源。
     let personal = platform
@@ -308,6 +391,56 @@ async fn an_injected_header_source_supplies_account_credentials() {
         .unwrap();
     assert!(matches!(personal.credential, Credential::ApiKey(_)));
     assert_eq!(source.0.lock().unwrap().len(), 2);
+}
+
+/// 拒绝访问之后再问（platform.md §5.3）：有来源时把事实转给它（不带被拒的凭据）；没有来源时直接失败，不读凭据文件。
+#[tokio::test]
+async fn an_access_denial_goes_to_the_source_and_fails_without_one() {
+    let denied = rust_cli_kernel_api::provider::AccessDenial {
+        status: Some(403),
+        code: Some("1311".to_owned()),
+    };
+    let select = selection(ZAI, models::GLM_5_3_ACCOUNT, Some("high"));
+    let dir = tempfile::tempdir().unwrap();
+    // 没有来源、也没有凭据文件：读了文件会报没登录，这里先于一切 IO 失败
+    let (own, _) = platform(dir.path()).await;
+    let refused = own
+        .endpoint(EndpointQuery {
+            denied: Some(&denied),
+            ..EndpointQuery::new(&select)
+        })
+        .await;
+    assert!(
+        matches!(&refused, Err(ModelError::Authentication { message }) if message.contains("access denial")),
+        "{refused:?}"
+    );
+    let source = Arc::new(Supplied(std::sync::Mutex::new(Vec::new())));
+    let (platform, paths) = platform(dir.path()).await;
+    let platform = platform.with_header_source(source.clone());
+    write(
+        paths.credentials().as_path(),
+        json!({
+            account::identity_key(ZAI): IDENTITY,
+            account::source_key(ZAI): "manual",
+            account::manual_key(ZAI, IDENTITY): "sk-own",
+        })
+        .to_string(),
+    )
+    .await;
+    let endpoint = platform
+        .endpoint(EndpointQuery {
+            denied: Some(&denied),
+            ..EndpointQuery::new(&select)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        endpoint.credential,
+        Credential::ApiKey(RedactedString::new("sk-host-1"))
+    );
+    let seen = source.0.lock().unwrap().clone();
+    assert_eq!(seen[0].denied, Some(denied));
+    assert_eq!(seen[0].rejected, None);
 }
 
 /// 修复线 F61（platform.md §4）：压缩的上限同步读已发布的快照——还没取过目录时答不出；取过之后是配置的

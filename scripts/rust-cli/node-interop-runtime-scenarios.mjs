@@ -300,6 +300,21 @@ async function fileRewinds(ctx) {
     true,
   );
   await step("node", session, `F5 [[read ${a}]]`);
+  // 回合记录里的文件改动（PROJ-FACTS，session-lifecycle.md §10.42）：rust-cli 在回合末按这个回合的 checkpoint 算一次（每个文件最早的写入前 →
+  // 最后的写入后），与 Node 的冷读摘要同值。F6 在一个回合里把同一个新文件写两次：每次写入的增删加起来是 +3/−1，两边都是 +2/−0。
+  // F3 被 rust-cli 撤销过：两边都留着当时的改动（Node 的摘要不看撤销，回合记录是回合结束时写的）。
+  const c = join(layout.work, "f12-c.txt");
+  await step("rust", session, `F6 [[write ${c}|one\\ntwo\\n]] [[write ${c}|one\\n2\\n]]`);
+  check("files: F6 wrote the file twice", await content(c), "one\n2\n");
+  const f6 = await userMessage(ctx, session, "F6 ");
+  const recorded = await ctx.rustTurnFiles(session);
+  const cold = await ctx.nodeChangeSummaries(session);
+  check(
+    "files: rust-cli turn records hold the change summary of Node's cold read (F1, F3, F6)",
+    [prompts[0], prompts[2], f6].map((id) => recorded.get(id) ?? null),
+    [prompts[0], prompts[2], f6].map((id) => cold.get(id) ?? null),
+  );
+  check("files: F6 counts from the first before to the last after", recorded.get(f6), [[c, 2, 0]]);
   await settle(ctx, "files", [session]);
 }
 

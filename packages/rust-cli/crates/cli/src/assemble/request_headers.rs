@@ -51,11 +51,13 @@ pub(crate) fn facts(
             .unwrap_or_else(|| version.to_owned()),
         endpoint_origin: crate::assemble::origins::zcode_origin(&non_empty)?,
         release_channel: if test { "test" } else { "production" }.to_owned(),
-        locale: if cfg!(windows) {
-            None
-        } else {
-            Some(client_language(var))
-        },
+        // Host 拉起时给的界面语言优先（app-prefs.md §4.4，照 Node `resolveClientLanguageForHeaders`）：修 bug（R-SPAWN-ENV）：以前只按
+        // 进程的 locale，App 从 Dock 启动没有 `LANG` 时总是 en-US，界面选别的语言时模型请求里不跟。
+        locale: var(rust_cli_base::names::env::ZCODE_CLIENT_LANGUAGE)
+            .as_deref()
+            .and_then(rust_cli_model::printable)
+            .map(str::to_owned)
+            .or_else(|| (!cfg!(windows)).then(|| client_language(var))),
         time_zone: if cfg!(windows) {
             None
         } else {

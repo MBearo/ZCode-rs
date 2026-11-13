@@ -70,6 +70,7 @@ async fn a_cancelled_ask_is_withdrawn() {
     let request = InteractionRequest::Question {
         tool_use: ToolUseId::new("toolu_1"),
         questions: Value::Null,
+        asked_by: None,
     };
     cancel.cancel();
     let asked = ask::<QuestionAnswer>(&context, request).await;
@@ -90,6 +91,7 @@ async fn an_answer_of_another_kind_is_none() {
     let request = InteractionRequest::Question {
         tool_use: ToolUseId::new("toolu_1"),
         questions: Value::Null,
+        asked_by: None,
     };
     assert!(matches!(
         ask::<QuestionAnswer>(&context, request).await,

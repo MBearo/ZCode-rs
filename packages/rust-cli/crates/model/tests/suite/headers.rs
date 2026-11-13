@@ -13,7 +13,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use rust_cli_base::secret::RedactedString;
 use rust_cli_kernel_api::ids::{AgentId, RunId, SessionId};
 use rust_cli_kernel_api::model::QuerySource;
-use rust_cli_kernel_api::provider::{Credential, ModelCapabilities, ModelEndpoint, WireProtocol};
+use rust_cli_kernel_api::provider::{
+    Credential, EndpointAccess, ModelCapabilities, ModelEndpoint, WireProtocol,
+};
 use rust_cli_kernel_api::side_request::SideSource;
 use rust_cli_model::{
     FixedEndpoint, ProviderModel, RequestHeaders, RouteOptions, SourceFacts, source_headers,
@@ -40,6 +42,9 @@ fn endpoint(base_url: String, headers: &[(&str, &str)]) -> ModelEndpoint {
             ..ModelCapabilities::default()
         },
         renewable: false,
+        binding: None,
+        single_use: false,
+        access: EndpointAccess::default(),
     }
 }
 

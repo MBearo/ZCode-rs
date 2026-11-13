@@ -102,7 +102,28 @@ impl App {
         // ^T 的 `No tasks in this session. …` 同样留到下一个键（tui-tasks.md §3.1）。
         self.no_tasks = false;
         let before = self.composer.area.text().to_owned();
+        // 开着的任务列表上、筛选词为空时 ← 是回去：连发与刚打开之后的不算（tui-cockpit.md §3.5）。
+        let leaving = key.code == KeyCode::Left
+            && key.modifiers.is_empty()
+            && self.cockpit_open()
+            && before.is_empty();
+        if leaving && !self.keys.cockpit.admits(now) {
+            return None;
+        }
+        if key.code != KeyCode::Left {
+            self.keys.cockpit.other_key();
+        }
         let mut action = self.dispatch_key(key, now);
+        if leaving && !self.cockpit_open() {
+            self.keys.cockpit.fired(now);
+        }
+        // 删除键把草稿删空了：之后 2 s 里的第一下 ← 只提示（§3.5）。发送与 esc 清空不算：草稿里本来就没有要移的字。
+        let deleting = matches!(key.code, KeyCode::Backspace | KeyCode::Delete)
+            || keyboard::word_kill(&key).is_some()
+            || (keyboard::ctrl(&key) && matches!(key.code, KeyCode::Char('u' | 'k')));
+        if deleting && !before.is_empty() && self.composer.area.is_empty() {
+            self.keys.cockpit.emptied(now);
+        }
         // 打出命令后面的空格、草稿正好成了 `/model `、`/theme `：不等 ⏎，打开它的列表（draft_layer.rs `open_by_draft`）。
         // 用户报告（2026-10-31）：以前这两个列表只在 ⏎ 之后才出来，Puffin 在空格时就打开。
         if action.is_none()
@@ -286,9 +307,6 @@ impl App {
         if matches!(self.overlay, Some(Overlay::Trust(_))) {
             return self.trust_key(key, now);
         }
-        if matches!(self.overlay, Some(Overlay::Usage(_))) {
-            return self.usage_key(key);
-        }
         if matches!(self.overlay, Some(Overlay::YoloConfirm(_))) {
             return self.yolo_confirm_key(key);
         }
@@ -303,8 +321,12 @@ impl App {
             Overlay::List(list) => match list.on_key(key) {
                 Outcome::Pending => None,
                 Outcome::Closed => {
+                    // `/add-dir` 的确认框：esc 同「不加」（permission-updates.md §6.1）。
+                    let decline = (list.purpose == Purpose::AddDirectory)
+                        .then(|| list.items.last().map(|item| item.value.clone()))
+                        .flatten();
                     self.overlay = None;
-                    None
+                    decline.and_then(|choice| self.chosen(choice, None))
                 }
                 Outcome::Chosen { choice, level } => {
                     let purpose = list.purpose.clone();
@@ -320,7 +342,6 @@ impl App {
             Overlay::Diff(_)
             | Overlay::Trust(_)
             | Overlay::Tasks(_)
-            | Overlay::Usage(_)
             | Overlay::YoloConfirm(_)
             | Overlay::Machines(_)
             | Overlay::Card(_)
@@ -356,16 +377,22 @@ impl App {
             }
             Choice::ExportCopy => Some(Action::Manage(super::manage::Manage::ExportCopy)),
             Choice::ExportFile => Some(Action::Manage(super::manage::Manage::ExportName)),
+            Choice::Directory {
+                path,
+                directory,
+                answer,
+            } => self.answer_directory(path, &directory, answer),
             Choice::Theme(id) => self.set_theme(&id),
             // 与带参数的命令走同一条路径（tui-display.md §4.3、§4.4）：计划模式那一行开关计划模式，其余切换（完全访问先确认）。
             Choice::Mode(PermissionMode::Plan) => self.toggle_plan(),
-            Choice::Mode(mode) => self.switch_mode(mode, false),
+            Choice::Mode(mode) => self.switch_mode(mode),
         }
     }
 
     fn search_key(&mut self, key: KeyEvent) -> Option<Action> {
         let ctrl = keyboard::ctrl(&key);
         let (mut query, _) = self.composer.search.clone()?;
+        let word_kill = keyboard::word_kill(&key);
         match key.code {
             // esc / tab 采用；enter 采用并发送；ctrl+c 取消，输入框保持原样。
             KeyCode::Esc | KeyCode::Tab => self.composer.search_accept(),
@@ -375,6 +402,13 @@ impl App {
             }
             KeyCode::Char('c') if ctrl => self.composer.search = None,
             KeyCode::Char('r') if ctrl => self.composer.search_older(),
+            // 按词删除（tui-input.md §5）：以前 ctrl / alt 加 ⌫ 只删一个字素，ctrl+w 什么都不做。删后一个词：查询只在末尾
+            // 编辑，什么都不做（也不让 alt+d 打出 `d`）。
+            _ if word_kill == Some(keyboard::WordKill::Left) => {
+                super::line_edit::kill_word(&mut query);
+                self.composer.search_update(query);
+            }
+            _ if word_kill.is_some() => {}
             // 按字素删（架构整理 U12）：以前 `pop` 只删最后一个字符，组合字符与 emoji 剩下半个。
             KeyCode::Backspace => {
                 super::line_edit::backspace(&mut query);

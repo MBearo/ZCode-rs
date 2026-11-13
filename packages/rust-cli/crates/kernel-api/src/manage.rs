@@ -17,6 +17,16 @@ pub enum BackgroundKind {
     Monitor,
 }
 
+/// 执行环境的后台命令的种类 → 会话的后台工作的种类（开回合的后台工作，docs/specs/rust-cli/session-lifecycle.md §10.50）。
+impl From<crate::env_shell::BackgroundKind> for BackgroundKind {
+    fn from(kind: crate::env_shell::BackgroundKind) -> Self {
+        match kind {
+            crate::env_shell::BackgroundKind::Bash => Self::Shell,
+            crate::env_shell::BackgroundKind::Monitor => Self::Monitor,
+        }
+    }
+}
+
 /// 会话里的一个后台任务（`/tasks` 的一行、footer 的计数）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackgroundEntry {
@@ -71,6 +81,16 @@ pub enum McpServerState {
     Failed,
     /// 停用（配置里 `enabled: false`，或 `/mcp disable`，tui-manage.md §6）：不连接。
     Disabled,
+    /// 远程服务器要（重新）授权（OAuth，docs/specs/rust-cli/ext.md §3.12.7）：不连接、不重连，等 Sign in。
+    NeedsAuth,
+}
+
+/// 一个用 OAuth 的服务器有没有存下的令牌（ext.md §3.12.7）：界面据此给 Sign in，或 Sign in again 与 Sign out。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpAuthState {
+    SignedIn,
+    SignedOut,
 }
 
 /// `/mcp` 的控制动作（docs/specs/rust-cli/tui-manage.md §6）。
@@ -80,6 +100,48 @@ pub enum McpAction {
     Reconnect,
     Enable,
     Disable,
+}
+
+/// 开始了的交互授权（`Kernel::mcp_sign_in`，ext.md §3.12.6）：地址交给浏览器；`done` 等回调、换令牌、重连，给出这个服务器
+/// 之后的状态（这套内核没有它的连接时 None：会话级的服务器、没有打开的会话），失败时是给用户看的原因。授权由进程级的登记持有
+/// （ext.md §3.12.14）：放下 `done` 不放弃授权；同一个授权目标再开始一次才丢下它（监听随之关掉）。
+pub struct McpSignIn {
+    pub url: String,
+    pub done: futures_util::future::BoxFuture<'static, Result<Option<McpServerInfo>, String>>,
+}
+
+/// 一次交互授权的结局（ext.md §3.12.14；App 的 `mcp.oauth.signInOutcome`，18-mcp-trust.md §16.3）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpSignInOutcome {
+    /// 换到了令牌、发布了，这个进程里要授权的连接已经重连。
+    SignedIn,
+    /// 没做成：给用户看的原因（回调里的拒绝、超时、换令牌失败）。
+    Failed(String),
+    /// 同一个授权目标又开始了一次，这一次被丢下。
+    Replaced,
+    /// 这一次已经不在进行（问得比它结束晚，或从没有过）。
+    Ended,
+}
+
+/// 一个用 OAuth 的服务器的授权状态（App 的 `mcp.oauth.servers`，18-mcp-trust.md §16.3）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpOAuthServer {
+    /// 运行时的名字（插件的是 `plugin:<插件>:<服务器>`）。
+    pub name: String,
+    /// 存了令牌（只看键，不解密）。
+    pub signed_in: bool,
+    /// 这套内核里有一个连接要（重新）授权。
+    pub needs_auth: bool,
+    /// 进行中的授权的地址。
+    pub pending_url: Option<String>,
+}
+
+impl std::fmt::Debug for McpSignIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpSignIn")
+            .field("url", &self.url)
+            .finish_non_exhaustive()
+    }
 }
 
 /// 对这些服务器做一个动作；回执是它们改动后的状态（reconnect 与 enable 等到离开 connecting）。
@@ -103,6 +165,9 @@ pub struct McpServerInfo {
     /// 服务器绑定的机器（R5，remote-exec.md §22.2）；主 env 不写出。
     #[serde(default, skip_serializing_if = "crate::ids::MachineName::is_primary")]
     pub machine: crate::ids::MachineName,
+    /// 用 OAuth、且这个内核能授权时有没有存下的令牌（ext.md §3.12.7）；不用 OAuth 或不能授权时 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<McpAuthState>,
 }
 
 /// 一条已配置的 hook（`/hooks` 只读查看，docs/specs/rust-cli/tui-display.md §3.5）。
@@ -147,6 +212,35 @@ pub enum DirectoryOutcome {
     Unchanged,
     /// 执行环境换不过去（目录不在了等）；`current` 是仍然在用的工作区根。
     Failed { current: crate::env::EnvPath },
+}
+
+/// `/add-dir <path>`（docs/specs/rust-cli/session-dirs.md §5.1）：`path` 是用户给的参数（相对工作区根）；还没有会话时 `drafts`
+/// 是前端草稿里已经加的目录（有会话时判定在会话 actor，这一项不看）。`remember` 是确认框里选了「记住」（permission-updates.md
+/// §6.1；检查时不看）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddDirectory {
+    pub workspace: crate::env::WorkspaceRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<crate::ids::SessionId>,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drafts: Vec<crate::env::EnvPath>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remember: bool,
+}
+
+/// `/add-dir` 的目录能加（确认框之前的检查，permission-updates.md §6.1）：检查过的绝对路径。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectoryChecked {
+    pub directory: crate::env::EnvPath,
+}
+
+/// `/add-dir` 加进去了：检查过的绝对路径与「记住」的结局。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectoryAdded {
+    pub directory: crate::env::EnvPath,
+    #[serde(default)]
+    pub remembered: crate::working_dirs::Remembered,
 }
 
 /// `/plan open` 的计划文件查询（docs/specs/rust-cli/tui-manage.md §8）。

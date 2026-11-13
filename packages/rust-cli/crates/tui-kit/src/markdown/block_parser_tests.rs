@@ -16,12 +16,14 @@ fn heading(level: u8, content: Vec<Inline>) -> Block {
     Block::Heading { level, content }
 }
 
+/// 闭合的代码块（缩进代码总是闭合的）。
 fn code(info: Option<&str>, c: &str, fenced: bool) -> Block {
     Block::Code {
         info: info.map(str::to_owned),
         lang: info.map(str::to_owned),
         code: c.to_owned(),
         fenced,
+        closed: true,
     }
 }
 
@@ -117,7 +119,8 @@ fn fenced_code_keeps_its_info_strings_first_word_as_the_language() {
             info: Some("rust title=a".into()),
             lang: Some("rust".into()),
             code: "x".into(),
-            fenced: true
+            fenced: true,
+            closed: true,
         }]
     );
 }
@@ -127,9 +130,19 @@ fn tilde_fence() {
     assert_eq!(parse("~~~\nx\n~~~"), vec![code(None, "x", true)]);
 }
 
+/// 到文末也没有收尾的围栏仍是代码块，只是记成没闭合（流式时 mermaid 据此先不画）。
 #[test]
-fn fenced_code_unterminated_at_eof_still_closes() {
-    assert_eq!(parse("```\nx"), vec![code(None, "x", true)]);
+fn fenced_code_unterminated_at_eof_is_still_a_code_block_marked_open() {
+    assert_eq!(
+        parse("```\nx"),
+        vec![Block::Code {
+            info: None,
+            lang: None,
+            code: "x".into(),
+            fenced: true,
+            closed: false,
+        }]
+    );
 }
 
 #[test]
@@ -406,4 +419,100 @@ fn heading_content_is_trimmed_like_java_trim() {
 fn a_bullet_with_a_wide_character_keeps_its_content() {
     assert_eq!(list(&parse("- 😀 x")).3[0], item(vec![para("😀 x")]));
     assert_eq!(list(&parse("-\t中文")).3[0], item(vec![para("中文")]));
+}
+
+/* ---- 独立的公式（tui-kit.md §3.5；用例取自上游（`vendor/texmath` 的来源）的显示公式测试） ---- */
+
+fn math(source: &str, rows: Option<&[&str]>, closed: bool) -> Block {
+    Block::Math {
+        source: source.into(),
+        rows: rows.map(|rs| rs.iter().map(|r| (*r).to_owned()).collect()),
+        closed,
+    }
+}
+
+#[test]
+fn display_math_on_its_own_lines_or_on_one_line() {
+    assert_eq!(
+        parse("$$\nx^2\n$$"),
+        vec![math("$$\nx^2\n$$", Some(&["x²"]), true)]
+    );
+    assert_eq!(
+        parse("$$\\beta$$"),
+        vec![math("$$\\beta$$", Some(&["β"]), true)]
+    );
+    assert_eq!(
+        parse("\\[\n\\alpha\n\\]"),
+        vec![math("\\[\n\\alpha\n\\]", Some(&["α"]), true)]
+    );
+    assert_eq!(
+        parse("$$x^2\n+1$$"),
+        vec![math("$$x^2\n+1$$", Some(&["x² +1"]), true)],
+        "text after the opener and before the closer is part of the formula"
+    );
+    assert_eq!(
+        parse("$$\nx^2\n\n+y^2\n$$"),
+        vec![math("$$\nx^2\n\n+y^2\n$$", Some(&["x² +y²"]), true)],
+        "a blank line does not end it"
+    );
+}
+
+#[test]
+fn display_math_opens_a_block_and_interrupts_a_paragraph() {
+    assert_eq!(
+        parse("intro\n$$\nx\n$$\nafter"),
+        vec![
+            para("intro"),
+            math("$$\nx\n$$", Some(&["x"]), true),
+            para("after"),
+        ]
+    );
+    assert_eq!(
+        parse("    $$\n    x"),
+        vec![code(None, "$$\nx", false)],
+        "indented four columns: code"
+    );
+}
+
+#[test]
+fn text_after_a_closer_rejects_it() {
+    assert_eq!(parse("$$x$$ trailing"), vec![para("$$x$$ trailing")]);
+    // 多行的公式里，后面还有字的闭合不算，到下一个在行尾的闭合为止；排不了时是原文。
+    assert_eq!(
+        parse("$$\nx\n$$ trailing\n$$"),
+        vec![math("$$\nx\n$$ trailing\n$$", None, true)]
+    );
+}
+
+#[test]
+fn an_escaped_closer_does_not_close() {
+    assert_eq!(
+        parse("$$\nprice=\\$$"),
+        vec![math("$$\nprice=\\$$", None, false)]
+    );
+    assert_eq!(
+        parse("$$\nprice=\\$$$"),
+        vec![math("$$\nprice=\\$$$", None, true)]
+    );
+    assert_eq!(parse("\\[\nx\\\\]"), vec![math("\\[\nx\\\\]", None, false)]);
+}
+
+#[test]
+fn unclosed_display_math_runs_to_the_end_and_has_no_rows() {
+    assert_eq!(
+        parse("$$\n# x\n- y"),
+        vec![math("$$\n# x\n- y", None, false)]
+    );
+    assert_eq!(
+        parse("$$ is the PID"),
+        vec![math("$$ is the PID", None, false)],
+        "a line that starts with `$$`: a formula"
+    );
+}
+
+#[test]
+fn a_formula_the_playhead_is_still_in_is_not_closed() {
+    use crate::markdown::render::HIDDEN;
+    let src = format!("$$x{HIDDEN}^2$$");
+    assert_eq!(parse(&src), vec![math(&src, None, false)]);
 }

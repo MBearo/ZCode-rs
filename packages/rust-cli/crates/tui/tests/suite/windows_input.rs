@@ -40,24 +40,33 @@ async fn altgr_characters_and_alt_codes_reach_the_input_box() {
     let model = GatedModel::scripted(vec![]);
     with_ui(model, windows(), |mut ui| async move {
         ui.wait_for("Ask before changes").await;
-        // 每个键都有按下与松开（Windows 的控制台）：配对的松开不重复插入。
+        // 每个键都有按下与松开（Windows 的控制台）：松开不进输入框。
         ui.send(altgr('@'));
         ui.send(release(altgr('@')));
         ui.wait_for("› @").await;
         ui.send(altgr('{'));
-        // AltGr 先松开：字母键的松开不带修饰键、字符也变了，照样配对。
+        // AltGr 先松开：字母键的松开不带修饰键、字符也变了，照样不进。
         ui.send(release(KeyEvent::new(
             KeyCode::Char('7'),
             KeyModifiers::NONE,
         )));
         ui.wait_for("› @{").await;
-        // alt+小键盘码：字符只在 Alt 键的松开事件里，前面没有它的按下。
-        ui.send(KeyEvent::new_with_kind(
-            KeyCode::Char('é'),
-            KeyModifiers::NONE,
-            KeyEventKind::Release,
-        ));
+        // alt+小键盘码：vendor 的 crossterm 把 Alt 松开时带的字符报成按下（tui-input.md §9.1，修复线 F148）。
+        ui.send(KeyEvent::new(KeyCode::Char('é'), KeyModifiers::NONE));
         ui.wait_for("› @{é").await;
+        // 输入法用空格选字：选中的字的按下与松开，然后只有空格的松开（按下被输入法吃掉）。修复前多一个空格。
+        ui.send(KeyEvent::new(KeyCode::Char('你'), KeyModifiers::NONE));
+        ui.send(release(KeyEvent::new(
+            KeyCode::Char('你'),
+            KeyModifiers::NONE,
+        )));
+        ui.send(release(KeyEvent::new(
+            KeyCode::Char(' '),
+            KeyModifiers::NONE,
+        )));
+        ui.type_text("x");
+        let screen = ui.wait_for("› @{é你x").await;
+        assert!(!screen.contains("你 x"), "{screen}");
     })
     .await;
 }

@@ -41,6 +41,14 @@ impl Protocol for OpenAiResponses {
     fn decoder(&self, vendor: Vendor) -> Box<dyn StreamDecoder> {
         Box::new(ResponsesStream::new(vendor))
     }
+
+    fn unstreamed(&self, request: &HttpRequest) -> Option<HttpRequest> {
+        crate::whole::rewrite(request, super::whole::responses_edit)
+    }
+
+    fn replay(&self, response: Value) -> String {
+        super::whole::responses_replay(response)
+    }
 }
 
 /// OpenAI SDK `getOpenAILanguageModelCapabilities` 的推理模型判断（决定 system 用 developer 角色）。

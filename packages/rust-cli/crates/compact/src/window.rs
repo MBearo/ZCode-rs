@@ -125,6 +125,15 @@ fn reserve(facts: &ModelFacts, thresholds: &Thresholds) -> u64 {
     max_output.min(SUMMARY_OUTPUT_RESERVE)
 }
 
+/// 模型的标称窗口（界面的上下文环的上限，compact.md §2.1，照 Node）：生效配置给的窗口（大于 0 时；配置里没写读成 0），否则模型
+/// 自己的卡片；都没有时不知道。不扣输出的预留、不看窗口覆盖，也不用压缩判定的默认窗口（那是压缩的保守值，不是给界面的事实）。
+pub fn nominal(selection: &ModelSelection, limits: Option<TokenLimits>) -> Option<u64> {
+    limits
+        .map(|limits| limits.context_window)
+        .filter(|window| *window > 0)
+        .or_else(|| models::card(&selection.model).map(|card| card.context_window))
+}
+
 /// 有效窗口：窗口减去摘要输出的预留。
 pub fn effective(facts: &ModelFacts, thresholds: &Thresholds) -> u64 {
     window(facts, thresholds)

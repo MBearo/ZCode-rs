@@ -56,25 +56,19 @@ fn only_switching_into_full_access_from_another_mode_asks() {
         PermissionMode::AcceptEdits,
     ] {
         let mut app = app(from);
-        assert_eq!(app.switch_mode(FULL, true), None, "{from:?}");
+        assert_eq!(app.switch_mode(FULL), None, "{from:?}");
         assert_eq!(dialog(&app), Some(&YoloConfirm::default()));
         assert!(infos(&app).is_empty());
     }
-    // 已经是完全访问：照旧发命令并提示（提示的字是模式那一句，`i18n::mode_says`）。
+    // 已经是完全访问：照旧发命令，不另说一句（2026-11-12 起不说模式的意思，tui-display.md §4.3）。
     let mut full = app(FULL);
-    assert_eq!(full.switch_mode(FULL, true), Some(Action::SetMode(FULL)));
+    assert_eq!(full.switch_mode(FULL), Some(Action::SetMode(FULL)));
     assert!(dialog(&full).is_none());
-    assert_eq!(
-        infos(&full),
-        [crate::ui::i18n::mode_says(Lang::En, FULL).to_owned()]
-    );
+    assert!(infos(&full).is_empty());
     // 别的模式照旧。
     let mut build = app(PermissionMode::Default);
     let guarded = PermissionMode::Guarded;
-    assert_eq!(
-        build.switch_mode(guarded, false),
-        Some(Action::SetMode(guarded))
-    );
+    assert_eq!(build.switch_mode(guarded), Some(Action::SetMode(guarded)));
     assert!(infos(&build).is_empty());
 }
 
@@ -97,11 +91,11 @@ fn shift_tab_asks_only_on_the_way_into_full_access() {
 #[test]
 fn a_second_request_does_not_stack_or_reset() {
     let mut app = app(PermissionMode::Guarded);
-    app.switch_mode(FULL, false);
+    app.switch_mode(FULL);
     press(&mut app, KeyCode::Up);
     press(&mut app, KeyCode::Char(' '));
     assert_eq!(app.mode_command("yolo"), None);
-    assert_eq!(app.switch_mode(FULL, true), None);
+    assert_eq!(app.switch_mode(FULL), None);
     let kept = YoloConfirm {
         checked: true,
         focus: Focus::Acknowledge,
@@ -114,7 +108,7 @@ fn a_second_request_does_not_stack_or_reset() {
 #[test]
 fn keys_move_check_and_confirm() {
     let mut app = app(PermissionMode::Default);
-    app.switch_mode(FULL, true);
+    app.switch_mode(FULL);
     // ↑↓ 到头回绕：取消 → 确认 → 勾选框 → 取消。
     for (code, expected) in [
         (KeyCode::Down, Focus::Confirm),
@@ -169,7 +163,7 @@ fn digits_choose_the_numbered_option() {
     for checked in [false, true] {
         for focus in Focus::ORDER {
             let mut app = app(PermissionMode::Guarded);
-            app.switch_mode(FULL, true);
+            app.switch_mode(FULL);
             set(&mut app, checked, focus);
             assert_eq!(press(&mut app, KeyCode::Char('1')), None);
             assert!(dialog(&app).is_none(), "{checked} {focus:?}");
@@ -178,7 +172,7 @@ fn digits_choose_the_numbered_option() {
     }
     // 2 没勾选：不起作用，焦点不动。
     let mut app = app(PermissionMode::Guarded);
-    app.switch_mode(FULL, true);
+    app.switch_mode(FULL);
     for focus in Focus::ORDER {
         set(&mut app, false, focus);
         assert_eq!(press(&mut app, KeyCode::Char('2')), None);
@@ -213,7 +207,7 @@ fn cancelling_sends_nothing() {
     // esc、ctrl+c、取消上的 Enter（勾选了也一样）。
     for key in [esc, ctrl_c, enter] {
         let mut app = app(PermissionMode::Guarded);
-        app.switch_mode(FULL, true);
+        app.switch_mode(FULL);
         press(&mut app, KeyCode::Up);
         press(&mut app, KeyCode::Char(' '));
         press(&mut app, KeyCode::Down);
@@ -227,7 +221,7 @@ fn cancelling_sends_nothing() {
 #[test]
 fn leaving_the_session_drops_the_dialog() {
     let mut app = app(PermissionMode::Guarded);
-    app.switch_mode(FULL, false);
+    app.switch_mode(FULL);
     app.reset();
     assert!(dialog(&app).is_none());
 }
@@ -357,6 +351,7 @@ fn confirming_for_an_ask_allows_it_once_then_switches() {
                     message: String::new(),
                     suggestions: Vec::new(),
                     asked_by: None,
+                    once: false,
                 },
             },
         },

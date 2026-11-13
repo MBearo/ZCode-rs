@@ -16,11 +16,18 @@ pub const UNAUTHORIZED: u16 = 401;
 pub const PAYMENT_REQUIRED: u16 = 402;
 pub const FORBIDDEN: u16 = 403;
 pub const NOT_FOUND: u16 = 404;
+pub const METHOD_NOT_ALLOWED: u16 = 405;
 pub const REQUEST_TIMEOUT: u16 = 408;
 pub const CONFLICT: u16 = 409;
+/// 前置条件不满足（执行中转：沙盒还在不支持执行连接的旧镜像上，F142）。
+pub const PRECONDITION_FAILED: u16 = 412;
 pub const PAYLOAD_TOO_LARGE: u16 = 413;
+pub const UPGRADE_REQUIRED: u16 = 426;
 pub const TOO_MANY_REQUESTS: u16 = 429;
+pub const REQUEST_HEADER_FIELDS_TOO_LARGE: u16 = 431;
 pub const INTERNAL_SERVER_ERROR: u16 = 500;
+pub const BAD_GATEWAY: u16 = 502;
+pub const SERVICE_UNAVAILABLE: u16 = 503;
 pub const GATEWAY_TIMEOUT: u16 = 504;
 
 /// 2xx：成功。
@@ -106,4 +113,6 @@ pub mod header {
     pub const CONTENT_TYPE: &str = "content-type";
     pub const RETRY_AFTER: &str = "retry-after";
     pub const USER_AGENT: &str = "user-agent";
+    /// 401 / 403 的挑战（RFC 6750 §3）：MCP OAuth 从里面取 `error` 与 `scope`（docs/specs/rust-cli/ext.md §3.12.3）。
+    pub const WWW_AUTHENTICATE: &str = "www-authenticate";
 }

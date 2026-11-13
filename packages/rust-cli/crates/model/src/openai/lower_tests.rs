@@ -180,7 +180,10 @@ fn unmaterialized_images_are_rejected() {
     };
     let messages = vec![message(
         ApiRole::User,
-        vec![ContentBlock::Image { source: artifact }],
+        vec![ContentBlock::Image {
+            source: artifact,
+            origin: None,
+        }],
     )];
     assert!(matches!(
         items(Vec::new(), messages),
@@ -250,5 +253,32 @@ fn documents_lower_to_file_parts_after_the_tool_result() {
                 "data:application/pdf;base64,JVBERi0=".to_owned()
             )]),
         ]
+    );
+}
+
+/// ATTACH-2：用户附上的 PDF（user 内容里的 document 块，model.md §10.6）就在这条 user 消息的片段里，排在原来的位置。
+#[test]
+fn user_documents_lower_to_file_parts_in_place() {
+    let messages = vec![message(
+        ApiRole::User,
+        vec![
+            ContentBlock::Text {
+                text: "read it".to_owned(),
+            },
+            ContentBlock::Document {
+                source: ImageSource::Base64 {
+                    media_type: "application/pdf".to_owned(),
+                    data: "JVBERi0=".to_owned(),
+                },
+                origin: None,
+            },
+        ],
+    )];
+    assert_eq!(
+        items(Vec::new(), messages).unwrap(),
+        vec![Item::User(vec![
+            Part::Text("read it".to_owned()),
+            Part::File("data:application/pdf;base64,JVBERi0=".to_owned()),
+        ])]
     );
 }

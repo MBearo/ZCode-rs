@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use futures_util::StreamExt;
 use futures_util::stream::{BoxStream, SelectAll};
 use rust_cli_kernel_api::env::{CommandEvent, EnvError, Origin};
-use rust_cli_kernel_api::env_shell::{BackgroundTask, SocketEvent};
+use rust_cli_kernel_api::env_shell::{BackgroundStatus, BackgroundTask, SocketEvent};
 use rust_cli_kernel_api::ids::ShellTaskId;
 use rust_cli_kernel_api::machine::CommandEvents;
 use rust_cli_kernel_api::machine::MachineEnv;
@@ -48,6 +48,11 @@ pub(crate) struct Monitors {
 }
 
 impl Monitors {
+    /// 不再看这个 monitor（§10.55：改写历史截掉了起它的调用，要停它）：它之后的事件与结束都不再送进会话。
+    pub(crate) fn forget(&mut self, task: &ShellTaskId) {
+        self.entries.remove(task);
+    }
+
     /// 最近的截止时刻（批或到期）。
     pub(crate) fn next_deadline(&self) -> Option<u64> {
         self.entries
@@ -157,6 +162,15 @@ impl Actor {
             });
         }
         self.monitors.subscribe(tagged(&armed, events));
+        // 主线程的 monitor 是会话的后台工作（session-lifecycle.md §10.28）：开始就在这里，actor 自己持有它
+        self.work_started(rust_cli_kernel_api::background::BackgroundStart {
+            id: armed.task.to_string(),
+            kind: rust_cli_kernel_api::manage::BackgroundKind::Monitor,
+            description: armed.description.clone(),
+            tool_use: Some(armed.tool_use.clone()),
+            child: None,
+            started_at: self.deps.clock.now_ms(),
+        });
         self.monitors.entries.insert(
             armed.task.clone(),
             Entry {
@@ -279,6 +293,8 @@ impl Actor {
         let step = entry.watch.after_stop(rest, socket, now);
         self.emit(&task, step).await;
         self.monitors.entries.remove(&task);
+        // 被停掉的 monitor 没有终态通知：这里就是它的结束
+        self.work_ended(task.as_str(), BackgroundStatus::Killed);
     }
 
     /// 终态通知到了：属于在看的 monitor 时返回 true（流已结束就合成，否则记下等它）。
@@ -302,6 +318,8 @@ impl Actor {
         let Some(notice) = entry.notice.take() else {
             return;
         };
+        // 终态取通知的（输出详情在结束之后读它，§10.44）
+        self.work_ended(task.as_str(), notice.notice.status());
         if entry.watch.armed.source == MonitorSource::Socket {
             self.ack(&notice).await;
             return;

@@ -169,9 +169,7 @@ async fn a_finished_login_shows_the_result_and_switches_the_model() {
         assert!(!screen.contains("Credentials"), "{screen}");
         // 模型目录重读后切到登录给出的模型（footer 显示当前模型）。
         ui.wait("the new model in the footer", |s| {
-            s.lines()
-                .last()
-                .is_some_and(|line| line.contains("other-model"))
+            super::support::status_row(s).contains("other-model")
         })
         .await;
         ui.submit("/login nope");

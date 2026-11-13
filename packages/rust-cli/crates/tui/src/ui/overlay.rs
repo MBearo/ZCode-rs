@@ -20,13 +20,11 @@ pub enum Overlay {
     Trust(Box<super::trust_ask::TrustAsk>),
     /// 任务卡（tui-tasks.md §3）：子代理、后台命令与待办，^T 打开；板上的一层。
     Tasks(super::task_card::TaskCard),
-    /// `/usage` 的 Usage / Stats 页面（usage.md §4、§5）。装箱：统计数据比其他变体大得多。
-    Usage(Box<super::usage_local::LocalView>),
     /// 切到完全访问的确认框（tui.md §7.8，工作线 F87）：替换底部区域，不是全屏视图。
     YoloConfirm(super::yolo_confirm::YoloConfirm),
     /// `/machines` 的列表（远端执行 R4，remote-exec.md §21.3）：替换底部区域。
     Machines(super::machines::MachinesView),
-    /// 输入层的卡：`/stats` 与 `/goal`（tui-kit.md §4.2，`cards.rs`）；草稿空着时在板上。
+    /// 输入层的卡：`/goal` 与 `/usage`（tui-kit.md §4.2，`cards.rs`）；草稿空着时在板上。
     Card(super::cards::Card),
 }
 
@@ -42,7 +40,6 @@ impl Overlay {
             | Self::Points(_)
             | Self::Forks(_)
             | Self::Tasks(_)
-            | Self::Usage(_)
             | Self::YoloConfirm(_)
             | Self::Machines(_)
             | Self::Card(_) => false,

@@ -248,12 +248,49 @@ fn tab_switches_to_folders_and_keeps_the_chosen_agent() {
     let action = press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     assert_eq!(
         action,
-        Some(Action::Projects(Request::RememberGrouping(true)))
+        Some(Action::Projects(Request::RememberCockpit(
+            crate::ui::preferences::Pref::Grouping
+        )))
     );
+    assert!(app.cockpit_by_folder);
     let Some(Overlay::Sessions(list)) = &app.overlay else {
         panic!("open");
     };
     assert_eq!(list.chosen_found().map(|x| x.id.as_str()), Some("need-new"));
+}
+
+/// 这一页的键在状态栏第 1 行右边、输入行的槽空着（tui-kit.md §4.0「页的键」，2026-11-12 统一；以前在槽里）；⇥ 之后写
+/// `⇥ by need`；有筛选词时 `⏎ open  esc clear`。
+#[test]
+fn the_keys_sit_on_the_status_row_and_the_slot_is_empty() {
+    let mut app = app();
+    let (sessions, notes) = fleet();
+    open(&mut app, sessions, notes);
+    let rows = |app: &mut App| {
+        let page = app.cockpit_page_body().expect("the page");
+        let bottom = crate::ui::pane::bottom(app, 120, 30, Instant::now(), 0, Some(&page), false);
+        let status = bottom.status[0].plain().trim_end().to_owned();
+        let input = bottom
+            .shelf
+            .iter()
+            .map(|l| l.plain().trim_end().to_owned())
+            .find(|l| l.starts_with(" ›"))
+            .unwrap_or_default();
+        (status, input)
+    };
+    let (status, input) = rows(&mut app);
+    assert!(status.starts_with("   Ask before changes"), "{status}");
+    assert!(
+        status.ends_with("⏎ open  ^B new here  ^X stop  ⇥ by folder  esc back"),
+        "{status}"
+    );
+    // 数字那组不写；槽里没有页的键。
+    assert!(!status.contains("scripted"), "{status}");
+    assert!(!input.contains("esc"), "{input}");
+    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    assert!(rows(&mut app).0.ends_with("⇥ by need  esc back"));
+    press(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+    assert!(rows(&mut app).0.ends_with("⏎ open  esc clear"));
 }
 
 /// 窗格从第 2 行起有 panel 地，字从第 3 行起；记号：等你 code、失败 err（§1.1、§2.2）。

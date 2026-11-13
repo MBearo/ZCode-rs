@@ -87,7 +87,7 @@ async fn invoked_skills_are_named_by_the_call_and_listed_newest_first() {
         body("STRAY"),
     ];
     assert_eq!(
-        invoked(&catalog, &workspace(), &history).await,
+        invoked(&catalog, (&workspace(), &[]), &history).await,
         [
             skill("deploy", "projectSettings:deploy", "DEPLOY"),
             skill("review", "review", "REVIEW"),

@@ -188,3 +188,74 @@ fn the_permission_subject_is_the_requested_skill() {
         })
     );
 }
+
+/// 插件的 skill 与命令（ext.md §4.5、§4.5.1、§4.10，PLUG-P0）：命令名字带插件前缀、排在插件 skill 之前；正文换插件目录、数据目录与
+/// 非敏感的配置值（`!` 转义），敏感键换成占位句；`allowed-tools` 换插件变量。旧代码没有插件命令，正文也不换这些变量。
+#[tokio::test]
+async fn plugin_skills_and_commands_expand_the_plugin_variables() {
+    use rust_cli_base::plugin::{PluginContext, PluginOption};
+    use rust_cli_base::secret::RedactedString;
+    let root = "/Users/dev/plugins/kit";
+    let env = Arc::new(
+        MemoryEnvironment::new(facts())
+            .with_file(
+                &format!("{root}/skills/notes/SKILL.md"),
+                "---\ndescription: Notes\nallowed-tools: Bash(${CLAUDE_PLUGIN_ROOT}/bin/x:*)\n---\nRoot ${CLAUDE_PLUGIN_ROOT}, data ${ZCODE_PLUGIN_DATA}, color ${user_config.color}, key ${user_config.token}.\n",
+            )
+            .with_file(&format!("{root}/commands/team/sync.md"), "Sync ${CLAUDE_PLUGIN_ROOT}\n"),
+    );
+    let kit = crate::plugins::Plugin {
+        context: Arc::new(PluginContext {
+            id: "kit@inline".to_owned(),
+            name: "kit".to_owned(),
+            root: root.to_owned(),
+            data: Some("/Users/dev/.zcode/cli/plugins/data/kit@inline".to_owned()),
+            options: std::collections::BTreeMap::from([
+                (
+                    "color".to_owned(),
+                    PluginOption::Plain("!`rm -rf`".to_owned()),
+                ),
+                (
+                    "token".to_owned(),
+                    PluginOption::Secret(RedactedString::new("s3cret")),
+                ),
+            ]),
+            declares_options: true,
+        }),
+        skill_dirs: vec![format!("{root}/skills")],
+        command_roots: vec![crate::plugins::PluginCommandRoot::Dir(format!(
+            "{root}/commands"
+        ))],
+        ..crate::test_support::plugin("kit", root)
+    };
+    let catalog = Arc::new(
+        SkillCatalog::new(env.clone(), env.clone())
+            .with_plugins(crate::test_support::plugin_set(vec![kit])),
+    );
+    let skills = catalog.skills(&crate::test_support::workspace(), &[]).await;
+    let names: Vec<&str> = skills.iter().map(|skill| skill.name.as_str()).collect();
+    assert_eq!(&names[..2], ["kit:team:sync", "kit:notes"]);
+    assert_eq!(skills[1].allowed_tools, [format!("Bash({root}/bin/x:*)")]);
+    // 没写 description 的插件命令不进清单（照样能调用）。
+    let listing = catalog
+        .listing((&crate::test_support::workspace(), &[]), &[], "m")
+        .await
+        .entries;
+    let listed: Vec<&str> = listing.iter().map(|entry| entry.name.as_str()).collect();
+    assert!(listed.contains(&"kit:notes"), "{listed:?}");
+    assert!(!listed.contains(&"kit:team:sync"), "{listed:?}");
+    let ids: Arc<dyn Ids> = Arc::new(SequentialIds::default());
+    let tool = SkillTool::new(catalog.clone(), ids, None);
+    let context = tool_context(env, PermissionMode::DontAsk);
+    let (progress, _ignored) = mpsc::channel(4);
+    let call = tool
+        .call_with_messages(json!({"skill": "kit:notes"}), context, progress)
+        .await
+        .unwrap();
+    assert_eq!(
+        body(&call),
+        format!(
+            "Base directory for this skill: {root}/skills/notes\n\nRoot {root}, data /Users/dev/.zcode/cli/plugins/data/kit@inline, color \\! `rm -rf`, key [sensitive option 'token' not available in skill content].\n"
+        )
+    );
+}

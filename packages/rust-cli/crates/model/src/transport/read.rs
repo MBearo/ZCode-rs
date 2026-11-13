@@ -10,11 +10,15 @@
 //! 交出边界（docs/specs/rust-cli/provider-errors.md §3.2，修复线 F113）：第一个非空的正文或思考增量、第一个块结束、
 //! `MessageDelta`、`MessageStop` 越过边界，或解码器收到了终止事件。之前的事件（`MessageStart`、块的开始、工具参数、空增量）
 //! 扣在这里，越过时按原序一起交出。边界之前失败时返回 [`Next::Early`]，扣住的事件随这次响应丢掉，由 transport 决定重发。
+//!
+//! 空回复（provider-errors.md §3.7，PROVIDER-RETRY）：边界由结束事件越过、扣住的事件里一个块都没有、结束原因不是有意义的结束、
+//! 用量全为零时，这次响应作废（[`Next::Early`]，分类 `EmptyReply`）。非流式的回复（G 之后）换成事件后走同一处。
 
 use std::collections::VecDeque;
 use std::future::Future;
 use std::time::Duration;
 
+use rust_cli_kernel_api::message::{StopReason, Usage};
 use rust_cli_kernel_api::model::{
     BlockDelta, ModelError, ModelEvent, ModelNotice, ModelStreamItem,
 };
@@ -54,26 +58,69 @@ fn crosses(event: &ModelEvent) -> bool {
     }
 }
 
+/// 交出边界由结束事件越过时，扣住的事件是不是一次空回复：一个块都没有；结束原因是没有、输出上限或不认识的值（不是正常结束、
+/// 工具调用、暂停、拒答与窗口用满：它们各有处置）；最后的用量全为零（Node 的 `isZeroOutputModelCompletion`）。
+fn empty_reply(held: &VecDeque<ModelEvent>) -> bool {
+    let mut stop = None;
+    let mut usage = Usage::default();
+    for event in held {
+        match event {
+            ModelEvent::BlockStart { .. }
+            | ModelEvent::BlockDelta { .. }
+            | ModelEvent::BlockStop { .. } => return false,
+            ModelEvent::MessageStart {
+                usage: reported, ..
+            } => usage = *reported,
+            ModelEvent::MessageDelta {
+                stop_reason,
+                usage: reported,
+            } => {
+                stop = *stop_reason;
+                usage = *reported;
+            }
+            ModelEvent::MessageStop => {}
+        }
+    }
+    usage == Usage::default()
+        && matches!(
+            stop,
+            None | Some(StopReason::MaxTokens | StopReason::Unknown)
+        )
+}
+
+/// 响应体的两种来源：流式请求的 HTTP 响应；非流式请求（G 之后）的正文已经读完、换成了 SSE 文本，一次交出。
+#[allow(
+    clippy::large_enum_variant,
+    reason = "装在 Box<Read> 里，一次请求一个；把 HTTP 响应再装箱只多一次分配"
+)]
+pub(crate) enum Wire {
+    Stream(HttpResponse),
+    Whole(Option<Bytes>),
+}
+
+impl Body for Wire {
+    async fn chunk(&mut self) -> Result<Option<Bytes>, NetError> {
+        match self {
+            Self::Stream(response) => response.chunk().await,
+            Self::Whole(text) => Ok(text.take()),
+        }
+    }
+}
+
 /// 等一块字节的结果。
 enum Waited {
     Chunk(Result<Option<Bytes>, NetError>),
     Timer(Wake),
 }
 
-/// 响应体：逐块读取，读完时为 `None`。生产里是 [`HttpResponse`]。
+/// 响应体：逐块读取，读完时为 `None`。生产里是 [`Wire`]。
 pub(crate) trait Body: Send {
     fn chunk(&mut self) -> impl Future<Output = Result<Option<Bytes>, NetError>> + Send;
 }
 
-impl Body for HttpResponse {
-    fn chunk(&mut self) -> impl Future<Output = Result<Option<Bytes>, NetError>> + Send {
-        HttpResponse::chunk(self)
-    }
-}
-
 /// 一次请求的读流。
 pub(crate) struct Read {
-    events: Events<HttpResponse>,
+    events: Events<Wire>,
     /// 这次请求（取消令牌；看门狗静默重发时回到发送）。
     connect: Box<Connect>,
     /// 这次发送的模型轨迹（model-io.md §6）：流结束、出错或被取消时交出记录；丢弃时由它自己按丢弃记。
@@ -82,7 +129,7 @@ pub(crate) struct Read {
 
 impl Read {
     pub(crate) fn new(
-        response: HttpResponse,
+        response: Wire,
         decoder: Box<dyn StreamDecoder>,
         limits: Limits,
         resumed: bool,
@@ -250,9 +297,16 @@ impl<B: Body> Events<B> {
             }
             self.received |= self.pending.len() > before;
             // 流的终止事件之后没有别的内容：之前扣住的一起交出。
-            self.crossed = self.crossed
-                || self.decoder.finished()
-                || self.pending.iter().skip(before).any(crosses);
+            let crossing = self.decoder.finished() || self.pending.iter().skip(before).any(crosses);
+            if !self.crossed && crossing {
+                // 修 bug（PROVIDER-RETRY，Q20）：空回复以前随结束事件交出，调用方按正常完成结束、没有正文。现在作废这次响应，
+                // 由 transport 按处置表重试（解码出错的那一批照旧交出错误）。
+                if self.failed.is_none() && empty_reply(&self.pending) {
+                    self.failed = Some(Verdict::empty());
+                } else {
+                    self.crossed = true;
+                }
+            }
         }
     }
 }

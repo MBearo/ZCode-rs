@@ -50,6 +50,8 @@ fn mcp_status(state: McpServerState) -> &'static str {
         McpServerState::Connected => "connected",
         McpServerState::Failed => "failed",
         McpServerState::Disabled => "disabled",
+        // 要授权的远程服务器（docs/specs/rust-cli/ext.md §3.12.7）。
+        McpServerState::NeedsAuth => "needs-auth",
     }
 }
 
@@ -62,7 +64,7 @@ pub(crate) fn init(init: &Init<'_>, uuid: &str) -> Value {
         .map(String::as_str)
         .chain(LOCAL_COMMANDS)
         .collect();
-    json!({
+    let mut event = json!({
         "type": "system",
         "subtype": "init",
         "cwd": init.cwd,
@@ -81,8 +83,37 @@ pub(crate) fn init(init: &Init<'_>, uuid: &str) -> Value {
         "output_style": "default",
         "agents": init.catalog.agents,
         "skills": init.catalog.skills,
-        "uuid": uuid,
-    })
+        "plugins": init
+            .catalog
+            .plugins
+            .iter()
+            .map(|plugin| {
+                let mut row = json!({"name": plugin.name, "path": plugin.path, "source": plugin.source});
+                if let Some(version) = &plugin.version {
+                    row["version"] = json!(version);
+                }
+                row
+            })
+            .collect::<Vec<_>>(),
+    });
+    // 加载错误只在有时写（ext.md §4.14）；uuid 总在最后。
+    if !init.catalog.plugin_errors.is_empty() {
+        event["plugin_errors"] = init
+            .catalog
+            .plugin_errors
+            .iter()
+            .map(|error| {
+                let mut row =
+                    json!({"plugin": error.plugin, "type": error.kind, "message": error.message});
+                if let Some(path) = &error.path {
+                    row["path"] = json!(path);
+                }
+                row
+            })
+            .collect();
+    }
+    event["uuid"] = json!(uuid);
+    event
 }
 
 fn usage_value(usage: Usage) -> Value {
@@ -124,7 +155,12 @@ fn result_content(item: &ToolResultContent) -> Value {
 pub(crate) fn block(block: &ContentBlock) -> Value {
     match block {
         ContentBlock::Text { text } => json!({"type": "text", "text": text}),
-        ContentBlock::Image { source } => json!({"type": "image", "source": image_source(source)}),
+        ContentBlock::Image { source, .. } => {
+            json!({"type": "image", "source": image_source(source)})
+        }
+        ContentBlock::Document { source, .. } => {
+            json!({"type": "document", "source": image_source(source)})
+        }
         ContentBlock::Thinking {
             thinking,
             signature,
@@ -282,15 +318,15 @@ pub(crate) enum ResultKind {
     Blocked { result: String },
     /// `error_max_turns`。
     MaxTurns { max: u64 },
-    /// `error_during_execution`（被中断）。
-    Interrupted,
+    /// `error_during_execution`（被中断）。`after_tools`：中止在工具执行之后（中断标记是工具使用中的那一句），否则在读流时。
+    Interrupted { after_tools: bool },
 }
 
 impl ResultKind {
     pub(crate) fn is_error(&self) -> bool {
         match self {
             Self::Success { is_error, .. } => *is_error,
-            Self::Blocked { .. } | Self::MaxTurns { .. } | Self::Interrupted => true,
+            Self::Blocked { .. } | Self::MaxTurns { .. } | Self::Interrupted { .. } => true,
         }
     }
 
@@ -304,14 +340,24 @@ impl ResultKind {
             Self::Success { is_error: true, .. } => "api_error",
             Self::Blocked { .. } => "blocking_limit",
             Self::MaxTurns { .. } => "max_turns",
-            Self::Interrupted => "aborted_streaming",
+            Self::Interrupted { after_tools: true } => "aborted_tools",
+            Self::Interrupted { after_tools: false } => "aborted_streaming",
         }
     }
 }
 
-/// 被中断的回合的诊断（`error_during_execution` 的 `errors`，固定原文）。
-pub(crate) const INTERRUPTED_DIAGNOSTIC: &str =
-    "[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=null";
+/// 被中断的回合的诊断（`error_during_execution` 的 `errors`）：最后一条是中断标记（user），后面是这一回合最后一条回复的
+/// `stop_reason`（读流时被中断是 null）。
+const INTERRUPTED_DIAGNOSTIC: &str =
+    "[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=";
+
+fn interrupted_diagnostic(stop_reason: Option<StopReason>) -> String {
+    let reason = serde_json::to_value(stop_reason).unwrap_or(Value::Null);
+    format!(
+        "{INTERRUPTED_DIAGNOSTIC}{}",
+        reason.as_str().unwrap_or("null")
+    )
+}
 
 /// 一个回合的 result 的内容。
 pub(crate) struct TurnResult<'a> {
@@ -387,9 +433,12 @@ pub(crate) fn turn_result(result: TurnResult<'_>) -> Value {
                 json!([format!("Reached maximum number of turns ({max})")]),
             );
         }
-        ResultKind::Interrupted => {
+        ResultKind::Interrupted { .. } => {
             put("subtype", json!("error_during_execution"));
-            put("errors", json!([INTERRUPTED_DIAGNOSTIC]));
+            put(
+                "errors",
+                json!([interrupted_diagnostic(result.stop_reason)]),
+            );
         }
     }
     put("type", json!("result"));
@@ -433,3 +482,7 @@ pub(crate) fn local_result(result: LocalResult<'_>) -> Value {
         "result_index": result.result_index,
     })
 }
+
+#[cfg(test)]
+#[path = "events_tests.rs"]
+mod tests;

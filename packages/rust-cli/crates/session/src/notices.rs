@@ -38,6 +38,10 @@ impl Actor {
         if self.closing.is_some() {
             return;
         }
+        // 改写历史截掉了起它的调用（session-lifecycle.md §10.55）：ack、记结束，不进新分支
+        if self.fenced_notice(&Waiting::Shell(notice.clone())).await {
+            return;
+        }
         // Monitor 的终态（工作线 F83）：在看的 monitor 等事件流也结束了再合成（monitors.rs）。
         if notice.notice.kind == BackgroundKind::Monitor && self.monitor_notice(&notice).await {
             return;
@@ -47,8 +51,11 @@ impl Actor {
         if !self.enqueue_notice(Waiting::Shell(notice)).await {
             return;
         }
-        self.log
-            .append(KernelEvent::BackgroundWork { work, status });
+        self.log.append(KernelEvent::BackgroundWork {
+            work: work.clone(),
+            status,
+        });
+        self.work_ended(&work, status);
         if self.running.is_none() {
             self.start_next().await;
         }

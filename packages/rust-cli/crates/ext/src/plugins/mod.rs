@@ -1,26 +1,33 @@
-//! 插件（docs/specs/rust-cli/ext.md §4）：目录与 manifest，提供 skill、MCP 服务器、agent 文件与 hooks。
-//! 候选目录由入口层给出（`--plugin-dir`、Node 配置的 `plugins.dirs`、内置缓存与已安装插件），文件经执行
-//! 环境端口读；来源与启用判定见 [`select`]。市场与安装未覆盖。
+//! 插件（docs/specs/rust-cli/ext.md §4）：目录与 manifest，提供 skill、命令、MCP 服务器、agent 文件与 hooks。
+//! 候选目录、启停、配置值与数据根由入口层给出（[`PluginSources`]，§4.0、§4.12）；文件经主 env 的 `Files` 读。一次加载
+//! 的结果是不可变的 [`PluginSet`]，内核只收它。来源与启用判定见 [`select`]。
 //!
 //! manifest 按 Node `findManifest` 依次找本工程的 `.zcode-plugin` 与另外两种插件格式的目录下的 `plugin.json`
-//! （同时兼容几种插件格式）；`--plugin-dir` 没有 manifest 时插件名取目录名。
+//! （同时兼容几种插件格式）；`--plugin-dir` 没有 manifest 时插件名取目录名。组件的路径规则见 §4.5。
 
+mod components;
+mod entries;
 mod select;
+mod set;
 
-use rust_cli_base::names::vars;
+use std::sync::Arc;
+
+use rust_cli_base::plugin::PluginContext;
 use rust_cli_kernel_api::env::{EnvPath, ReadFile, WorkspaceRef};
 use rust_cli_kernel_api::env_files::{FileKind, ListDir, PathStyle, StatFile};
 use rust_cli_kernel_api::machine::Files;
-use rust_cli_kernel_api::mcp::McpTransportConfig;
 use serde_json::Value;
 
-use crate::mcp::{McpScope, McpServer, parse_servers};
+use crate::mcp::McpServer;
 use crate::skills::PluginSkillRoot;
 
+pub use self::components::{CommandMetadata, PluginCommandRoot};
+pub use self::entries::PluginEntry;
 pub use self::select::{
-    Loaded, NodeDependency, PluginCandidate, PluginOrigin, PluginSources, SkipReason, Skipped,
-    load_all,
+    NodeDependency, OfficialTable, PluginCandidate, PluginOrigin, PluginSources, SkipReason,
+    Skipped, Unhosted, default_enabled, load,
 };
+pub use self::set::{PluginError, PluginErrorKind, PluginSet};
 
 /// manifest 的位置，按 Node `findManifest` 的顺序。
 const MANIFESTS: [&str; 3] = [
@@ -45,42 +52,51 @@ pub struct PluginAgentFile {
 }
 
 /// 一个已加载的插件。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Plugin {
-    pub name: String,
-    pub dir: String,
+    /// id、名字、目录、数据目录与配置值（hooks、agents、skill 正文的变量展开都用它，ext.md §4.10）。
+    pub context: Arc<PluginContext>,
+    /// 插件 id 的后半（候选的 marketplace；`--plugin-dir` 是 `inline`）。
+    pub marketplace: String,
+    pub origin: PluginOrigin,
+    /// manifest 原样（未知键保留，§4.3 第 2 步）。
     pub manifest: Value,
+    /// skill 根目录：每个子目录一个 `SKILL.md`，或者自己就有 `SKILL.md`（§4.5）。
     pub skill_dirs: Vec<String>,
+    /// 命令的根（§4.5.1）。
+    pub command_roots: Vec<PluginCommandRoot>,
     pub mcp_servers: Vec<McpServer>,
-    /// agent 文件（runtime 交给 agents 的 `AgentCatalog::set_plugins`）。
+    /// agent 文件（runtime 交给 agents）。
     pub agent_files: Vec<PluginAgentFile>,
-    /// `hooks/hooks.json` 与 manifest `hooks` 的内容，都是文件的 `{"hooks": …}` 形状（runtime 交给
-    /// hooks 引擎的 `register_plugins`）。
+    /// `hooks/hooks.json` 与 manifest `hooks` 的内容，都是文件的 `{"hooks": …}` 形状（runtime 交给 hooks 引擎）。
     pub hooks: Vec<Value>,
 }
 
-/// 全部插件。
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Plugins(pub Vec<Plugin>);
-
-impl Plugins {
-    pub fn skill_roots(&self) -> Vec<PluginSkillRoot> {
-        self.0
-            .iter()
-            .flat_map(|plugin| {
-                plugin.skill_dirs.iter().map(|dir| PluginSkillRoot {
-                    plugin: plugin.name.clone(),
-                    dir: dir.clone(),
-                })
-            })
-            .collect()
+impl Plugin {
+    pub fn id(&self) -> &str {
+        &self.context.id
     }
 
-    pub fn mcp_servers(&self) -> Vec<McpServer> {
-        self.0
-            .iter()
-            .flat_map(|plugin| plugin.mcp_servers.iter().cloned())
-            .collect()
+    pub fn name(&self) -> &str {
+        &self.context.name
+    }
+
+    pub fn dir(&self) -> &str {
+        &self.context.root
+    }
+
+    /// manifest 的字符串版本，去掉控制字符后为空时没有（headless 的 `system/init`，ext.md §4.14）。
+    pub fn version(&self) -> Option<String> {
+        let version = self.manifest.get("version")?.as_str()?;
+        let clean: String = version.chars().filter(|c| !c.is_control()).collect();
+        (!clean.trim().is_empty()).then_some(clean)
+    }
+
+    pub(crate) fn skill_roots(&self) -> impl Iterator<Item = PluginSkillRoot> + '_ {
+        self.skill_dirs.iter().map(|dir| PluginSkillRoot {
+            plugin: self.name().to_owned(),
+            dir: dir.clone(),
+        })
     }
 }
 
@@ -92,6 +108,17 @@ fn join(base: &str, relative: &str) -> String {
 
 fn base_name(path: &str) -> String {
     PathStyle::infer(path).file_name(path)
+}
+
+/// manifest 里的组件路径：解析到插件目录下；越出插件目录时为 None（Node `resolveInside`，ext.md §4.5）。
+fn inside(root: &str, relative: &str) -> Option<String> {
+    let style = PathStyle::infer(root);
+    let base = style.normalize(root);
+    let resolved = style.resolve(&base, relative, None);
+    let under = resolved
+        .strip_prefix(base.as_str())
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(style.separator()));
+    under.then_some(resolved)
 }
 
 /// manifest 里的路径字段：字符串或字符串数组。
@@ -194,155 +221,6 @@ impl Reader<'_> {
             }
         }
         Manifest::Missing
-    }
-
-    /// MCP 服务器声明：`.mcp.json` 与 manifest 的 `mcpServers`（内联对象，或指向 JSON 文件的路径）；每张
-    /// 表已去掉外层的 `mcpServers`。
-    async fn mcp_tables(&self, dir: &str, manifest: &Value) -> Vec<Value> {
-        let mut tables = Vec::new();
-        let default = join(dir, ".mcp.json");
-        if self.kind(&default).await == Some(FileKind::File)
-            && let Some(file) = self.json(&default).await
-        {
-            tables.push(file);
-        }
-        match manifest.get("mcpServers") {
-            Some(Value::Object(inline)) => tables.push(Value::Object(inline.clone())),
-            other => {
-                for path in paths(other) {
-                    if let Some(file) = self.json(&join(dir, &path)).await {
-                        tables.push(file);
-                    }
-                }
-            }
-        }
-        tables
-            .into_iter()
-            .map(|table| table.get("mcpServers").cloned().unwrap_or(table))
-            .collect()
-    }
-
-    /// `project` 是工作区根：stdio 服务器的环境按 Node（`adapters/src/plugins/mcp.ts`）给插件目录与项目目录，两套
-    /// 名字，配置里的 `env` 优先（修复线 F42，config.md §2.5.1；以前不给）。数据目录与插件 ID 不给（ext.md D13）。
-    fn mcp_servers(plugin: &str, dir: &str, project: &str, tables: &[Value]) -> Vec<McpServer> {
-        let root = dir.to_owned();
-        let lookup = move |name: &str| {
-            matches!(name, vars::CLAUDE_PLUGIN_ROOT | vars::ZCODE_PLUGIN_ROOT).then(|| root.clone())
-        };
-        let provided = [
-            (vars::CLAUDE_PLUGIN_ROOT, dir),
-            (vars::ZCODE_PLUGIN_ROOT, dir),
-            (vars::CLAUDE_PROJECT_DIR, project),
-            (vars::ZCODE_PROJECT_DIR, project),
-        ];
-        let mut servers = Vec::new();
-        for table in tables {
-            let (found, warnings) = parse_servers(table, McpScope::Plugin, &lookup);
-            for warning in warnings {
-                tracing::warn!(plugin, warning, "plugin MCP configuration");
-            }
-            servers.extend(found.into_iter().map(|mut server| {
-                if let McpTransportConfig::Stdio { env, .. } = &mut server.transport {
-                    for (name, value) in provided {
-                        env.entry(name.to_owned())
-                            .or_insert_with(|| value.to_owned());
-                    }
-                }
-                McpServer {
-                    name: format!("plugin:{plugin}:{}", server.name),
-                    ..server
-                }
-            }));
-        }
-        servers
-    }
-
-    /// `--plugin-dir` 的插件：manifest 缺失、读不出或没有 `name` 时插件名取目录名。
-    async fn session_plugin(&self, dir: &str) -> Option<Plugin> {
-        if self.kind(dir).await != Some(FileKind::Directory) {
-            tracing::warn!(dir, "plugin directory not found");
-            return None;
-        }
-        let manifest = match self.manifest(dir).await {
-            Manifest::Found(value) => value,
-            Manifest::Missing => Value::Null,
-            Manifest::Invalid(error) => {
-                tracing::warn!(dir, error, "plugin manifest is not valid JSON");
-                Value::Null
-            }
-        };
-        let name = manifest
-            .get("name")
-            .and_then(Value::as_str)
-            .filter(|name| !name.is_empty())
-            .map_or_else(|| base_name(dir), str::to_owned);
-        let tables = self.mcp_tables(dir, &manifest).await;
-        Some(self.components(dir, name, manifest, &tables).await)
-    }
-
-    /// 插件的组件（ext.md §4.5）。`tables` 是 [`Self::mcp_tables`] 的结果。
-    async fn components(
-        &self,
-        dir: &str,
-        name: String,
-        manifest: Value,
-        tables: &[Value],
-    ) -> Plugin {
-        let mut skill_dirs = Vec::new();
-        for candidate in std::iter::once("skills".to_owned()).chain(paths(manifest.get("skills"))) {
-            let path = join(dir, &candidate);
-            if self.kind(&path).await == Some(FileKind::Directory) && !skill_dirs.contains(&path) {
-                skill_dirs.push(path);
-            }
-        }
-        let mut agent_files: Vec<PluginAgentFile> = Vec::new();
-        for candidate in std::iter::once("agents".to_owned()).chain(paths(manifest.get("agents"))) {
-            let path = join(dir, &candidate);
-            let found = match self.kind(&path).await {
-                Some(FileKind::Directory) => self.markdown(&path).await,
-                Some(FileKind::File) if path.to_lowercase().ends_with(".md") => {
-                    vec![PluginAgentFile {
-                        path,
-                        namespace: Vec::new(),
-                    }]
-                }
-                _ => Vec::new(),
-            };
-            // 同一文件只取一次。
-            for file in found {
-                if !agent_files.iter().any(|known| known.path == file.path) {
-                    agent_files.push(file);
-                }
-            }
-        }
-        let mut hooks = Vec::new();
-        let default_hooks = join(dir, "hooks/hooks.json");
-        if self.kind(&default_hooks).await == Some(FileKind::File)
-            && let Some(file) = self.json(&default_hooks).await
-        {
-            hooks.push(file);
-        }
-        match manifest.get("hooks") {
-            // 内联对象是事件表，包成文件的形状（`hooks` 字段）。
-            Some(Value::Object(inline)) => {
-                hooks.push(serde_json::json!({"hooks": Value::Object(inline.clone())}));
-            }
-            other => {
-                for path in paths(other) {
-                    hooks.extend(self.json(&join(dir, &path)).await);
-                }
-            }
-        }
-        let mcp_servers = Self::mcp_servers(&name, dir, self.workspace.root.as_str(), tables);
-        Plugin {
-            name,
-            dir: dir.to_owned(),
-            manifest,
-            skill_dirs,
-            mcp_servers,
-            agent_files,
-            hooks,
-        }
     }
 }
 

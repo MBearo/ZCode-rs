@@ -220,3 +220,45 @@ fn the_window_override_still_caps_the_configured_window() {
         .map(|found| (found.used_tokens, found.max_tokens));
     assert_eq!(usage, Some((10, 280_000)));
 }
+
+/// 上下文环的上限（X2，compact.md §2.1，照 Node）：`window` 是标称窗口——配置给的（大于 0 时），否则模型自己的卡片，都没有时 None；
+/// 不扣输出的预留、不看窗口覆盖、不用默认窗口。`max_tokens` 照旧是有效窗口（压缩判定与 TUI 用它）。
+#[test]
+fn the_context_usage_carries_the_nominal_window() {
+    let usage = |config: CompactConfig, model: &str| {
+        compaction(ScriptedRunner::new(Vec::new()), config)
+            .context_usage(&history(10), &selection(model))
+            .map(|found| (found.max_tokens, found.window))
+    };
+    let configured = CompactConfig {
+        limits: glm(),
+        ..CompactConfig::default()
+    };
+    assert_eq!(usage(configured, GLM_5_3), Some((980_000, Some(1_000_000))));
+    let overridden = CompactConfig {
+        limits: glm(),
+        thresholds: Thresholds {
+            window_override: Some(300_000),
+            ..Thresholds::default()
+        },
+        ..CompactConfig::default()
+    };
+    assert_eq!(usage(overridden, GLM_5_3), Some((280_000, Some(1_000_000))));
+    assert_eq!(
+        usage(CompactConfig::default(), OPUS_5_5),
+        Some((980_000, Some(1_000_000)))
+    );
+    assert_eq!(
+        usage(CompactConfig::default(), "other"),
+        Some((180_000, None))
+    );
+    // 配置里没写窗口（读成 0）、也没有卡片：不知道
+    let unset = CompactConfig {
+        limits: limits(&[("no-window", 0, None)]),
+        ..CompactConfig::default()
+    };
+    assert_eq!(
+        usage(unset, "no-window").map(|(_, window)| window),
+        Some(None)
+    );
+}

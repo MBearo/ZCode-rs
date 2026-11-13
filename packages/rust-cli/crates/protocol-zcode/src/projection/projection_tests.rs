@@ -120,6 +120,9 @@ fn a_text_turn_becomes_rows_and_control_states() {
     let started = feed.apply(KernelEvent::TurnStarted {
         turn: TurnId::new("turn_1"),
         command: Some(CommandId::new("c1")),
+        origin: rust_cli_kernel_api::session_api::TurnOrigin::Input,
+        started_at: 0,
+        works: Vec::new(),
     });
     assert_eq!(
         ops(&started),
@@ -144,7 +147,9 @@ fn a_text_turn_becomes_rows_and_control_states() {
     let delta = |text: &str| KernelEvent::StreamDelta {
         turn: TurnId::new("turn_1"),
         response: 0,
+        message: rust_cli_kernel_api::ids::MessageId::new("msg_1"),
         index: 0,
+        tool_use: None,
         delta: BlockDelta::Text(text.into()),
     };
     assert_eq!(
@@ -170,6 +175,11 @@ fn a_text_turn_becomes_rows_and_control_states() {
             output_tokens: 3,
             ..Usage::default()
         }),
+        time: rust_cli_kernel_api::session_api::TurnTime {
+            ended_at: 0,
+            active_ms: 0,
+        },
+        files: Vec::new(),
     });
     assert_eq!(
         ops(&finished),
@@ -205,6 +215,9 @@ fn a_permission_ask_marks_the_tool_and_lists_the_interaction() {
     feed.apply(KernelEvent::TurnStarted {
         turn: TurnId::new("turn_1"),
         command: None,
+        origin: rust_cli_kernel_api::session_api::TurnOrigin::Input,
+        started_at: 0,
+        works: Vec::new(),
     });
     let tool = ToolUseId::new("toolu_1");
     feed.apply(KernelEvent::MessageDone {
@@ -228,6 +241,7 @@ fn a_permission_ask_marks_the_tool_and_lists_the_interaction() {
             rule_seed: None,
             asked_by: None,
             machine: Default::default(),
+            once: false,
         },
     });
     assert_eq!(asked[0]["row"]["status"], "pendingApproval");
@@ -254,6 +268,7 @@ fn a_permission_ask_marks_the_tool_and_lists_the_interaction() {
             is_error: false,
             display: Value::Null,
         },
+        cancelled: false,
     });
     assert_eq!(done[0]["row"]["status"], "success");
     assert_eq!(done[0]["row"]["output"]["text"], "ok");
@@ -265,16 +280,25 @@ fn an_interrupted_turn_cancels_running_tools() {
     feed.apply(KernelEvent::TurnStarted {
         turn: TurnId::new("turn_1"),
         command: None,
+        origin: rust_cli_kernel_api::session_api::TurnOrigin::Input,
+        started_at: 0,
+        works: Vec::new(),
     });
     feed.apply(KernelEvent::ToolStarted {
         tool_use: ToolUseId::new("toolu_1"),
         name: "Bash".into(),
         input: json!({"command": "sleep 60"}),
+        started_at: 0,
     });
     let finished = feed.apply(KernelEvent::TurnFinished {
         turn: TurnId::new("turn_1"),
         outcome: TurnOutcome::Interrupted,
         usage: None,
+        time: rust_cli_kernel_api::session_api::TurnTime {
+            ended_at: 0,
+            active_ms: 0,
+        },
+        files: Vec::new(),
     });
     let rows: Vec<(&str, &str)> = finished
         .iter()
@@ -360,6 +384,7 @@ fn the_revision_comes_from_the_events_only() {
                 used_tokens: 5,
                 max_tokens: 10,
                 compact_at: Some(8),
+                window: None,
             },
         ),
         0,
@@ -394,11 +419,11 @@ fn denied_tools_interrupt_markers_and_immediate_inputs_follow_node() {
         },
     );
     let queued = feed.apply(KernelEvent::QueueChanged {
-        items: vec![QueuedInput {
-            command: CommandId::new("c1"),
-            text: "hi".into(),
-            delivery: rust_cli_kernel_api::session_api::Delivery::Queue,
-        }],
+        items: vec![QueuedInput::new(
+            CommandId::new("c1"),
+            "hi",
+            rust_cli_kernel_api::session_api::Delivery::Queue,
+        )],
     });
     assert!(
         queued
@@ -408,11 +433,15 @@ fn denied_tools_interrupt_markers_and_immediate_inputs_follow_node() {
     feed.apply(KernelEvent::TurnStarted {
         turn: TurnId::new("turn_1"),
         command: Some(CommandId::new("c1")),
+        origin: rust_cli_kernel_api::session_api::TurnOrigin::Input,
+        started_at: 0,
+        works: Vec::new(),
     });
     feed.apply(KernelEvent::ToolStarted {
         tool_use: ToolUseId::new("toolu_1"),
         name: "Bash".into(),
         input: json!({"command": "rm -rf x"}),
+        started_at: 0,
     });
     feed.projection.deny("toolu_1");
     let done = feed.apply(KernelEvent::ToolDone {
@@ -424,6 +453,7 @@ fn denied_tools_interrupt_markers_and_immediate_inputs_follow_node() {
             is_error: true,
             display: Value::Null,
         },
+        cancelled: false,
     });
     assert_eq!(done[0]["row"]["status"], "cancelled");
     let marker = feed.apply(KernelEvent::MessageDone {

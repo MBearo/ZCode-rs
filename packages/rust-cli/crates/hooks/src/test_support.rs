@@ -266,6 +266,9 @@ pub fn workspace() -> WorkspaceRef {
     }
 }
 
+/// 测试引擎的时钟起点（Unix 毫秒）。
+pub const HOOK_CLOCK_BASE_MS: u64 = 1_000;
+
 pub fn ports<E: Commands + Shell + 'static>(env: Arc<E>) -> HookPorts {
     let ids: Arc<dyn rust_cli_kernel_api::clock::Ids> = Arc::new(SequentialIds::default());
     HookPorts {
@@ -276,6 +279,10 @@ pub fn ports<E: Commands + Shell + 'static>(env: Arc<E>) -> HookPorts {
         http: None,
         operations: rust_cli_kernel_api::env::Operations::new(Generation::new("g1"), ids),
         artifacts: Arc::new(MemoryArtifacts::default()),
+        // 跟着 tokio 时间走：暂停时间的测试里 hook 的耗时是脚本的 `delay_ms`
+        clock: Arc::new(rust_cli_kernel_api::testing::TokioClock::new(
+            HOOK_CLOCK_BASE_MS,
+        )),
     }
 }
 
@@ -302,5 +309,20 @@ pub fn event(name: HookEventName, payload: Value) -> HookEvent {
 pub fn command_settings(event: &str, matcher: &str, command: &str) -> Value {
     serde_json::json!({
         "hooks": {event: [{"matcher": matcher, "hooks": [{"type": "command", "command": command}]}]}
+    })
+}
+
+/// 测试用的插件上下文（`<name>@inline`，没有数据目录与配置值）。
+pub(crate) fn plugin_context(
+    name: &str,
+    root: &str,
+) -> std::sync::Arc<rust_cli_base::plugin::PluginContext> {
+    std::sync::Arc::new(rust_cli_base::plugin::PluginContext {
+        id: format!("{name}@inline"),
+        name: name.to_owned(),
+        root: root.to_owned(),
+        data: None,
+        options: Default::default(),
+        declares_options: false,
     })
 }

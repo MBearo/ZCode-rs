@@ -2,6 +2,7 @@
 //! 后续的工具调用立即在新目录，执行环境的 shell cwd 一并设好；执行环境拒绝时目录不变。
 
 use rust_cli_base::sync::LockUnpoisoned;
+use rust_cli_kernel_api::admission::Refusal;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -57,6 +58,13 @@ struct DirTool(&'static str);
 
 #[async_trait]
 impl Tool for DirTool {
+    fn classifier_input(
+        &self,
+        _input: &serde_json::Value,
+    ) -> rust_cli_kernel_api::classifier::ClassifierInput {
+        rust_cli_kernel_api::classifier::ClassifierInput::Skip
+    }
+
     fn name(&self) -> &str {
         self.0
     }
@@ -245,7 +253,11 @@ async fn change_directory_is_judged_by_the_actor() {
         matches!(event, KernelEvent::TurnStarted { .. })
     })
     .await;
-    let Ack::Rejected { reason } = built.session.send(cd("c3", "/work/other")).await else {
+    let Ack::Rejected {
+        refusal: Refusal::Busy,
+        reason,
+    } = built.session.send(cd("c3", "/work/other")).await
+    else {
         panic!("a running turn must refuse the move");
     };
     assert!(reason.starts_with("A turn is in progress"), "{reason}");
@@ -358,8 +370,9 @@ async fn delivering_moves_the_foreground_only_while_an_input_waits() {
     assert!(memory.moved().is_empty(), "no input waits yet");
     let steer = Command::Submit {
         text: "also this".to_owned(),
-        attachments: Vec::new(),
+        extras: Default::default(),
         delivery: Delivery::Steer,
+        target: None,
     };
     built.session.send(envelope("c3", steer)).await;
     built.session.send(deliver("c4")).await;

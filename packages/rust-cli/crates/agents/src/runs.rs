@@ -16,15 +16,20 @@ use rust_cli_kernel_api::model::ModelSelection;
 use rust_cli_kernel_api::orchestration::{
     QueryError, QueryRequest, QueryRunner, QueryStop, RunSink,
 };
-use rust_cli_kernel_api::permission::PermissionMode;
+use rust_cli_kernel_api::turn_execution::RunExecution;
 
 /// 一次运行的事实（取自它的 [`QueryRequest`]）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RunInfo {
     pub(crate) session: SessionId,
     pub(crate) workspace: WorkspaceRef,
     pub(crate) selection: ModelSelection,
-    pub(crate) mode: PermissionMode,
+    /// 这次运行的执行覆盖（与主循环共用同一个「退回了没有」，agents.md §4.1）：派生时读那一刻的结论。
+    pub(crate) execution: Option<RunExecution>,
+    /// 这次运行的会话偏好（app-prefs.md §4.2）：派生的子代理带着它。
+    pub(crate) preferences: rust_cli_kernel_api::session_preferences::SessionPreferences,
+    /// 这次运行钉住的模型可见输入（context.md §15.3）：派生的 fork 子代理的 system 按它（与父会话逐字相同）。
+    pub(crate) prompt: Arc<rust_cli_kernel_api::session_prompt::SessionPrompt>,
 }
 
 #[derive(Default)]
@@ -70,7 +75,9 @@ impl QueryRunner for Tracked {
             session: request.session.clone(),
             workspace: request.workspace.clone(),
             selection: request.selection.clone(),
-            mode: request.mode,
+            execution: request.execution.clone(),
+            preferences: request.preferences,
+            prompt: request.prompt.clone(),
         };
         self.book.runs().insert(request.run.clone(), info);
         let _entry = Entry {

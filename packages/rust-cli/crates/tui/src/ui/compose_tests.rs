@@ -28,8 +28,7 @@ fn greet() -> UserCommand {
     UserCommand {
         name: "greet".into(),
         description: "Greet someone".into(),
-        argument_hint: None,
-        hidden: false,
+        ..Default::default()
     }
 }
 
@@ -96,16 +95,19 @@ mod send_now {
         KernelEvent::TurnStarted {
             turn: TurnId::new("t1"),
             command: None,
+            origin: rust_cli_kernel_api::session_api::TurnOrigin::Input,
+            started_at: 0,
+            works: Vec::new(),
         }
     }
 
     fn queued() -> KernelEvent {
         KernelEvent::QueueChanged {
-            items: vec![QueuedInput {
-                command: CommandId::new("c2"),
-                text: "also check the date".into(),
-                delivery: Delivery::Steer,
-            }],
+            items: vec![QueuedInput::new(
+                CommandId::new("c2"),
+                "also check the date",
+                Delivery::Steer,
+            )],
         }
     }
 
@@ -181,7 +183,10 @@ fn cutting_text_shows_no_hint_and_keeps_the_notice() {
         Instant::now(),
     );
     assert_eq!(app.composer.area.text(), "alpha ");
-    assert_eq!(app.notice_text().as_deref(), Some("already showing"));
+    assert_eq!(
+        app.notice_text(Instant::now()).as_deref(),
+        Some("already showing")
+    );
 }
 
 /// 提示里的 Ctrl 组合键写成 `^X`（tui.md §7.4）。
@@ -200,4 +205,47 @@ fn notices_spell_control_keys_with_a_caret() {
     assert_eq!(armed_text(Lang::Zh, Armed::ExitC), "再按一次 {^C} 退出");
     assert_eq!(search_history(Lang::En), "{^R} to search history");
     assert_eq!(search_history(Lang::Zh), "{^R} 搜索历史");
+}
+
+/// 按词删除与移动（tui-input.md §5）：修前 ctrl / alt 加 ⌫、delete 只删一个字符，ctrl+← / → 只移一个字符。每次删词是一步
+/// 撤销。
+#[test]
+fn ctrl_and_alt_backspace_delete_kill_words_and_undo_one_at_a_time() {
+    use std::time::Instant;
+
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let (c, a) = (KeyModifiers::CONTROL, KeyModifiers::ALT);
+    let mut app = app();
+    app.composer.area.set_text("alpha beta gamma");
+    let mut press = |code: KeyCode, modifiers: KeyModifiers| {
+        app.on_key(KeyEvent::new(code, modifiers), Instant::now());
+        (
+            app.composer.area.text().to_owned(),
+            app.composer.area.cursor(),
+        )
+    };
+    assert_eq!(press(KeyCode::Backspace, c), ("alpha beta ".into(), 11));
+    assert_eq!(press(KeyCode::Left, c), ("alpha beta ".into(), 6));
+    assert_eq!(press(KeyCode::Left, a), ("alpha beta ".into(), 0));
+    assert_eq!(press(KeyCode::Right, c), ("alpha beta ".into(), 5));
+    assert_eq!(press(KeyCode::Delete, c), ("alpha ".into(), 5));
+    assert_eq!(press(KeyCode::Backspace, a), (" ".into(), 0));
+    assert_eq!(press(KeyCode::Delete, a), ("".into(), 0));
+    // 撤销一次找回一个词（删词前各记了撤销点）。
+    assert_eq!(press(KeyCode::Char('_'), c), (" ".into(), 0));
+    assert_eq!(press(KeyCode::Char('_'), c), ("alpha ".into(), 5));
+}
+
+/// 空闲时 ⇥ 不发消息（tui.md §5.1，用户决定 2026-11-12）：草稿留着，什么都不发。以前同 ⏎ 发出：本想补全时按 ⇥，消息就发走了。
+#[test]
+fn tab_on_an_idle_draft_sends_nothing() {
+    let mut app = crate::ui::test_support::app();
+    app.composer.set_text("look at src");
+    let action = app.on_key(
+        crate::ui::test_support::key(crossterm::event::KeyCode::Tab),
+        std::time::Instant::now(),
+    );
+    assert_eq!(action, None);
+    assert_eq!(app.composer.area.text(), "look at src");
 }

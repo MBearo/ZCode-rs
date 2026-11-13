@@ -1,19 +1,15 @@
-//! 会话的数字（docs/puffin-tui.md §4.2「会话的数字（/stats）」；docs/specs/rust-cli/tui-kit.md §4.4）与状态栏的「多少」：
-//! 上下文的表与它的数和计数（`62%  124k/200k`，离压缩的位置近时是琥珀色），`/stats` 的卡（标题与回合、上下文的条与图例、
-//! 缓存、速度的小图、token、结束了的子代理与合计）。纯的；入参是中性的 [`Usage`]、[`Window`] 与 [`Ended`]。
-//! 移植自 Puffin 的 shell/stats.rs（`METER_CELLS`、`KEYS`、`parts`、`near`、`meter`、`percent`、`card` 与
-//! 它的行、`working`）。
-use std::collections::BTreeMap;
-
-use crate::app::element::{Element, br, by_width, single_line, stack};
-use crate::markdown::render::{INDENT, SETTLED};
+//! 状态栏的「多少」（docs/specs/rust-cli/tui-display.md §2.6：速度、缓存命中、上下文占用）与上下文的页用的几样：组成的
+//! 合并与档（[`groups`]、[`step`]），模型没有窗口时的 Context 一行（[`context_rows`]），工作的时长（[`working`]）。纯的；
+//! 入参是中性的 [`Window`] 与 [`Usage`]。最早移植自 Puffin 的 shell/stats.rs；`/stats` 的数字卡 2026-11-12 删掉（三个页面
+//! 改成设置的段，tui-panels.md §4），只留还有人用的部分。
+use crate::markdown::render::INDENT;
 use crate::render::width::string_width;
-use crate::render::{Color, Span, Style, attr};
+use crate::render::{Color, Span, Style};
 use crate::theme::rgb::Rgb;
 use crate::theme::theme::Theme;
 
 use super::fade;
-use super::fit::{MEASURE_MARGIN, MEASURE_MAX, clip, count, pad, rate, round};
+use super::fit::{MEASURE_MARGIN, MEASURE_MAX, count, pad, round};
 use super::status_bar::Part;
 
 /// 上下文窗口：用掉的与窗口的 token，自动压缩的位置（没有时为 `None`），组成（来源与字符数，只在 `/stats` 打开时有）。
@@ -25,146 +21,88 @@ pub struct Window {
     pub breakdown: Vec<(String, u64)>,
 }
 
-/// 缓存命中率（0–1）；`last_call` 是最近一次调用的。
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Cache {
-    pub hit_rate: f64,
-    pub last_call: Option<f64>,
-}
-
-/// 会话的用量：窗口（模型不说时为 `None`）、缓存、累计的输入与输出 token、最近一次的速度与每个回合的速度（最早的在前）、
-/// 最近一次调用的 token、回合的个数与它们 activeMs 之和、回合是不是都算进来了。
+/// Context 一行要的：窗口（模型不说时为 `None`）与最近一次调用的 token。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Usage {
     pub context: Option<Window>,
-    pub cache: Option<Cache>,
-    pub input: u64,
-    pub output: u64,
-    pub last_speed: Option<f64>,
-    pub speeds: Vec<f64>,
     pub last_call_tokens: Option<u64>,
-    pub turns: u32,
-    pub active_ms: u64,
-    pub complete: bool,
 }
-
-/// 结束了的子代理的合计：几个、token、工作的毫秒与各自的速度。
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Ended {
-    pub count: usize,
-    pub tokens: f64,
-    pub work_ms: f64,
-    pub speeds: Vec<f64>,
-}
-
-/// 状态栏表的格数。
-pub const METER_CELLS: usize = 10;
-/// 淡入按什么分：表与它的数和计数、速度、卡的 token 与缓存、子代理、合计。
-pub const KEYS: [&str; 6] = ["context", "speed", "tokens", "cache", "subagents", "inall"];
 
 // ---- 状态栏 ----
 
-/// 「多少」的部分：表、它的数与计数（`124k/200k`），然后是速度。会话的 token 只在卡上。`age(key)`：那个部分变了多少
-/// tick；`speed`：画好的速度，为空时不显示。
-pub fn parts(
-    theme: &Theme,
-    context: Option<&Window>,
-    age: &dyn Fn(&str) -> i64,
-    speed: Vec<Span>,
-) -> Vec<Part> {
-    let fade =
-        |key: &str, spans: Vec<Span>| fade::fade_in(theme, spans, age(key), fade::TICKS, None);
+/// 状态栏右边「多少」要的（docs/specs/rust-cli/tui-display.md §2.6）：画好的速度（为空时不显示）、缓存命中率（0–1）、上下文
+/// 窗口，上下文的数变了多少 tick（从那时淡入），两个百分数的名字（壳按语言给：`cache` / `缓存`、`ctx` / `上下文`）。
+#[derive(Clone, Debug)]
+pub struct Figures<'a> {
+    pub speed: Vec<Span>,
+    pub cache: Option<f64>,
+    pub context: Option<&'a Window>,
+    pub context_age: i64,
+    pub cache_word: &'a str,
+    pub context_word: &'a str,
+}
+
+/// 「多少」的部分，从左到右：速度（名次 30）、缓存命中（40）、上下文占用（85）。2026-11-12 起（用户要求）：上下文只有带名字的
+/// 百分数，没有表（横条）与 `用掉/窗口`；缓存命中回到状态栏，也带名字，两个百分数分得清。百分数一位小数（F115）。
+pub fn parts(theme: &Theme, f: &Figures<'_>) -> Vec<Part> {
     let mut out = Vec::new();
-    if let Some(c) = context {
+    if !f.speed.is_empty() {
+        out.push(Part {
+            right: true,
+            ..Part::new("speed", f.speed.clone(), 30)
+        });
+    }
+    if let Some(rate) = f.cache {
+        out.push(Part {
+            right: true,
+            ..Part::new(
+                "cache",
+                vec![
+                    Span::new(format!("{} ", f.cache_word), theme.fg3),
+                    Span::new(tenths(rate * 100.0), theme.fg2),
+                ],
+                40,
+            )
+        });
+    }
+    if let Some(c) = f.context.filter(|c| c.max > 0) {
+        // 离压缩的位置近时琥珀色（同以前的表）。
         let ink = if near(c) {
             Style::fg(theme.code)
         } else {
             theme.fg2
         };
+        let spans = vec![
+            Span::new(format!("{} ", f.context_word), theme.fg3),
+            Span::new(context_percent(c), ink),
+        ];
         out.push(Part {
             right: true,
-            ..Part::new("meter", fade("context", meter(theme, c)), 50)
-        });
-        out.push(Part {
-            right: true,
-            glue: Some(vec![Span::new(" ", Style::DEFAULT)]),
             ..Part::new(
-                "percent",
-                fade("context", vec![Span::new(format!("{}%", percent(c)), ink)]),
-                90,
+                "context",
+                fade::fade_in(theme, spans, f.context_age, fade::TICKS, None),
+                85,
             )
-        });
-        // 用掉的数与数同色；窗口的大小是附加的部分，永远 fg3：分母是窗口，压缩的位置由表的竖线说。
-        out.push(Part {
-            right: true,
-            glue: Some(vec![Span::new("  ", Style::DEFAULT)]),
-            after: Some("percent".to_owned()),
-            ..Part::new(
-                "used",
-                fade("context", vec![Span::new(count(c.used as f64), ink)]),
-                35,
-            )
-        });
-        out.push(Part {
-            right: true,
-            glue: Some(Vec::new()),
-            extra: true,
-            after: Some("used".to_owned()),
-            ..Part::new(
-                "window",
-                fade(
-                    "context",
-                    vec![Span::new(format!("/{}", count(c.max as f64)), theme.fg3)],
-                ),
-                25,
-            )
-        });
-    }
-    if !speed.is_empty() {
-        out.push(Part {
-            right: true,
-            ..Part::new("speed", speed, 30)
         });
     }
     out
+}
+
+/// 状态栏写的上下文占用：`min(100, used ÷ max · 100)`，一位小数（tui-display.md §2.6 的 ctx 一行）。壳按它判断数变了没有
+/// （从变的那一刻淡入）。
+pub fn context_percent(c: &Window) -> String {
+    tenths((c.used as f64 / c.max as f64).min(1.0) * 100.0)
+}
+
+/// 百分数，四舍五入到一位小数（整数也写 `.0`）。
+fn tenths(percent: f64) -> String {
+    format!("{percent:.1}%")
 }
 
 /// 离 agent 压缩的位置不到十个百分点（没有时离整个窗口）：表与它的数变成琥珀色。
 pub fn near(c: &Window) -> bool {
     let max = c.max as f64;
     c.used as f64 >= c.compact_at.map_or(max, |a| a as f64) - 0.1 * max
-}
-
-/// 表：用掉的粗，空着的细，agent 压缩的位置一条竖线。
-pub fn meter(theme: &Theme, c: &Window) -> Vec<Span> {
-    let full = filled(c, METER_CELLS);
-    let tick = tick_at(c, METER_CELLS);
-    let used = if near(c) {
-        Style::fg(theme.code)
-    } else if theme.rich {
-        theme.fg2
-    } else {
-        Style::attrs_only(attr::BOLD)
-    };
-    let cells: Vec<(&str, Style)> = (0..METER_CELLS)
-        .map(|i| {
-            if tick == Some(i) {
-                (
-                    if i < full { "┃" } else { "│" },
-                    if i < full && theme.rich {
-                        used
-                    } else {
-                        theme.fg3
-                    },
-                )
-            } else if i < full {
-                ("━", used)
-            } else {
-                ("─", theme.line)
-            }
-        })
-        .collect();
-    runs(&cells)
 }
 
 /// 压缩的位置在 `cells` 格里的哪一格；不在格里时为 `None`。
@@ -176,18 +114,8 @@ fn tick_at(c: &Window, cells: usize) -> Option<usize> {
 }
 
 /// `cells` 格里用掉的格数：`used ÷ max`，四舍五入。
-pub fn filled(c: &Window, cells: usize) -> usize {
+fn filled(c: &Window, cells: usize) -> usize {
     round(c.used as f64 / c.max as f64 * cells as f64).clamp(0, cells as i64) as usize
-}
-
-/// `used ÷ max` 的整百分数。
-pub fn percent(c: &Window) -> i64 {
-    round(c.used as f64 / c.max as f64 * 100.0)
-}
-
-/// 卡说的比例：整百分数。
-pub fn share(r: f64) -> String {
-    format!("{}%", round(r * 100.0))
 }
 
 /// 相邻的同墨格并成一段。
@@ -253,63 +181,27 @@ pub fn groups(breakdown: &[(String, u64)]) -> Vec<(&'static str, u64)> {
     sums
 }
 
-const EIGHTHS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-/// 卡的旁注要这么多列。
-const SIDE_FACTS: usize = 76;
-
 fn width(spans: &[Span]) -> usize {
     spans.iter().map(|sp| string_width(&sp.text)).sum()
 }
 
-/// 卡：会话的标题，然后是上下文、缓存、速度与 token。`age(key)`：那个值变了多少 tick；它从板上淡入。
-pub fn card(
-    theme: &Theme,
-    title: &str,
-    u: &Usage,
-    age: &dyn Fn(&str) -> i64,
-    more: &Ended,
-) -> Vec<Element> {
-    let ages: BTreeMap<&'static str, i64> = KEYS.iter().map(|k| (*k, age(k))).collect();
-    let theme = *theme;
-    let title = title.to_owned();
-    let u = u.clone();
-    let more = more.clone();
-    // 与回答一样至多 99 列宽：更宽的终端按 101 列算（§4.2「会话的数字（/stats）」）。
-    vec![by_width(move |w| {
-        let card = Card {
-            theme: &theme,
-            ages: &ages,
-            cols: w.min(MEASURE_MAX + MEASURE_MARGIN),
-        };
-        stack(card.rows(&title, &u, &more))
-    })]
-}
-
-/// 卡的 Context 行（条、用量与压缩的位置、图例），落定的墨（没有淡入）：上下文的页在计数到达之前与模型没有窗口时画它
-/// （docs/specs/rust-cli/tui-panels.md §4.2）。`cols` 是可用的宽度，同 [`card`] 至多 101 列。
+/// Context 行（条、用量与压缩的位置、图例），落定的墨：上下文的页在计数到达之前与模型没有窗口时画它
+/// （docs/specs/rust-cli/tui-panels.md §4.2）。`cols` 是可用的宽度，至多 101 列（同回答）。
 pub fn context_rows(theme: &Theme, u: &Usage, cols: usize) -> Vec<Vec<Span>> {
-    let ages = BTreeMap::new();
-    Card {
+    Rows {
         theme,
-        ages: &ages,
         cols: cols.min(MEASURE_MAX + MEASURE_MARGIN),
     }
     .context_rows(u)
 }
 
-/// 在一个宽度上画卡要的。
-struct Card<'a> {
+/// 在一个宽度上画 Context 行要的。
+struct Rows<'a> {
     theme: &'a Theme,
-    ages: &'a BTreeMap<&'static str, i64>,
     cols: usize,
 }
 
-impl Card<'_> {
-    fn fade(&self, key: &str, spans: Vec<Span>) -> Vec<Span> {
-        let age = self.ages.get(key).copied().unwrap_or(SETTLED);
-        fade::fade_in(self.theme, spans, age, fade::TICKS, self.theme.panel)
-    }
-
+impl Rows<'_> {
     fn label(&self, t: &str) -> Vec<Span> {
         vec![
             Span::new(INDENT, Style::DEFAULT),
@@ -317,188 +209,6 @@ impl Card<'_> {
         ]
     }
 
-    fn rows(&self, title: &str, u: &Usage, more: &Ended) -> Vec<Element> {
-        let theme = self.theme;
-        let cols = self.cols;
-        // 右边结束在最后一列之前一格。
-        let edge = cols as i64 - 1;
-        let line = |spans: Vec<Span>| single_line(spans, false);
-        let head = {
-            let mut left = vec![
-                Span::new(INDENT, Style::DEFAULT),
-                Span::new("Stats", theme.fg2.with_attr(attr::BOLD)),
-            ];
-            if !title.is_empty() {
-                left.push(Span::new("   ", Style::DEFAULT));
-                left.push(Span::new(
-                    clip(title, (cols as i64 - 40).max(8) as usize),
-                    Style::DEFAULT,
-                ));
-            }
-            let right = if u.turns == 0 {
-                Vec::new()
-            } else {
-                let n = if u.turns == 1 {
-                    "1 turn".to_owned()
-                } else {
-                    format!("{} turns", u.turns)
-                };
-                vec![
-                    Span::new(if u.complete { n } else { format!("last {n}") }, theme.fg3),
-                    Span::new(" · ", theme.line),
-                    Span::new(
-                        format!("{} working", working(u.active_ms as f64)),
-                        theme.fg3,
-                    ),
-                ]
-            };
-            let gap = edge - width(&left) as i64 - width(&right) as i64;
-            if !right.is_empty() && gap >= 3 {
-                left.push(Span::new(" ".repeat(gap as usize), Style::DEFAULT));
-                left.extend(right);
-            }
-            line(left)
-        };
-        let context: Vec<Element> = self.context_rows(u).into_iter().map(line).collect();
-        let cache: Vec<Element> = u
-            .cache
-            .iter()
-            .map(|c| {
-                let mut spans = vec![
-                    Span::new(share(c.hit_rate), Style::DEFAULT),
-                    Span::new(" of input from cache", theme.fg3),
-                ];
-                if let Some(l) = c.last_call.filter(|_| cols >= SIDE_FACTS) {
-                    spans.push(Span::new("   last call ", theme.fg3));
-                    spans.push(Span::new(share(l), theme.fg2));
-                }
-                let mut row = self.label("Cache");
-                row.extend(self.fade("cache", spans));
-                line(row)
-            })
-            .collect();
-        let speed: Vec<Element> = u
-            .last_speed
-            .iter()
-            .map(|s| {
-                let turns = &u.speeds;
-                let keep = 4.max(cols as i64 - 40) as usize;
-                let shown = &turns[turns.len().saturating_sub(keep)..];
-                let top = shown.iter().copied().reduce(f64::max).unwrap_or(1.0);
-                let older = match theme.brand {
-                    Color::TrueColor(r, g, b) if theme.rich => theme
-                        .panel
-                        .map_or(theme.fg3, |p| Style::fg(mixed(Rgb::new(r, g, b), p, 0.45))),
-                    _ => theme.fg3,
-                };
-                let mut spans: Vec<Span> = shown
-                    .iter()
-                    .enumerate()
-                    .map(|(i, v)| {
-                        let h = round(v / top * 8.0).clamp(1, 8) as usize;
-                        Span::new(
-                            EIGHTHS[h].to_string(),
-                            if i == shown.len() - 1 {
-                                Style::fg(theme.brand)
-                            } else {
-                                older
-                            },
-                        )
-                    })
-                    .collect();
-                if !spans.is_empty() {
-                    spans.push(Span::new("   ", Style::DEFAULT));
-                }
-                spans.push(Span::new(rate(*s), Style::DEFAULT));
-                spans.push(Span::new(" tok/s last call", theme.fg3));
-                if cols >= SIDE_FACTS && !shown.is_empty() {
-                    spans.push(Span::new("   median ", theme.fg3));
-                    spans.push(Span::new(rate(middle(turns)), theme.fg2));
-                }
-                let mut row = self.label("Speed");
-                row.extend(self.fade("speed", spans));
-                line(row)
-            })
-            .collect();
-        let mut tokens = self.label("Tokens");
-        tokens.extend(self.fade(
-            "tokens",
-            vec![
-                Span::new(count(u.input as f64), Style::DEFAULT),
-                Span::new(" in", theme.fg3),
-                Span::new("  ·  ", theme.line),
-                Span::new(count(u.output as f64), Style::DEFAULT),
-                Span::new(" out", theme.fg3),
-            ],
-        ));
-        let mut out = vec![head, br()];
-        out.extend(context);
-        out.push(br());
-        out.extend(cache);
-        out.extend(speed);
-        out.push(line(tokens));
-        out.extend(self.others(u, more).into_iter().map(line));
-        out
-    }
-
-    /// Tokens 之后的行（§4.2「会话的数字（/stats）」）：结束了的子代理，有它时还有合计。
-    fn others(&self, u: &Usage, more: &Ended) -> Vec<Vec<Span>> {
-        let theme = self.theme;
-        let dot = || Span::new("  ·  ", theme.line);
-        let e = more;
-        if e.count == 0 {
-            return Vec::new();
-        }
-        let mut parts = vec![vec![
-            Span::new(e.count.to_string(), Style::DEFAULT),
-            Span::new(" ran", theme.fg3),
-        ]];
-        if e.tokens > 0.0 {
-            parts.push(vec![
-                Span::new(count(e.tokens), Style::DEFAULT),
-                Span::new(" tokens", theme.fg3),
-            ]);
-        }
-        if e.work_ms > 0.0 {
-            parts.push(vec![
-                Span::new(working(e.work_ms), Style::DEFAULT),
-                Span::new(" of work", theme.fg3),
-            ]);
-        }
-        let mut spans: Vec<Span> = Vec::new();
-        for (i, p) in parts.into_iter().enumerate() {
-            if i > 0 {
-                spans.push(dot());
-            }
-            spans.extend(p);
-        }
-        if !e.speeds.is_empty() {
-            spans.push(Span::new("   median ", theme.fg3));
-            spans.push(Span::new(rate(middle(&e.speeds)), theme.fg2));
-            spans.push(Span::new(" tok/s", theme.fg3));
-        }
-        let mut subagents = self.label("Subagents");
-        subagents.extend(self.fade("subagents", spans));
-        let own = u.input as f64 + u.output as f64;
-        let mut all = vec![
-            Span::new(count(own + e.tokens), Style::DEFAULT),
-            Span::new(" tokens", theme.fg3),
-            Span::new("   ", Style::DEFAULT),
-        ];
-        let split = [("this session", own), ("subagents", e.tokens)];
-        for (i, (name, n)) in split.iter().filter(|(_, n)| *n > 0.0).enumerate() {
-            if i > 0 {
-                all.push(Span::new(" · ", theme.line));
-            }
-            all.push(Span::new(format!("{name} "), theme.fg3));
-            all.push(Span::new(count(*n), theme.fg2));
-        }
-        let mut in_all = self.label("In all");
-        in_all.extend(self.fade("inall", all));
-        vec![subagents, in_all]
-    }
-
-    /// 上下文一行与它的图例；没有窗口时说知道的。
     fn context_rows(&self, u: &Usage) -> Vec<Vec<Span>> {
         let theme = self.theme;
         let cols = self.cols as i64;
@@ -512,7 +222,7 @@ impl Card<'_> {
             });
             known.push(Span::new("the model does not say its window", theme.fg3));
             let mut row = self.label("Context");
-            row.extend(self.fade("context", known));
+            row.extend(known);
             return vec![row];
         };
         let edge = cols - 1;
@@ -601,12 +311,12 @@ impl Card<'_> {
         let mut first = self.label("Context");
         let mut body = runs(&bar);
         body.extend(tail);
-        first.extend(self.fade("context", body));
+        first.extend(body);
         let pad = format!("{INDENT}{}", " ".repeat(LABEL));
         std::iter::once(first)
             .chain(legend_rows.into_iter().map(|r| {
                 let mut row = vec![Span::new(pad.clone(), Style::DEFAULT)];
-                row.extend(self.fade("context", r));
+                row.extend(r);
                 row
             }))
             .collect()
@@ -622,18 +332,6 @@ pub fn working(ms: f64) -> String {
         format!("{}m", secs / 60)
     } else {
         format!("{}h {:02}m", secs / 3600, secs % 3600 / 60)
-    }
-}
-
-/// `xs` 的中位数（不为空）。
-fn middle(xs: &[f64]) -> f64 {
-    let mut s = xs.to_vec();
-    s.sort_by(f64::total_cmp);
-    let n = s.len();
-    if n % 2 == 1 {
-        s[n / 2]
-    } else {
-        (s[n / 2 - 1] + s[n / 2]) / 2.0
     }
 }
 

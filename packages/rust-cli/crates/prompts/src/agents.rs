@@ -3,7 +3,7 @@
 //!
 //! `prompts/agents/` 下的文件由 `scripts/rust-cli/prompts/agents.mjs` 生成并 `--check`；Plan 的提示词手工维护
 //! （`plan.txt`）；fork 子代理的三个文件（`fork_directive.txt`、`fork_started.txt`、`fork_tool.json`，修复线 L-A）取自 TUI
-//! 基线，手工维护。
+//! 基线，手工维护；缺省前台的 Agent 写法（`foreground_tool.json`，重做线 SUBAGENT-MODE）由 `tools/Agent.json` 换两处，手工维护。
 
 use rust_cli_base::include_lf;
 
@@ -53,17 +53,28 @@ pub fn fork_directive(directive: &str) -> String {
     render(trim(raw), &[("directive", directive)])
 }
 
-/// fork 打开时 Agent 工具的描述与 schema（agents.md §8.1.1）：`Agent.json` 换成对照实现的 fork 写法，与 T-S0 的 TUI 基线核对。
+/// Agent 工具不用 `Agent.json` 时的描述与 schema：fork 写法（[`fork_tool`]）与缺省前台的写法（[`foreground_tool`]）。
 #[derive(Debug, serde::Deserialize)]
-pub struct ForkTool {
+pub struct ToolText {
     pub description: String,
     pub input_schema: serde_json::Value,
 }
 
-pub fn fork_tool() -> Option<&'static ForkTool> {
-    static TOOL: std::sync::OnceLock<Option<ForkTool>> = std::sync::OnceLock::new();
+/// fork 打开时的写法（agents.md §8.1.1）：`Agent.json` 换成对照实现的 fork 写法，与 T-S0 的 TUI 基线核对。
+pub fn fork_tool() -> Option<&'static ToolText> {
+    static TOOL: std::sync::OnceLock<Option<ToolText>> = std::sync::OnceLock::new();
     TOOL.get_or_init(|| {
         serde_json::from_str(include_lf!("../../../prompts/agents/fork_tool.json")).ok()
+    })
+    .as_ref()
+}
+
+/// 子代理缺省在前台时的写法（agents.md §8.2.4）：`Agent.json` 的描述末尾一条与 `run_in_background` 的说明换成
+/// 「后台要模型点名」的说法，其余相同（测试核对）。
+pub fn foreground_tool() -> Option<&'static ToolText> {
+    static TOOL: std::sync::OnceLock<Option<ToolText>> = std::sync::OnceLock::new();
+    TOOL.get_or_init(|| {
+        serde_json::from_str(include_lf!("../../../prompts/agents/foreground_tool.json")).ok()
     })
     .as_ref()
 }

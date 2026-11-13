@@ -104,9 +104,11 @@ impl Loop<'_> {
                         self.remember_model(selection);
                     }
                 }
-                Ack::Rejected { reason } => self.app.error(i18n::rejected(lang, &reason)),
+                Ack::Rejected { reason, .. } | Ack::OutcomeUnknown { reason } => {
+                    self.app.error(i18n::rejected(lang, &reason))
+                }
                 // 重复的命令 ID：第一次的结果已经处理过。
-                Ack::Duplicate => {}
+                Ack::Duplicate { .. } => {}
             },
             ModelDone::Saved(Ok(_)) => {}
             ModelDone::Saved(Err(reason)) => {

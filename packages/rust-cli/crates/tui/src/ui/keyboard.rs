@@ -2,8 +2,8 @@
 //!
 //! - [`normalize`]：Windows 把 AltGr 报成 Ctrl+Alt，crossterm 照样给出 Ctrl+Alt 加产生的字符：Windows 上它是文字。入口
 //!   去掉这两个修饰键，之后处理按键的地方只看普通修饰键（[`ctrl`]、[`alt`]、[`is_text`]、[`is_plain_text`]）。
-//! - [`Keyboard`]：主界面的入口：松开事件不进界面（Windows 的 alt+小键盘码例外，crossterm 把字符放在 Alt 键的松开事件
-//!   里），再归一。
+//! - [`Keyboard`]：主界面的入口：松开事件不进界面，再归一。Windows 的 alt+小键盘码由 vendor 的 crossterm 报成按下
+//!   （tui-input.md §9.1，修复线 F148）。
 //!
 //! 架构整理 U9：以前按平台的判断 `Typing` 由 `App` 持有、经参数传给列表、询问框与各面板，另有 10 处直接读 `CONTROL`，
 //! 两种读法在不经 paste burst 的入口上不一致。现在只在入口判断一次。
@@ -47,73 +47,59 @@ pub fn is_plain_text(key: &KeyEvent) -> bool {
     is_text(key) && !alt(key)
 }
 
-/// 主界面的按键入口：松开事件的过滤（Windows 上配对按下与松开，认出 alt 码）与 AltGr 的归一。
+/// 按词删除的方向。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WordKill {
+    /// 删光标前的词。
+    Left,
+    /// 删光标后的词。
+    Right,
+}
+
+/// 按词删除的键（tui-input.md §5）：ctrl+w、ctrl / alt 加 ⌫ 删前一个词；alt+d、ctrl / alt 加 delete 删后一个词。所有文字
+/// 输入都经这里判断，键位一致。
+///
+/// 以前 ctrl / alt 加 ⌫、delete 在输入框里只删一个字符（各处的 ⌫ 分支不看修饰键），单行输入没有按词删除。ctrl+h 不算：
+/// 传统终端里它可能就是普通的 ⌫（0x08），当作删词会让 ⌫ 一次删一个词（用户决定 2026-11-07）。
+pub fn word_kill(key: &KeyEvent) -> Option<WordKill> {
+    let (ctrl, alt) = (ctrl(key), alt(key));
+    match key.code {
+        KeyCode::Backspace if ctrl || alt => Some(WordKill::Left),
+        KeyCode::Char('w') if ctrl => Some(WordKill::Left),
+        KeyCode::Delete if ctrl || alt => Some(WordKill::Right),
+        // ctrl+alt+d 不算：输入框里 ctrl+d 先到（删一个字符或退出）。
+        KeyCode::Char('d') if alt && !ctrl => Some(WordKill::Right),
+        _ => None,
+    }
+}
+
+/// 按词移动（alt+← / →、ctrl+← / →）：返回是不是往右。alt+b / alt+f 只在输入框里（单行输入里 alt+字符是文字）。
+pub fn word_move(key: &KeyEvent) -> Option<bool> {
+    match key.code {
+        KeyCode::Left | KeyCode::Right if ctrl(key) || alt(key) => Some(key.code == KeyCode::Right),
+        _ => None,
+    }
+}
+
+/// 主界面的按键入口：丢掉松开事件，AltGr 归一。
+///
+/// 缺陷修复（修复线 F148，tui-input.md §9.1）：以前 crossterm 把 Windows 的 alt 码报成 Alt 键的松开，这里只能推断——记下
+/// 按下了、还没松开的字符键，没有配对的带字符的松开当作 alt 码。输入法吃掉选字那个键（空格、数字、中文标点的键）的按下、
+/// 只把松开放过来（conhost GH#20244），于是用空格选字后多打一个空格。现在 vendor 的 crossterm 按虚拟键码认出 alt 码、报成
+/// 按下，这里松开一律不要（同 libuv），配对与焦点之后的规则一起删掉。
 #[derive(Debug, Clone, Default)]
 pub struct Keyboard {
     os: Os,
-    /// Windows：按下了、还没松开的字符键（按按下的顺序）。
-    held: Vec<char>,
-    /// Windows：启动或焦点变化之后还没有按下过键。这时没有配对的松开是在别处按下的键（别的窗口、启动前的选择屏），
-    /// 不是 alt 码。
-    refocused: bool,
 }
 
 impl Keyboard {
     pub fn new(os: Os) -> Self {
-        Self {
-            os,
-            held: Vec::new(),
-            refocused: true,
-        }
+        Self { os }
     }
 
-    /// 进入界面的按键：按下与重复照常，AltGr 归一（[`normalize`]）；松开事件丢掉，Windows 上没有配对的带字符的松开
-    /// （alt 码）当作这个字符的按下。
-    ///
-    /// 缺陷修复（F65 的 T3）：crossterm 在 Windows 上把 alt+小键盘码产生的字符放在 Alt 键的松开事件里（前面没有这个
-    /// 字符的按下事件），以前一律丢掉松开事件，这些字符打不出来。别的字符键的松开都有按下与之配对，配对的丢掉。
-    pub fn admit(&mut self, key: KeyEvent) -> Option<KeyEvent> {
-        self.release(key).map(|key| normalize(key, self.os))
-    }
-
-    fn release(&mut self, key: KeyEvent) -> Option<KeyEvent> {
-        if !self.os.is_windows() {
-            return (key.kind != KeyEventKind::Release).then_some(key);
-        }
-        let KeyCode::Char(c) = key.code else {
-            if key.kind != KeyEventKind::Release {
-                self.refocused = false;
-                return Some(key);
-            }
-            return None;
-        };
-        if key.kind != KeyEventKind::Release {
-            self.refocused = false;
-            if !self.held.contains(&c) {
-                self.held.push(c);
-            }
-            return Some(key);
-        }
-        // 先找同一个字符（大小写不同也算：shift 先松开时字符变了）；找不到时配对最早按下的（AltGr 先松开时字符变了）。
-        let same = |held: &char| held.to_lowercase().eq(c.to_lowercase());
-        if let Some(at) = self.held.iter().position(same) {
-            self.held.remove(at);
-            return None;
-        }
-        if !self.held.is_empty() {
-            self.held.remove(0);
-            return None;
-        }
-        if self.refocused {
-            return None;
-        }
-        Some(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
-    }
-
-    /// 焦点变化：窗口外松开的键不留在记录里；之后第一次按键之前，没有配对的松开不当作 alt 码。
-    pub fn focus_changed(&mut self) {
-        self.held.clear();
-        self.refocused = true;
+    /// 进入界面的按键：按下与重复照常，AltGr 归一（[`normalize`]）；松开丢掉。
+    pub fn admit(&self, key: KeyEvent) -> Option<KeyEvent> {
+        (key.kind != KeyEventKind::Release).then(|| normalize(key, self.os))
     }
 }
 

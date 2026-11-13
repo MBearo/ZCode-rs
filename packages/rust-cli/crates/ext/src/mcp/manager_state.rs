@@ -16,9 +16,9 @@ use super::{Inner, McpManager, McpStatus, Server, instructions_of, tools_of};
 use crate::mcp::startup::{DEFAULT_PREWAIT_MS, segment};
 
 /// 直接调用连接中服务器的工具时，一次模型响应里等待的上限（10 s）。
-const TOOL_WAIT_CAP_MS: u64 = 10_000;
+pub(super) const TOOL_WAIT_CAP_MS: u64 = 10_000;
 
-fn view_of(servers: &BTreeMap<String, Server>) -> McpView {
+pub(super) fn view_of(servers: &BTreeMap<String, Server>) -> McpView {
     McpView {
         servers: servers
             .values()
@@ -50,7 +50,7 @@ impl Inner {
 
     /// 等到 `done` 为真或到 `deadline_ms`（注入时钟的 Unix 毫秒）；返回是否满足。`done` 自己取锁（不在锁里调用，
     /// 调用方的判断可以再查注册表）。
-    async fn wait_until(&self, deadline_ms: u64, done: impl Fn() -> bool) -> bool {
+    pub(super) async fn wait_until(&self, deadline_ms: u64, done: impl Fn() -> bool) -> bool {
         // 先订阅再检查：检查之后的变化一定会唤醒（同 `wait_ready`）。
         let mut changes = self.changed.subscribe();
         loop {

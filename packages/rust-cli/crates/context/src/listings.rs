@@ -7,7 +7,7 @@
 use rust_cli_kernel_api::mcp_name;
 use std::collections::BTreeSet;
 
-use rust_cli_kernel_api::listing::ListingEntry;
+use rust_cli_kernel_api::listing::{DynamicSkillDir, ListingEntry};
 // 连接中的服务器名最多列几个（30）：只定义在 kernel-api（F58：以前这里与 tools 的 ToolSearch 各写一份）。
 use rust_cli_kernel_api::mcp_state::PENDING_LISTED;
 use rust_cli_kernel_api::message::Message;
@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use crate::render::attachments;
 
 pub(crate) const DEFERRED_TOOLS: &str = "deferred_tools_delta";
+pub(crate) const DYNAMIC_SKILL: &str = "dynamic_skill";
 pub(crate) const AGENTS: &str = "agent_listing_delta";
 pub(crate) const SKILLS: &str = "skill_listing";
 
@@ -345,6 +346,44 @@ pub(crate) fn skills(history: &[Message], current: &[ListingEntry]) -> Option<(S
         "isInitial": !seen,
     });
     Some((render(texts::skills(), &[("lines", &lines(&added))]), data))
+}
+
+/// 嵌套目录里新发现的 skill 目录（ext.md §2.6.1）：每个目录一条，一个目录只宣布一次。已宣布的看会话的全部历史里的
+/// `dynamic_skill`（同 `skill_listing`），按 `skillDir` 认。路径或名字里有控制字符、尖括号的不宣布（同对照实现）。
+pub(crate) fn dynamic_skills(
+    history: &[Message],
+    current: &[DynamicSkillDir],
+) -> Vec<(String, Value)> {
+    let announced: BTreeSet<&str> = attachments(history, DYNAMIC_SKILL)
+        .filter_map(|attachment| attachment.data.get("skillDir")?.as_str())
+        .collect();
+    let plain = |text: &str| !text.chars().any(|c| c.is_control() || c == '<' || c == '>');
+    current
+        .iter()
+        .filter(|dir| !announced.contains(dir.dir.as_str()) && plain(&dir.display))
+        .filter_map(|dir| {
+            let names: Vec<&str> = dir
+                .names
+                .iter()
+                .map(String::as_str)
+                .filter(|name| plain(name))
+                .collect();
+            if names.is_empty() {
+                return None;
+            }
+            let lines: Vec<String> = names.iter().map(|name| format!("- {name}")).collect();
+            let text = render(
+                texts::dynamic_skill(),
+                &[("path", &dir.display), ("lines", &lines.join("\n"))],
+            );
+            let data = json!({
+                "skillDir": dir.dir,
+                "skillNames": names,
+                "displayPath": dir.display,
+            });
+            Some((text, data))
+        })
+        .collect()
 }
 
 #[cfg(test)]

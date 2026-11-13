@@ -242,8 +242,8 @@ impl App {
         asked(asks)
     }
 
-    /// 卡或页有值在淡入：按动画节拍重画（Puffin `usage_moving`）。
-    pub fn usage_moving(&self) -> bool {
+    /// 卡或页有值在淡入：按动画节拍重画（Puffin `usage_moving`）。`now` 是画出的那一帧的时刻（tui.md §4.1）。
+    pub fn usage_moving(&self, now: Instant) -> bool {
         let ticks = u128::from(TICK_MS) * u128::from(fade::TICKS.unsigned_abs());
         matches!(
             self.overlay,
@@ -251,7 +251,7 @@ impl App {
         ) && self
             .usage_plans
             .arrived
-            .is_some_and(|at| at.elapsed().as_millis() < ticks)
+            .is_some_and(|at| now.saturating_duration_since(at).as_millis() < ticks)
     }
 
     /// 卡的行与槽（cards.rs 的 `card_layer` 放在板上；Puffin `usage_card_rows`、`usage_card_slot`）。
@@ -454,11 +454,13 @@ impl App {
                         _ => None,
                     })
                     .collect();
-                // 最后一个计划之后是「This computer」（usage_local.rs，Puffin 没有；它的槽不变，tui-kit.md §4.3）。
-                Some(match pages.iter().copied().find(|i| *i > entry) {
-                    Some(next) => self.usage_open_page(next, range),
-                    None => Some(super::usage_local::open_action()),
-                })
+                // 最后一个计划之后回到第一个（2026-11-12 起；以前到「This computer」，它搬到设置的 Stats 段，tui-panels.md §4.6）。
+                let next = pages
+                    .iter()
+                    .copied()
+                    .find(|i| *i > entry)
+                    .or_else(|| pages.first().copied());
+                Some(next.and_then(|next| self.usage_open_page(next, range)))
             }
             KeyCode::Enter => Some(None),
             _ => None,
@@ -487,15 +489,19 @@ impl App {
             )
         });
         let lines = Layout::lay(&measure(stack(rows), MEASURE_MAX, 0), width.max(1));
-        let mut slot = Vec::new();
+        // 页的键（tui-kit.md §4.0「页的键」）：⇥ 换计划（只有一个计划时不写）、←→ 换范围、esc 回到卡。以前经 kit `pick`
+        // 写在槽里，esc 当作明显的不写。
+        let zh = self.lang == super::i18n::Lang::Zh;
+        let mut pairs = Vec::new();
         if ui.plans.iter().filter(|p| view::detailed(p)).count() > 1 {
-            slot.extend(keys(&[("⇥", "plan")]));
+            pairs.extend(keys(&[("⇥", if zh { "计划" } else { "plan" })]));
         }
-        slot.extend(keys(&[("←→", "range")]));
+        pairs.extend(keys(&[("←→", if zh { "范围" } else { "range" })]));
+        pairs.push(super::page_frame::esc_back(self.lang));
         Some(PageBody {
             lines,
             top,
-            slot: Some(key_hints::spans(&self.ink.theme, &key_hints::pick(&slot))),
+            keys: key_hints::spans(&self.ink.theme, &pairs),
             owns_keys: false,
             fit: false,
         })

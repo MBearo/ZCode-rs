@@ -40,6 +40,7 @@ fn hook_event_round_trips_and_old_payloads_get_defaults() {
                 "anthropic".to_owned(),
                 rust_cli_base::models::GLM_5_3.to_owned(),
             )),
+            root: Some(SessionId::new("sess_root")),
         },
         ..HookEvent::new(
             HookEventName::Stop,
@@ -85,6 +86,28 @@ fn hook_outcome_round_trips_and_old_outcomes_get_defaults() {
         watch_paths: vec!["/w/a".to_owned()],
         custom_instructions: Some("focus".to_owned()),
         retry: true,
+        remember: vec![crate::permission_updates::PermissionUpdate::SetMode {
+            place: crate::permission_updates::UpdatePlace::Session,
+            mode: crate::permission::PermissionMode::AcceptEdits,
+        }],
+        interrupt: true,
+        runs: vec![crate::hook_runs::HookRun {
+            index: 0,
+            origin: crate::hook_runs::HookOrigin::Plugin {
+                name: "policy".to_owned(),
+            },
+            command: "check.sh".to_owned(),
+            status_message: Some("Checking".to_owned()),
+            outcome: crate::hook_runs::HookRunOutcome::Blocked,
+            reason: Some("no".to_owned()),
+            stderr: Some("why".to_owned()),
+            started_at: 1,
+            ended_at: 2,
+        }],
+        elicitation: Some(ElicitationVerdict {
+            action: crate::mcp_ask::ElicitationAction::Accept,
+            content: json!({"name": "dev"}).as_object().cloned(),
+        }),
     };
     let text = serde_json::to_string(&outcome).unwrap();
     assert_eq!(serde_json::from_str::<HookOutcome>(&text).unwrap(), outcome);

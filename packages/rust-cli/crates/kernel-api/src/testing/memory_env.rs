@@ -103,6 +103,15 @@ impl MemoryEnvironment {
         self
     }
 
+    /// 一个二进制文件（图片、PDF 的测试数据）。
+    #[must_use]
+    pub fn with_bytes(self, path: &str, bytes: &[u8]) -> Self {
+        self.files
+            .lock_unpoisoned()
+            .insert(path.to_owned(), bytes.to_vec());
+        self
+    }
+
     /// 一个既不是文件也不是目录的路径（FIFO、socket、设备）：只影响 `stat`（`FileKind::Other`）与 `read_file`
     /// （失败），不让上层成为目录，也不出现在 `list_dir` 里。
     #[must_use]

@@ -137,7 +137,7 @@ fn official_sites_get_their_capabilities() {
         models::KIMI_K3,
     );
     assert!(kimi.requires_mfjs_tool_schema);
-    // OpenAI 协议的同一站点不套 Anthropic 端点的规则（用没有卡片形状的模型：GLM 的对话中间 system 另由形状给，F121）。
+    // OpenAI 协议的同一站点不套 Anthropic 端点的规则。
     let chat = site(
         WireProtocol::OpenAiChatCompletions,
         hosts::ZAI_OPENAI,
@@ -228,8 +228,7 @@ fn glm_5_3_flash_follows_the_node_rules() {
         ("account:zai-offpeak-idle-plan", false),
     ] {
         let config = effective(provider_id);
-        let capabilities =
-            crate::providers::catalog::capabilities(models::GLM_5_3_FLASH_ACCOUNT, &config);
+        let capabilities = crate::providers::catalog::capabilities(&config);
         assert_eq!(
             capabilities.supports_native_web_search, web_search,
             "{provider_id}"
@@ -277,14 +276,77 @@ fn the_capabilities_carry_the_configured_output_limit() {
     );
 }
 
-/// 工作线 F121（model.md §11.1）：GLM 按 opus 的卡片形状，对话中间的 system 是形状的一部分——内置配置给假的站点上 GLM
-/// 也为真；别的能力照配置（这里 WebSearch 照配置是假）；不是 GLM 的模型照配置。
+/// MODEL-OPTIONS 的 MO-1（model-options.md §4.3、待确认 2；model.md §11.1）：GLM 的对话中间的 system 照配置，与别的模型
+/// 相同——内置配置给假的自建网关上为假（降成提醒，同 Node），智谱的端点上照站点规则为真。F121 到 MO-1 之间 GLM 总为真。
 #[test]
-fn glm_always_takes_mid_conversation_system() {
+fn glm_takes_mid_conversation_system_from_the_config() {
     let anthropic = WireProtocol::AnthropicMessages;
-    let glm = site(anthropic, "https://gw.example.com", models::GLM_5_3);
-    assert!(glm.supports_mid_conversation_system);
-    assert!(!glm.supports_native_web_search);
-    let plain = site(anthropic, "https://gw.example.com", models::DEEPSEEK_V4_PRO);
-    assert!(!plain.supports_mid_conversation_system);
+    let gateway = site(anthropic, "https://gw.example.com", models::GLM_5_3);
+    assert!(!gateway.supports_mid_conversation_system);
+    assert!(!gateway.supports_native_web_search);
+    let zai = site(anthropic, hosts::ZAI_ANTHROPIC, models::GLM_5_3);
+    assert!(zai.supports_mid_conversation_system);
+}
+
+/// MODEL-OPTIONS 的 MO-3（model-options.md §12.3）：显式覆盖的档位与两个 option map 与同一地址上的个人 provider 相同（两者都只套
+/// modelRules → modelApiRules → providerSiteRules），补丁同一个求值；`ZCODE_MAX_OUTPUT_TOKENS` 与请求交来的上限都参与取小，
+/// 规则里没有的档位报错（同平台层）。
+#[test]
+fn site_rules_give_the_same_option_maps_as_a_provider() {
+    let anthropic = WireProtocol::AnthropicMessages;
+    for (api_type, protocol, base_url, model) in [
+        (
+            "anthropic-messages",
+            anthropic,
+            "https://gw.example.com",
+            models::GLM_5_3,
+        ),
+        (
+            "anthropic-messages",
+            anthropic,
+            hosts::ZAI_ANTHROPIC,
+            models::GLM_5_1,
+        ),
+        (
+            "anthropic-messages",
+            anthropic,
+            hosts::DEEPSEEK_ANTHROPIC,
+            models::DEEPSEEK_V4_PRO,
+        ),
+        (
+            "openai-chat-completions",
+            WireProtocol::OpenAiChatCompletions,
+            "https://gw.example.com/v1",
+            models::GLM_5_3,
+        ),
+    ] {
+        let resolved = resolve(&builtin(), &personal(api_type, base_url, model), None);
+        let snapshot = snapshot(&resolved, &Default::default());
+        let template = snapshot.find(&sel("personal:site", model)).unwrap();
+        let rules = SiteRules::new(&builtin());
+        assert_eq!(
+            rules.option_maps(protocol, base_url, model),
+            template.options,
+            "{base_url} {model}"
+        );
+    }
+    let rules = SiteRules::new(&builtin()).with_max_output_tokens(Some(4096));
+    let chosen = |reasoning: Option<&str>| rust_cli_kernel_api::model::ModelSelection {
+        reasoning: reasoning.map(str::to_owned),
+        ..sel("anthropic", models::GLM_5_3)
+    };
+    let patches =
+        |selection, limit| rules.patches(anthropic, "https://gw.example.com", (&selection, limit));
+    assert_eq!(
+        patches(chosen(Some("low")), None).unwrap(),
+        vec![
+            json!({"thinking": {"type": "enabled"}, "output_config": {"effort": "low"}}),
+            json!({"max_tokens": 4096})
+        ]
+    );
+    assert_eq!(
+        patches(chosen(None), Some(2000)).unwrap()[1],
+        json!({"max_tokens": 2000})
+    );
+    assert!(patches(chosen(Some("disabled")), None).is_err());
 }

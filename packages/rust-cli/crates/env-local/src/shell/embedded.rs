@@ -7,6 +7,7 @@
 
 use std::path::PathBuf;
 
+use rust_cli_base::shell::quote;
 // Windows 路径的 Git Bash 写法：F57 起只在 kernel-api 一处（以前这里有一份 `git_bash_path`）。
 use rust_cli_kernel_api::env_path::git_bash_spelling;
 
@@ -54,20 +55,6 @@ const GREP_FALLBACK: [&str; 12] = [
 
 /// find 的缺省参数。
 const FIND_DEFAULTS: [&str; 4] = ["-S", "dfs", "-regextype", "findutils-default"];
-
-/// shell 引用：空串写成 `''`；只含 `[A-Za-z0-9_./:=@+,-]` 的原样；其余用单引号，`'` 写成 `'"'"'`。
-pub(crate) fn quote(text: &str) -> String {
-    if text.is_empty() {
-        return "''".to_owned();
-    }
-    let plain = text
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b"_./:=@+,-".contains(&b));
-    if plain {
-        return text.to_owned();
-    }
-    format!("'{}'", text.replace('\'', r#"'"'"'"#))
-}
 
 /// 一个函数的原文（名字、argv0、缺省参数、回退）。
 fn function(

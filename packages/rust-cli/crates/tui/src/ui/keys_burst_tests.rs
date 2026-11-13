@@ -217,9 +217,10 @@ fn altgr_characters_are_typed_and_join_bursts() {
     assert!(unix.notice.is_some());
 }
 
-/// T3：alt+小键盘码的字符只在 Alt 的松开事件里（没有配对的按下）：进输入框；配对的松开不重复。
+/// T3（修复线 F148，tui-input.md §9.1）：alt+小键盘码由 vendor 的 crossterm 报成按下，进输入框；松开都不进。输入法用空格
+/// 选字后放过来的空格的松开不打出空格（修复前打出 `你 `）。
 #[test]
-fn alt_codes_are_typed_and_paired_releases_are_not() {
+fn alt_codes_are_typed_and_releases_are_not() {
     let mut app = app(WINDOWS);
     let t0 = Instant::now();
     let up =
@@ -227,9 +228,13 @@ fn alt_codes_are_typed_and_paired_releases_are_not() {
     app.on_terminal_key(press(KeyCode::Char('x')), t0);
     app.on_terminal_key(up('x'), t0 + ms(30));
     settle(&mut app);
-    app.on_terminal_key(up('é'), t0 + ms(100));
+    app.on_terminal_key(press(KeyCode::Char('é')), t0 + ms(100));
     settle(&mut app);
-    assert_eq!(app.composer.area.text(), "xé");
+    app.on_terminal_key(press(KeyCode::Char('你')), t0 + ms(200));
+    app.on_terminal_key(up('你'), t0 + ms(201));
+    app.on_terminal_key(up(' '), t0 + ms(260));
+    settle(&mut app);
+    assert_eq!(app.composer.area.text(), "xé你");
 }
 
 /// 其他平台不变：没有 burst，enter 立即发送；Ctrl+Alt 加字符不是文字；松开事件丢掉。
@@ -264,33 +269,32 @@ fn ctrl_alt_characters_are_text_in_every_panel_on_windows() {
         KeyCode::Char('c'),
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     );
-    // 本机统计的页（`/usage all`，usage_local.rs）：ctrl+c 关上它（以前用的独立页面 `Overlay::Page` 已删）。
+    // 设置页（2026-11-12 起本机统计在它的 Stats 段；以前是 `/usage all` 的页）：ctrl+c 关上它，字是搜索。
     let open = |app: &mut App| {
-        app.open_usage(
-            rust_cli_kernel_api::metering::SessionMetering::default(),
-            Err("none".into()),
-        );
+        let _ = app.slash("/stats");
     };
+    let search = |app: &App| app.settings.as_ref().map(|ui| ui.search.text.clone());
     let mut app = app(WINDOWS);
     open(&mut app);
     app.on_key(altgr, Instant::now());
-    assert!(
-        matches!(app.overlay, Some(Overlay::Usage(_))),
+    assert_eq!(
+        search(&app).as_deref(),
+        Some("c"),
         "AltGr+c is a character, not ctrl+c"
     );
     // 经 paste burst 的入口结果相同。
     app.on_terminal_key(altgr, Instant::now());
     settle(&mut app);
-    assert!(matches!(app.overlay, Some(Overlay::Usage(_))));
-    // 真的 ctrl+c 照旧关闭。
-    app.on_key(
-        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
-        Instant::now(),
-    );
-    assert!(app.overlay.is_none());
+    assert_eq!(search(&app).as_deref(), Some("cc"));
+    // 真的 ctrl+c 照旧：先清掉搜索，再关上。
+    let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    app.on_key(ctrl_c, Instant::now());
+    assert_eq!(search(&app).as_deref(), Some(""));
+    app.on_key(ctrl_c, Instant::now());
+    assert!(app.settings.is_none());
     // 其他平台：Ctrl+Alt+c 仍是 ctrl 组合，照旧关闭。
     let mut unix = self::app(Os::Unix);
     open(&mut unix);
     unix.on_key(altgr, Instant::now());
-    assert!(unix.overlay.is_none());
+    assert!(unix.settings.is_none());
 }

@@ -1,8 +1,9 @@
 #!/usr/bin/env node
-// 内嵌搜索工具的第三方许可证声明（docs/specs/rust-cli/embedded-search.md §9）：
+// 内嵌搜索工具与 TUI 的公式、mermaid 排版的第三方许可证声明（docs/specs/rust-cli/embedded-search.md §9）：
 //   node scripts/rust-cli/vendor/notice.mjs [--check]
 // 生成 packages/rust-cli/vendor/THIRD-PARTY-NOTICES.txt（随平台包分发；--check 只比较）。内容：
-//   1. vendor/sources.json 里每个组件的许可证文件（rg 的命令行、bfs、Oniguruma、ugrep、PCRE2、brotli）；
+//   1. vendor/sources.json 里每个组件的许可证文件（rg 的命令行、bfs、Oniguruma、ugrep、PCRE2、brotli、TUI 的 mermaid
+//      与 texmath）；
 //   2. 复制进源码树的上游文件（`vendor/copied/<id>/copied.json`，工作线 F124）：上游的许可证与 NOTICE 原文，
 //      以及复制进来的文件；
 //   3. 三个 vendor crate 经 crates.io 引入的包（`cargo metadata` 的依赖图）：-sys crate 自带的 C 库许可证（zlib、bzip2、
@@ -22,7 +23,8 @@ const output = join(vendor, "THIRD-PARTY-NOTICES.txt");
 const COPIED_DIR = "copied";
 const COPIED_MANIFEST = "copied.json";
 
-/** 三个 vendor crate（它们的依赖都是内嵌工具带进来的）。 */
+/** 三个 vendor crate（它们的依赖都是内嵌工具带进来的）。TUI 的 `rust-cli-vendor-mermaid` / `rust-cli-vendor-texmath`
+ *  只依赖工作区本来就直接用的 unicode-width / unicode-segmentation，不从这里列。 */
 const ROOTS = ["rust-cli-vendor-rg", "rust-cli-vendor-bfs", "rust-cli-vendor-ugrep"];
 
 /** -sys crate 自带的 C 库与它们的许可证文件（相对 crate 目录）。zstd 是 BSD-3 / GPLv2 双许可，取 BSD-3。 */
@@ -58,7 +60,7 @@ export async function readCopied(vendorDir) {
 
 export async function render({ sources, metadata, copied = [], read, list }) {
   const parts = [
-    "Third-party software embedded in zcode (rg, bfs, ugrep), and source files copied from other projects.",
+    "Third-party software embedded in zcode (rg, bfs, ugrep, and the TUI's Mermaid and TeX renderers), and source files copied from other projects.",
     "zcode 内嵌的第三方软件（docs/specs/rust-cli/embedded-search.md §9）。由 scripts/rust-cli/vendor/notice.mjs 生成。",
     "",
   ];

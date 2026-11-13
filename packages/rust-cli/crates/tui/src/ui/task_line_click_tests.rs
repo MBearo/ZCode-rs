@@ -40,9 +40,9 @@ fn cells(text: &str, col: usize, width: usize) -> String {
 }
 
 /// 一行与它可点的地方，每一处写成（那一处的字，目标）。
-fn laid(app: &App, width: usize, name: Option<Title>) -> (String, Vec<(String, Target)>) {
+fn laid(app: &App, width: usize) -> (String, Vec<(String, Target)>) {
     let row = app
-        .title_row(width, Instant::now(), name, true)
+        .title_row(width, Instant::now(), true)
         .expect("a title row");
     let plain = row.line.plain();
     let spots = row
@@ -62,7 +62,7 @@ fn spot(text: &str, target: Target) -> (String, Target) {
 fn every_part_opens_its_own_kind() {
     let mut app = agents_and_a_shell(Lang::En);
     todos(&mut app, 1, 3);
-    let (plain, spots) = laid(&app, 120, None);
+    let (plain, spots) = laid(&app, 120);
     assert_eq!(
         plain,
         " ○ 2 subagents running · 1 shell running · 1 of 3 todos done   ↓/^T all tasks"
@@ -87,7 +87,7 @@ fn inked_parts_are_subagents_and_wide_text_counts_by_cells() {
     waiting.waiting = true;
     set(&mut app, vec![waiting]);
     app.snapshots.background = vec![shell("x", "npm run dev")];
-    let (_, spots) = laid(&app, 120, None);
+    let (_, spots) = laid(&app, 120);
     assert_eq!(
         spots,
         vec![
@@ -103,7 +103,7 @@ fn inked_parts_are_subagents_and_wide_text_counts_by_cells() {
 #[test]
 fn short_and_clipped_parts_keep_their_kind() {
     let app = agents_and_a_shell(Lang::En);
-    let (plain, spots) = laid(&app, 38, None);
+    let (plain, spots) = laid(&app, 38);
     assert_eq!(plain, " ○ 2 subagents · 1 shell   ^T");
     assert_eq!(
         spots,
@@ -114,7 +114,7 @@ fn short_and_clipped_parts_keep_their_kind() {
             spot("^T", CARD),
         ]
     );
-    let (plain, spots) = laid(&app, 20, None);
+    let (plain, spots) = laid(&app, 20);
     assert!(plain.ends_with("…   ^T"), "{plain}");
     assert_eq!(spots.len(), 3, "{spots:?}");
     assert_eq!(spots[0], spot("○", CARD));
@@ -123,29 +123,12 @@ fn short_and_clipped_parts_keep_their_kind() {
     assert_eq!(spots[2], spot("^T", CARD));
 }
 
-/// 右边的名字不能点；子代理的描述把计数挤走时只剩记号与 `^T`。
-#[test]
-fn the_name_is_not_a_spot() {
-    let app = agents_and_a_shell(Lang::En);
-    let fg3 = app.ink.theme.fg3;
-    let title = |stays| Title {
-        text: "Fix the footer spacing".to_owned(),
-        style: fg3,
-        stays,
-    };
-    let (plain, spots) = laid(&app, 100, Some(title(false)));
-    assert!(plain.ends_with("Fix the footer spacing"), "{plain}");
-    assert_eq!(spots.last(), Some(&spot("↓/^T all tasks", CARD)));
-    let (_, spots) = laid(&app, 30, Some(title(true)));
-    assert_eq!(spots, vec![spot("○", CARD), spot("^T", CARD)]);
-}
-
 /// ^T 不起作用时（草稿不空）`^T` 是 quiet 墨，这一行没有可点的地方。
 #[test]
 fn nothing_is_clickable_while_the_key_does_not_work() {
     let mut app = agents_and_a_shell(Lang::En);
     app.composer.area.set_text("draft");
-    let row = app.title_row(80, Instant::now(), None, true).unwrap();
+    let row = app.title_row(80, Instant::now(), true).unwrap();
     assert!(row.line.plain().contains("↓/^T all tasks"));
     assert!(row.clicks.is_empty(), "{:?}", row.clicks);
 }

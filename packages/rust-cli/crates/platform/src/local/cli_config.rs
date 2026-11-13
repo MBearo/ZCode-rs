@@ -69,7 +69,15 @@ impl ConfigFile {
 
 /// 读用户级配置（每次都以磁盘为准，不缓存）。
 pub async fn read_cli_config(paths: &StoragePaths) -> ConfigFile {
-    let file = paths.cli_config();
+    read_config_file(&paths.cli_config()).await
+}
+
+/// 读用户级的 MCP 声明回落 `~/.agents/mcp.json`（docs/specs/rust-cli/ext.md §3.1；每次都以磁盘为准）。
+pub async fn read_user_agents_mcp(paths: &StoragePaths) -> ConfigFile {
+    read_config_file(&paths.user_agents_mcp()).await
+}
+
+async fn read_config_file(file: &StoragePath) -> ConfigFile {
     match rust_cli_fs::read_optional(file.as_path()).await {
         Ok(Some(bytes)) => ConfigFile::parse(&bytes),
         Ok(None) => ConfigFile::Missing,
@@ -90,7 +98,14 @@ async fn update_cli_config(
     paths: &StoragePaths,
     edit: impl FnOnce(Option<&[u8]>, &str) -> Result<String, ConfigWriteError>,
 ) -> Result<StoragePath, ConfigWriteError> {
-    let file = paths.cli_config();
+    update_user_file(paths.cli_config(), edit).await
+}
+
+/// 同 [`update_cli_config`]，文件由调用方给（用户级的 `~/.agents/mcp.json` 也经这里）。
+async fn update_user_file(
+    file: StoragePath,
+    edit: impl FnOnce(Option<&[u8]>, &str) -> Result<String, ConfigWriteError>,
+) -> Result<StoragePath, ConfigWriteError> {
     let path = file.as_path();
     let shown = path.display().to_string();
     let written = rust_cli_fs::with_file_lock(path, &LockOptions::default(), async || {
@@ -109,6 +124,40 @@ async fn update_cli_config(
         Ok(Ok(())) => Ok(file),
         Ok(Err(error)) => Err(error),
         // 拿不到锁（超时）或建不了目录：同写失败。
+        Err(_) => Err(ConfigWriteError::Write(shown)),
+    }
+}
+
+/// 改一份 Node 配置文件的顶层对象（插件段，docs/specs/rust-cli/plugin-store.md §4、§10）：用户级配置（`paths.cli_config()`）
+/// 或项目配置 `<工作区>/.zcode/config.json`。持 `config.json.lock/`（Node 的 `withFileLock(config.json)` 同一把；插件写的调用方
+/// 已持插件存储锁，锁序见 plugin-store.md §4）读改写；文件不在时从空对象开始。`edit` 返回改没改，没改时不写（Node
+/// `removePluginFromFileConfig` 等相同）。读不出、不是对象时报错、不写。写法同用户级配置：原子写，0600，两格缩进加换行。
+pub async fn update_config_object(
+    path: &std::path::Path,
+    edit: impl FnOnce(&mut Map<String, Value>) -> bool,
+) -> Result<(), ConfigWriteError> {
+    let shown = path.display().to_string();
+    let written = rust_cli_fs::with_file_lock(path, &LockOptions::default(), async || {
+        let Ok(bytes) = rust_cli_fs::read_optional(path).await else {
+            return Ok(Err(ConfigWriteError::Read(shown.clone())));
+        };
+        let mut object = match bytes.as_deref().map(serde_json::from_slice::<Value>) {
+            None => Map::new(),
+            Some(Ok(Value::Object(object))) => object,
+            Some(Ok(_)) => return Ok(Err(ConfigWriteError::NotObject(shown.clone()))),
+            Some(Err(_)) => return Ok(Err(ConfigWriteError::Parse(shown.clone()))),
+        };
+        if !edit(&mut object) {
+            return Ok(Ok(()));
+        }
+        let mut text = node_pretty(&Value::Object(object));
+        text.push('\n');
+        let written = rust_cli_fs::atomic_write(path, text.as_bytes(), PRIVATE_WRITE).await;
+        Ok::<_, io::Error>(written.map_err(|_| ConfigWriteError::Write(shown.clone())))
+    })
+    .await;
+    match written {
+        Ok(result) => result,
         Err(_) => Err(ConfigWriteError::Write(shown)),
     }
 }
@@ -164,12 +213,56 @@ fn patch_ui(object: &mut Map<String, Value>, key: &str, value: &str) {
     }
 }
 
+/// Node 配置文件里服务器表的键、`.agents/mcp.json` 里服务器表的键。
+const CONFIG_MCP_TABLE: [&str; 2] = ["mcp", "servers"];
+const AGENTS_MCP_TABLE: [&str; 1] = ["mcpServers"];
+
+/// 一个文件里 MCP 服务器表的位置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpTable {
+    /// Node 配置文件（用户级配置、项目配置）的 `mcp.servers`。
+    Config,
+    /// `.agents/mcp.json`（工作区根的、home 下的回落文件）的 `mcpServers`。
+    Agents,
+}
+
+impl McpTable {
+    /// 从文件的顶层对象到表的键。
+    pub fn path(self) -> &'static [&'static str] {
+        match self {
+            Self::Config => &CONFIG_MCP_TABLE,
+            Self::Agents => &AGENTS_MCP_TABLE,
+        }
+    }
+
+    /// 文件里的表（还没校验是不是对象）。
+    pub fn of(self, object: &Map<String, Value>) -> Option<&Value> {
+        let (first, rest) = self.path().split_first()?;
+        rest.iter()
+            .try_fold(object.get(*first)?, |value, key| value.get(*key))
+    }
+
+    /// 警告里的写法（`mcp.servers`、`mcpServers`）。
+    pub fn name(self) -> String {
+        self.path().join(".")
+    }
+
+    /// 用户级的这种文件：用户级配置、`~/.agents/mcp.json`。
+    fn user_file(self, paths: &StoragePaths) -> StoragePath {
+        match self {
+            Self::Config => paths.cli_config(),
+            Self::Agents => paths.user_agents_mcp(),
+        }
+    }
+}
+
 /// `/mcp enable/disable` 的写法（docs/specs/rust-cli/tui-manage.md §6.1，Node 的 `enabled` 字段）：
-/// `mcp.servers.<名字>.enabled` 设为开关（已有的键原位，没有时加在末尾），去掉旧字段 `enable`；返回新的
+/// 文件的服务器表 `table` 里 `<名字>.enabled` 设为开关（已有的键原位，没有时加在末尾），去掉旧字段 `enable`；返回新的
 /// 文件文字（两格缩进加换行）。`bytes` 为 None 表示文件不存在。`shown` 是错误里显示的路径。
 pub fn mcp_enabled_text(
     bytes: Option<&[u8]>,
     shown: &str,
+    table: McpTable,
     name: &str,
     enabled: bool,
 ) -> Result<String, ConfigWriteError> {
@@ -180,9 +273,10 @@ pub fn mcp_enabled_text(
         Some(Ok(_)) => return Err(ConfigWriteError::NotObject(shown.to_owned())),
         Some(Err(_)) => return Err(ConfigWriteError::Parse(shown.to_owned())),
     };
-    let server = object
-        .get_mut("mcp")
-        .and_then(|mcp| mcp.get_mut("servers"))
+    let (first, rest) = table.path().split_first().ok_or_else(missing)?;
+    let server = rest
+        .iter()
+        .fold(object.get_mut(*first), |value, key| value?.get_mut(*key))
         .and_then(|servers| servers.get_mut(name))
         .and_then(Value::as_object_mut)
         .ok_or_else(missing)?;
@@ -193,15 +287,16 @@ pub fn mcp_enabled_text(
     Ok(text)
 }
 
-/// 用户级配置里的 `/mcp enable/disable`（tui-manage.md §6.1）：经 [`update_cli_config`] 读改写，原子写，0600。
-/// 返回写入的文件。
+/// 用户级文件里的 `/mcp enable/disable`（tui-manage.md §6.1）：`table` 定是哪个文件（用户级配置、`~/.agents/mcp.json`），
+/// 经与用户级配置同一个持锁写者读改写，原子写，0600。返回写入的文件。
 pub async fn write_mcp_enabled(
     paths: &StoragePaths,
+    table: McpTable,
     name: &str,
     enabled: bool,
 ) -> Result<StoragePath, ConfigWriteError> {
-    update_cli_config(paths, |bytes, shown| {
-        mcp_enabled_text(bytes, shown, name, enabled)
+    update_user_file(table.user_file(paths), |bytes, shown| {
+        mcp_enabled_text(bytes, shown, table, name, enabled)
     })
     .await
 }
@@ -254,13 +349,8 @@ pub async fn write_compact_at(
     update_cli_config(paths, |bytes, shown| compact_at_text(bytes, shown, at)).await
 }
 
-/// `JSON.stringify(value, null, 2)`：先按 JS 规则得到紧凑文本（键序、数字写法），再缩进。
-pub(crate) fn node_pretty(value: &Value) -> String {
-    let compact = rust_cli_base::js::json::stringify(value);
-    serde_json::from_str::<Value>(&compact)
-        .and_then(|value| serde_json::to_string_pretty(&value))
-        .unwrap_or(compact)
-}
+/// `JSON.stringify(value, null, 2)`（定义在 base 的 `js::json::pretty`）。
+pub(crate) use rust_cli_base::js::json::pretty as node_pretty;
 
 #[cfg(test)]
 #[path = "cli_config_tests.rs"]

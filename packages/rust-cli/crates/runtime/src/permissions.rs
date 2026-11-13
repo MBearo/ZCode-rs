@@ -7,21 +7,25 @@
 use std::sync::Arc;
 
 use rust_cli_kernel_api::env::WorkspaceRef;
+use rust_cli_kernel_api::ids::{CommandId, SessionId};
 use rust_cli_kernel_api::permission::{
     PermissionRule, PermissionRules, PermissionRulesChange, PermissionRulesQuery, ProjectRules,
     RuleChange, RuleSource, SourcedRule,
 };
-use rust_cli_kernel_api::session_api::KernelError;
+use rust_cli_kernel_api::permission_updates::{PermissionUpdate, UpdatePlace};
+use rust_cli_kernel_api::session_api::{Ack, Command, CommandEnvelope, KernelError, SessionHandle};
 use rust_cli_kernel_api::store::{LocalSettings, ProjectRulesChange};
-use rust_cli_policy::{LocalRulesSource, PolicyGate};
+use rust_cli_policy::{LocalRulesSource, PolicyGate, SessionRulesSource};
 
 use rust_cli_kernel_api::permission::syntax::{format_rule, parse_rule};
 
-/// 列表：快照里的配置文件规则、db 现读的 LocalSettings、命令行规则与会话规则（只在内存里，进程里共用）。
+/// 列表：快照里的配置文件规则、db 现读的 LocalSettings、命令行规则（只在内存里，进程里共用），最后是会话层（会话 actor 的，
+/// 调用方从会话的视图取来，permission-updates.md §3）。
 pub(crate) async fn listing(
     gate: &PolicyGate,
     settings: &dyn LocalSettings,
     query: &PermissionRulesQuery,
+    session_rules: &[SourcedRule],
 ) -> Result<Vec<SourcedRule>, KernelError> {
     let snapshot = gate.rules();
     // 审查 K7：以前这里另有“存储不支持时用快照里启动时读到的”一支；本机设置的方法改成必需之后没有不支持的存储。
@@ -36,7 +40,8 @@ pub(crate) async fn listing(
     };
     let mut rules = from(&[RuleSource::UserSettings, RuleSource::ProjectSettings]);
     rules.extend(local);
-    rules.extend(from(&[RuleSource::CliArg, RuleSource::Session]));
+    rules.extend(from(&[RuleSource::CliArg]));
+    rules.extend(session_rules.iter().cloned());
     Ok(rules)
 }
 
@@ -60,6 +65,17 @@ impl LocalRulesSource for StoredRules {
     }
 }
 
+/// 云端的会话规则在共享库里（deployment.md §9）：判决前经它现读（runtime 只对共享库存储启用）。
+#[async_trait::async_trait]
+impl SessionRulesSource for StoredRules {
+    async fn read_session(&self, session: &SessionId) -> Result<Option<ProjectRules>, String> {
+        self.0
+            .session_rules(session)
+            .await
+            .map_err(|error| error.to_string())
+    }
+}
+
 async fn change_local(
     gate: &PolicyGate,
     settings: &dyn LocalSettings,
@@ -73,12 +89,13 @@ async fn change_local(
     Ok(())
 }
 
-/// 一次修改，返回修改后的列表。
+/// 一次修改（调用方随后重新列出）。删会话层的一条交给打开着的会话 `session` 与这次命令的 id（会话 actor 是会话层的 owner）。
 pub(crate) async fn change(
     gate: &PolicyGate,
     settings: &dyn LocalSettings,
+    session: Option<(&dyn SessionHandle, CommandId)>,
     request: PermissionRulesChange,
-) -> Result<Vec<SourcedRule>, KernelError> {
+) -> Result<(), KernelError> {
     match &request.change {
         RuleChange::Add { behavior, rules } => {
             let add: Vec<PermissionRule> = rules
@@ -103,8 +120,27 @@ pub(crate) async fn change(
                 };
                 change_local(gate, settings, &request, change).await?;
             }
-            // 命令行与会话规则只在内存里去掉（cliArg、session 两种来源）。
-            RuleSource::CliArg | RuleSource::Session => {
+            // 会话层：一组权限更新交给会话 actor（permission-updates.md §3）。
+            RuleSource::Session => {
+                let Some((session, id)) = session else {
+                    return Err(KernelError::Failed {
+                        message: "no open session holds this rule".to_owned(),
+                    });
+                };
+                let command = Command::UpdatePermissions {
+                    updates: vec![PermissionUpdate::RemoveRules {
+                        place: UpdatePlace::Session,
+                        behavior: rule.behavior,
+                        rules: vec![rule.rule.clone()],
+                    }],
+                };
+                let envelope = CommandEnvelope { id, command };
+                if let Ack::Rejected { reason, .. } = session.send(envelope).await {
+                    return Err(KernelError::Failed { message: reason });
+                }
+            }
+            // 命令行规则只在内存里去掉。
+            RuleSource::CliArg => {
                 let snapshot = gate.rules();
                 let rules = snapshot
                     .rules
@@ -128,11 +164,7 @@ pub(crate) async fn change(
             }
         },
     }
-    let query = PermissionRulesQuery {
-        workspace: request.workspace,
-        session: request.session,
-    };
-    listing(gate, settings, &query).await
+    Ok(())
 }
 
 #[cfg(test)]

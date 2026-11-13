@@ -1,4 +1,5 @@
-//! 标题行（docs/specs/rust-cli/tui-tasks.md §2）：输入框正上方一行，左边是计数与 `↓/^T all tasks`，右边是会话名。以前这里是后台
+//! 标题行（docs/specs/rust-cli/tui-tasks.md §2）：输入框正上方一行，是计数与 `↓/^T all tasks`。会话名 2026-11-12 起在状态栏
+//! 第 2 行的右边（`status_place.rs`，tui-display.md §2.6）。以前这里是后台
 //! 子代理的坞与待办的坞（各自几行），状态栏另有命令的 pill（用户决定 2026-10-31，合成一行）。数只从内核的快照
 //! （`App.agents`、`App.background`）、视图的清单与坞记下的「结束了、结果还没到」算，任务卡的种类一行用同一份
 //! （[`TaskCounts`]），所以一行与卡永远一致。
@@ -24,24 +25,6 @@ use super::task_card::TaskKind;
 
 /// 呼吸按这个长度数 tick（kit `playhead::TICK_MS`，同重试行与以前的坞）。
 const TICK_MS: u64 = 33;
-
-/// 标题行左右两边至少隔这么多列（tui-tasks.md §2.3）。
-const NAME_GAP: usize = 3;
-/// 名字至少要这么多列，不然不写。
-const NAME_MIN: usize = 10;
-/// 计数只为名字短于这么多列的部分缩短；再长的名字先截自己（tui-tasks.md §2.2「窄的时候」）。
-const NAME_WANTS: usize = 16;
-/// 子代理的描述剩下不足这么多列时计数走开。
-const LABEL_MIN: usize = 12;
-
-/// 标题行右边写的字（`input_box::title`）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Title {
-    pub text: String,
-    pub style: Style,
-    /// 不走开（子代理的描述）：放不下时计数先走。
-    pub stays: bool,
-}
 
 /// 一行与种类一行共用的数（tui-tasks.md §2.1）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -271,10 +254,6 @@ fn parts(theme: &Theme, counts: &TaskCounts, lang: Lang) -> Vec<Part> {
     out
 }
 
-fn width_of(spans: &[Span]) -> usize {
-    spans.iter().map(|s| string_width(&s.text)).sum()
-}
-
 fn tagged_width(spans: &[Tagged]) -> usize {
     spans.iter().map(|(s, _)| string_width(&s.text)).sum()
 }
@@ -399,29 +378,12 @@ impl App {
 
     /// 标题行（宽 `width`，`now` 是这一帧的动画时钟，tui-tasks.md §2.2、§2.3）：左边任务的计数（`tasks` 为假时不写，开着页），
     /// 右边 `name`；两边都没有字时没有。左边可点的地方按画出来的样子记下（§2.2「点击」），^T 不起作用时没有。
-    pub fn title_row(
-        &self,
-        width: usize,
-        now: Instant,
-        name: Option<Title>,
-        tasks: bool,
-    ) -> Option<TitleRow> {
+    pub fn title_row(&self, width: usize, now: Instant, tasks: bool) -> Option<TitleRow> {
         let end = edge(width);
         let counts = self.task_counts();
-        let (mut row, clicks) = match counts.mark().filter(|_| tasks) {
-            Some(mark) => self.summary(mark, &counts, end, name.as_ref(), now),
-            None => (Vec::new(), Vec::new()),
-        };
-        if let Some(name) = name {
-            let room = end.saturating_sub(width_of(&row) + NAME_GAP);
-            if room >= NAME_MIN || (name.stays && room > 0) {
-                let shown = super::lines::truncate(&name.text, room);
-                let pad = end.saturating_sub(width_of(&row) + string_width(&shown));
-                row.push(Span::plain(" ".repeat(pad)));
-                row.push(Span::new(shown, name.style));
-            }
-        }
-        (!row.is_empty()).then(|| TitleRow {
+        let mark = counts.mark().filter(|_| tasks)?;
+        let (row, clicks) = self.summary(mark, &counts, end, now);
+        Some(TitleRow {
             line: StyledLine::new(row),
             clicks,
         })
@@ -433,7 +395,6 @@ impl App {
         mark: LineMark,
         counts: &TaskCounts,
         end: usize,
-        name: Option<&Title>,
         now: Instant,
     ) -> (Vec<Span>, Vec<(usize, usize, Target)>) {
         let theme = &self.ink.theme;
@@ -501,11 +462,11 @@ impl App {
             spans.extend(tail(bare));
             spans
         };
-        // 给右边留 `wants` 列：放不下时从右往左一个一个换成短写，再去掉 `↓/` 与 ` all tasks`。
-        let fit = |wants: usize| {
+        // 放不下时从右往左一个一个换成短写，再去掉 `↓/` 与 ` all tasks`。
+        let fit = || {
             let mut short = vec![false; parts.len()];
             let mut bare = false;
-            while tagged_width(&compose(&short, bare)) + wants > end {
+            while tagged_width(&compose(&short, bare)) > end {
                 if let Some(i) = (0..parts.len()).rev().find(|i| !short[*i]) {
                     short[i] = true;
                 } else if !bare {
@@ -516,20 +477,9 @@ impl App {
             }
             (short, bare)
         };
-        let wants = name.map_or(0, |n| NAME_GAP + string_width(&n.text).min(NAME_WANTS));
-        let (mut short, mut bare) = fit(wants);
-        let stays = name.is_some_and(|n| n.stays);
-        let room = |line: &[Tagged]| end.saturating_sub(tagged_width(line) + NAME_GAP);
-        // 名字反正放不下、也不是非留不可时不必为它缩短。
-        if !stays && room(&compose(&short, bare)) < NAME_MIN {
-            (short, bare) = fit(0);
-        }
+        let (short, bare) = fit();
         let mut line = compose(&short, bare);
-        if stays && room(&line) < LABEL_MIN {
-            // 子代理的描述不走开，计数先走（§2.3）。
-            line = lead();
-            line.extend(tail(true));
-        } else if tagged_width(&line) > end {
+        if tagged_width(&line) > end {
             // 怎么短都放不下：计数从后面截，`^T` 不去。
             line = clip(tally(&short), end.saturating_sub(tagged_width(&tail(true))));
             line.extend(tail(true));

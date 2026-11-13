@@ -2,7 +2,7 @@
 //! 移植自 packages/tui/tui/src/zcode/tui/markdown/BlockParser.scala（feat/tui a2bf878b34）。
 //!
 //! 语法是 GFM 子集：ATX 与 setext 标题、段落、围栏与缩进代码、引用、无序 / 有序列表（紧凑 / 松散、任务项）、
-//! 表格、分隔线。行内内容在建块时由 `inline_parser` 解析，所以最终化的块不会再解析。
+//! 表格、分隔线，外加独立的公式（行首的 `$$` / `\[`，docs/specs/rust-cli/tui-kit.md §3.5）。行内内容在建块时由 `inline_parser` 解析，所以最终化的块不会再解析。
 //!
 //! [`parse_spans`] 报告每个顶层块的行范围；增量的 `Document` 靠它最终化除末块以外的一切、只重解析开放的尾段。
 //!
@@ -11,6 +11,7 @@
 use super::ast::{Align, Block, Inline, ListItem};
 use super::inline_parser;
 use super::inline_parser::java_char::{digit_value, is_digit, trim, trim_end_space};
+use super::render::HIDDEN;
 
 /// 一个顶层块，以及输入里紧跟它的行号（不含）——下一块从这里开始。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,15 +80,21 @@ pub(crate) fn parse_spans(lines: &[&str]) -> Vec<BlockSpan> {
     out
 }
 
+/// 缩进到这么多列的行是缩进代码（CommonMark）：不再开始别的块。
+const CODE_INDENT: usize = 4;
+
 /* ---- 从第 i 行开始的一个块；返回（块，下一行） ---- */
 
 fn parse_one(lines: &[&str], i: usize) -> (Block, usize) {
     let line = lines[i];
-    if indent_width(line) >= 4 {
+    if indent_width(line) >= CODE_INDENT {
         return parse_indented_code(lines, i);
     }
     if let Some((ch, len, info)) = fence_info(line) {
         return parse_fenced(lines, i, ch, len, info);
+    }
+    if let Some(math) = parse_math(lines, i) {
+        return math;
     }
     if is_atx_heading(line) {
         (parse_atx(line), i + 1)
@@ -181,7 +188,7 @@ fn is_thematic_break(line: &str) -> bool {
 /* ---- setext 下划线 ---- */
 
 fn setext_level(line: &str) -> u8 {
-    if indent_width(line) >= 4 {
+    if indent_width(line) >= CODE_INDENT {
         return 0;
     }
     let s = trim_end_space(&line[indent_chars(line)..]);
@@ -222,10 +229,12 @@ fn parse_fenced(lines: &[&str], i: usize, ch: u8, len: usize, info: &str) -> (Bl
     let open_indent = indent_width(lines[i]);
     let mut j = i + 1;
     let mut body: Vec<&str> = Vec::new();
+    let mut closed = false;
     while j < lines.len() {
         let l = lines[j];
         j += 1;
         if is_closing_fence(l, ch, len) {
+            closed = true;
             break;
         }
         body.push(strip_up_to(l, open_indent));
@@ -241,13 +250,14 @@ fn parse_fenced(lines: &[&str], i: usize, ch: u8, len: usize, info: &str) -> (Bl
             lang,
             code: body.join("\n"),
             fenced: true,
+            closed,
         },
         j,
     )
 }
 
 fn is_closing_fence(line: &str, ch: u8, open_len: usize) -> bool {
-    if indent_width(line) >= 4 {
+    if indent_width(line) >= CODE_INDENT {
         return false;
     }
     let s = trim_end_space(&line[indent_chars(line)..]);
@@ -259,7 +269,7 @@ fn is_closing_fence(line: &str, ch: u8, open_len: usize) -> bool {
 fn parse_indented_code(lines: &[&str], i: usize) -> (Block, usize) {
     let mut j = i;
     let mut last_non_blank = i;
-    while j < lines.len() && (indent_width(lines[j]) >= 4 || is_blank(lines[j])) {
+    while j < lines.len() && (indent_width(lines[j]) >= CODE_INDENT || is_blank(lines[j])) {
         if !is_blank(lines[j]) {
             last_non_blank = j;
         }
@@ -269,7 +279,13 @@ fn parse_indented_code(lines: &[&str], i: usize) -> (Block, usize) {
     let end = last_non_blank + 1;
     let body: Vec<&str> = lines[i..end]
         .iter()
-        .map(|&l| if is_blank(l) { "" } else { strip_up_to(l, 4) })
+        .map(|&l| {
+            if is_blank(l) {
+                ""
+            } else {
+                strip_up_to(l, CODE_INDENT)
+            }
+        })
         .collect();
     (
         Block::Code {
@@ -277,9 +293,102 @@ fn parse_indented_code(lines: &[&str], i: usize) -> (Block, usize) {
             lang: None,
             code: body.join("\n"),
             fenced: false,
+            closed: true,
         },
         end,
     )
+}
+
+/* ---- 独立的公式（tui-kit.md §3.5） ---- */
+
+/// 独立的公式的两种定界符：（开，闭）。
+const MATH_FENCES: [(&str, &str); 2] = [("$$", "$$"), ("\\[", "\\]")];
+
+/// 一行里的独立的公式的开头。
+struct MathOpener<'a> {
+    /// 开头的定界符后面的文字（去掉行尾空白）。
+    head: &'a str,
+    close: &'static str,
+    /// 同一行在行尾闭合（一行的公式）。
+    single: bool,
+}
+
+/// 这一行开始一个独立的公式：缩进至多 3，以 `$$` 或 `\[` 开头。开头那一行里第一个没转义的闭合定界符在行尾时是一行的公式
+/// （`$$x$$`），后面还有字时不是公式（`$$x$$ trailing` 照段落）；没有闭合的定界符时公式一直到以闭合定界符结尾的那一行。
+fn math_opener(line: &str) -> Option<MathOpener<'_>> {
+    if indent_width(line) >= CODE_INDENT {
+        return None;
+    }
+    let rest = &line[indent_chars(line)..];
+    let (open, close) = MATH_FENCES
+        .iter()
+        .find(|(open, _)| rest.starts_with(open))?;
+    let head = trim_end_space(&rest[open.len()..]);
+    let Some(at) = first_close(head, close) else {
+        return Some(MathOpener {
+            head,
+            close,
+            single: false,
+        });
+    };
+    let single = at + close.len() == head.len() && !trim(&head[..at]).is_empty();
+    single.then_some(MathOpener {
+        head: &head[..at],
+        close,
+        single,
+    })
+}
+
+/// `s` 里第一个没转义的 `close` 的字节位置（`\$$$` 的闭合是后两个 `$`）。
+fn first_close(s: &str, close: &str) -> Option<usize> {
+    (0..s.len()).find(|&k| s.is_char_boundary(k) && s[k..].starts_with(close) && !escaped_at(s, k))
+}
+
+/// 第 `k` 个字节前面是奇数个反斜杠（它被转义了）。
+fn escaped_at(s: &str, k: usize) -> bool {
+    s[..k].bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
+}
+
+/// 从第 `i` 行开始的独立的公式：一行的公式，或者到以没转义的闭合定界符结尾的那一行为止（中间的空行也算公式的；行中间的
+/// 闭合定界符后面还有字时不算闭合）。到文字的末尾都没闭合时 `closed` 是 false：流式回答里它还在到达，完整的回答里显示原文。
+/// 原文里有播放头的 [`HIDDEN`]（最后一个词还没打完）时也当作没闭合，不排一个缺字的公式。
+fn parse_math(lines: &[&str], i: usize) -> Option<(Block, usize)> {
+    let opener = math_opener(lines[i])?;
+    let mut body: Vec<&str> = Vec::new();
+    if !trim(opener.head).is_empty() {
+        body.push(opener.head);
+    }
+    let mut j = i + 1;
+    let mut closed = opener.single;
+    while !closed && j < lines.len() {
+        let l = trim_end_space(&lines[j][indent_chars(lines[j])..]);
+        j += 1;
+        match l.strip_suffix(opener.close) {
+            Some(inner) if !escaped_at(l, inner.len()) => {
+                body.push(inner);
+                closed = true;
+            }
+            _ => body.push(l),
+        }
+    }
+    let source = lines[i..j]
+        .iter()
+        .map(|l| trim_end_space(&l[indent_chars(l)..]))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let closed = closed && !source.contains(HIDDEN);
+    let rows = closed
+        .then(|| inline_parser::typeset(&body.join("\n"), true))
+        .flatten()
+        .map(|text| text.split('\n').map(str::to_owned).collect());
+    Some((
+        Block::Math {
+            source,
+            rows,
+            closed,
+        },
+        j,
+    ))
 }
 
 /* ---- 引用 ---- */
@@ -461,9 +570,10 @@ fn starts_new_block(line: &str) -> bool {
     is_atx_heading(line)
         || is_thematic_break(line)
         || fence_info(line).is_some()
+        || math_opener(line).is_some()
         || starts_blockquote(line)
         || list_marker(line).is_some()
-        || indent_width(line) >= 4
+        || indent_width(line) >= CODE_INDENT
 }
 
 fn to_list_item(mut blocks: Vec<Block>) -> ListItem {
@@ -513,7 +623,7 @@ fn is_delimiter_cell(t: &str) -> bool {
 fn looks_like_table(header: &str, delim: &str) -> bool {
     // 某处要有竖线，否则单列的 "---" 分隔行会盖过分隔线或 setext 下划线。
     !is_blank(header)
-        && indent_width(header) < 4
+        && indent_width(header) < CODE_INDENT
         && (header.contains('|') || delim.contains('|'))
         && split_table_row(header).len() == split_table_row(delim).len()
 }
@@ -532,7 +642,7 @@ fn parse_table(lines: &[&str], i: usize) -> (Block, usize) {
     while j < lines.len()
         && !is_blank(lines[j])
         && lines[j].contains('|')
-        && indent_width(lines[j]) < 4
+        && indent_width(lines[j]) < CODE_INDENT
     {
         let cells = split_table_row(lines[j])
             .into_iter()
@@ -660,6 +770,8 @@ fn interrupts_paragraph(line: &str, idx: usize, lines: &[&str]) -> bool {
     is_atx_heading(line)
         || is_thematic_break(line)
         || fence_info(line).is_some()
+        // 公式的开头打断段落：流式回答里行首的 `$$` 一到就是公式块（闭合之前不画），不先算进段落、闭合时再跳出来。
+        || math_opener(line).is_some()
         || starts_blockquote(line)
         // 只有无序标记或从 1 开始的有序标记能打断段落，且内容要非空（散文里的 "1." 不算）。
         || list_marker(line).is_some_and(|m| (!m.ordered || m.start == 1) && !trim(&line[m.marker_end..]).is_empty())

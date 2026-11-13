@@ -27,11 +27,18 @@ pub(crate) struct Blocking {
     pub command: String,
 }
 
-/// PermissionRequest 的 `decision`。
+/// PermissionRequest 的 `decision`。`remember` 是 `updatedPermissions` 解析出的权限更新（permission-updates.md §2.4），`interrupt` 要求中止整个回合
+/// （hooks.md §6.2）。
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum PermissionRequestDecision {
-    Allow { updated_input: Option<Value> },
-    Deny { message: Option<String> },
+    Allow {
+        updated_input: Option<Value>,
+        remember: Vec<rust_cli_kernel_api::permission_updates::PermissionUpdate>,
+    },
+    Deny {
+        message: Option<String>,
+        interrupt: bool,
+    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]

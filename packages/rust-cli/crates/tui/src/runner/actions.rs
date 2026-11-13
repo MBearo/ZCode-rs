@@ -31,6 +31,10 @@ impl Loop<'_> {
                 let focused = matches!(event, Event::FocusGained);
                 self.app.afk.focus(focused);
                 self.cockpit_focus(focused);
+                // 别处（编辑器、另一个终端）可能改了文件：回来时状态栏第 2 行的行数重问（tui-display.md §2.6）。
+                if focused {
+                    self.refresh_working_tree();
+                }
                 let open = !crate::ui::interaction_view::open_asks(&self.app).is_empty();
                 self.app.notify.focus(focused, open);
             }
@@ -93,7 +97,7 @@ impl Loop<'_> {
             // 标记在下一个回合结束时取走——那个回合若因别的原因中断（ctrl+enter、运行中的 `/rewind`、退出），界面一侧的
             // 条件或 actor 的判断都不满足（restore.rs）。
             self.user_cancel = true;
-            self.send(Sent::CancelLoops, Command::Interrupt);
+            self.send(Sent::CancelLoops, Command::Interrupt { target: None });
         }
     }
 
@@ -118,8 +122,9 @@ impl Loop<'_> {
                 // 历史里记打出的草稿；发出的是 `$` 提及的链接写法（tui-input.md §1.4）。
                 self.submit(Command::Submit {
                     text: self.mention_wire(&text),
-                    attachments: Vec::new(),
+                    extras: Default::default(),
                     delivery,
+                    target: None,
                 });
             }
             Action::SubmitContent { content, delivery } => {
@@ -153,8 +158,9 @@ impl Loop<'_> {
                 }
                 self.send_now(Command::Submit {
                     text: self.mention_wire(&text),
-                    attachments: Vec::new(),
+                    extras: Default::default(),
                     delivery,
+                    target: None,
                 });
             }
             Action::BackgroundForeground => self.send(
@@ -176,7 +182,7 @@ impl Loop<'_> {
             }
             Action::Interrupt => {
                 self.user_cancel = true;
-                self.send(Sent::Interrupt, Command::Interrupt);
+                self.send(Sent::Interrupt, Command::Interrupt { target: None });
             }
             Action::Many(actions) => {
                 for action in actions {
@@ -202,6 +208,7 @@ impl Loop<'_> {
                                 result: rust_cli_kernel_api::session_api::CommandResult::Done,
                             },
                             Err(error) => rust_cli_kernel_api::session_api::Ack::Rejected {
+                                refusal: rust_cli_kernel_api::admission::Refusal::Failed,
                                 reason: error.to_string(),
                             },
                         };
@@ -245,6 +252,16 @@ impl Loop<'_> {
             // Puffin 在槽里说 `Copied the link`。
             Action::Copy(text) => self.copy_text(text),
             Action::CopySelection { clear } => self.copy_after_draw = Some(clear),
+            // 打不开时输入框上方安静的一行说一句并写出网址，同时记日志（tui-select.md §10）。修改原因（用户决定
+            // 2026-11-12）：以前照 Puffin 界面不说、只记日志，点了没反应也不知道为什么。
+            Action::OpenLink(url) => {
+                if let Some(opener) = &self.options.services.opener
+                    && let Err(why) = opener.open(&url)
+                {
+                    tracing::warn!(%why, "could not open a link");
+                    self.app.info(i18n::link_not_opened(self.app.lang, &url));
+                }
+            }
             // 整屏重画：丢掉渲染器的基线，下一帧清屏后画每个格子（tui-kit.md §3.3）。
             Action::Redraw => self.renderer.invalidate(),
             Action::OpenRewind => self.open_rewind(),
@@ -287,12 +304,11 @@ impl Loop<'_> {
                     self.app.info(NO_NAME.to_owned());
                 }
             }
-            // 卡与页打开时：`/status` 打开卡的同时打开了 Session 标签，事实一起问（不显示 Session 时什么也不做）。
+            // 设置显示 Status 或 Context 时：计数与事实一起问（不显示 Status 时事实什么也不做，tui-panels.md §4.1）。
             Action::CountContext => {
                 self.count_context();
                 self.session_facts();
             }
-            Action::SessionFacts => self.session_facts(),
             Action::SetLocale(locale) => self.save_locale(locale),
             Action::Login(family) => self.login(family),
             Action::CancelLogin => self.cancel_login(),
@@ -369,7 +385,7 @@ impl Loop<'_> {
         workspace: Option<(rust_cli_kernel_api::env::WorkspaceRef, String)>,
     ) {
         if self.app.running() {
-            self.send(Sent::Interrupt, Command::Interrupt);
+            self.send(Sent::Interrupt, Command::Interrupt { target: None });
         }
         // SessionEnd(clear)；下一次发送建的会话 SessionStart 来源是 clear。
         self.leave(rust_cli_kernel_api::session_api::EndReason::Clear);

@@ -144,6 +144,8 @@ export function checkVocabulary(policy, sources) {
       const where =
         owner === undefined ? `${crate} (${layer})` : `${crate} (the ${owner} protocol)`;
       for (const term of group.terms) {
+        // sharedWith：两家共用的词，在这些 crate 里不算越界
+        if (term.sharedWith?.includes(crate)) continue;
         // comments：整段文字（代码、注释、字面量）；否则代码（去掉注释与字面量）加上每个字符串字面量。
         const lines = new Map();
         for (const { line, found } of matchLines(group.comments ? text : code, term.re)) {

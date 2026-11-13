@@ -272,6 +272,7 @@ fn style_pool_a_decor_makes_its_own_id_and_links_open_and_close_only_when_they_c
     let a = Decor {
         underline: Color::rgb(1, 2, 3),
         link: "https://a.example".into(),
+        copy: None,
     };
     let b = Decor::link("https://b.example");
     let plain = pool.intern(u, &Decor::PLAIN);
@@ -281,6 +282,7 @@ fn style_pool_a_decor_makes_its_own_id_and_links_open_and_close_only_when_they_c
         &Decor {
             underline: Color::rgb(9, 9, 9),
             link: "https://a.example".into(),
+            copy: None,
         },
     );
     let lb = pool.intern(u, &b);

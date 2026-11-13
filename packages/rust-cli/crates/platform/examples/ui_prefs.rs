@@ -18,9 +18,9 @@ use rust_cli_kernel_api::clock::Clock;
 use rust_cli_kernel_api::model::ModelSelection;
 use rust_cli_net::{Egress, NetworkPolicy};
 use rust_cli_paths::{StoragePaths, StorageSettings};
-use rust_cli_platform::local::{read_cli_config, write_mcp_enabled, write_ui_theme};
+use rust_cli_platform::local::{McpTable, read_cli_config, write_mcp_enabled, write_ui_theme};
 use rust_cli_platform::{
-    AccountOrigins, AccountServices, CredentialSecret, Platform, save_default_model,
+    AccountOrigins, AccountServices, CredentialSecret, Platform, SystemKeyStore, save_default_model,
 };
 use serde_json::{Value, json};
 
@@ -69,7 +69,8 @@ async fn main() -> Result<()> {
             json!({ "path": path })
         }
         ["mcp-write", home, name, enabled] => {
-            let file = write_mcp_enabled(&paths(home), name, *enabled == "true").await?;
+            let file =
+                write_mcp_enabled(&paths(home), McpTable::Config, name, *enabled == "true").await?;
             json!({ "path": file.as_path().display().to_string() })
         }
         ["model-read", home] => {
@@ -127,14 +128,30 @@ async fn offline_platform(paths: &StoragePaths) -> Result<Platform> {
             client_version: "0.0.0-interop".to_owned(),
             usage_quota_url: None,
         },
+        keys: Arc::new(NoSystemStore),
     };
     let secret = CredentialSecret {
         explicit: Some(RedactedString::new("interop")),
+        explicit_file: None,
         platform: "linux".to_owned(),
         home: "/home/dev".to_owned(),
         username: "dev".to_owned(),
     };
     Ok(Platform::new(paths, &secret, services))
+}
+
+/// 这个辅助程序用受管密钥（`explicit`），不碰系统凭据库。
+struct NoSystemStore;
+
+#[async_trait::async_trait]
+impl SystemKeyStore for NoSystemStore {
+    async fn read(&self, _: &str, _: &str) -> Result<Option<RedactedString>, String> {
+        Err("the interop helper has no system store".to_owned())
+    }
+
+    async fn write(&self, _: &str, _: &str, _: &RedactedString) -> Result<(), String> {
+        Err("the interop helper has no system store".to_owned())
+    }
 }
 
 #[expect(clippy::print_stdout, reason = "辅助程序把结果写到标准输出")]

@@ -54,7 +54,10 @@ async fn the_fork_copies_up_to_the_target_and_adds_the_notice() {
     let t = TestStore::new();
     three_turns(&t).await;
     let receipt = t.store.fork(request("msg_3_u2")).await.unwrap();
-    assert_eq!(receipt.copied, 3);
+    assert_eq!(
+        receipt,
+        rust_cli_kernel_api::store::ForkReceipt::Created { copied: 3 }
+    );
     // 会话行：Node `buildForkedSessionInput`。
     let row = &t.rows(
         "select parent_id, task_type, slug, title, title_source, directory, version, permission
@@ -179,7 +182,10 @@ async fn the_fork_follows_the_revert_cursor() {
             .is_empty()
     );
     let receipt = t.store.fork(request("msg_2_a1")).await.unwrap();
-    assert_eq!(receipt.copied, 2);
+    assert_eq!(
+        receipt,
+        rust_cli_kernel_api::store::ForkReceipt::Created { copied: 2 }
+    );
     let parts = data(&t, "part", "sess_2");
     let notice = parts
         .iter()
@@ -306,7 +312,10 @@ async fn a_fork_through_the_last_answer_of_a_tool_turn_keeps_its_tool_results() 
             .unwrap();
     }
     let receipt = t.store.fork(request("msg_4_a2")).await.unwrap();
-    assert_eq!(receipt.copied, 3);
+    assert_eq!(
+        receipt,
+        rust_cli_kernel_api::store::ForkReceipt::Created { copied: 3 }
+    );
     let loaded = t.store.load(&sid("sess_2")).await.unwrap();
     let shapes: Vec<String> = loaded
         .messages
@@ -331,5 +340,231 @@ async fn a_fork_through_the_last_answer_of_a_tool_turn_keeps_its_tool_results() 
         ),
         "{}",
         notice.text
+    );
+}
+
+/// 回合记录与输入记录随复制的消息进新会话（session-lifecycle.md §10.18）：`first` 与键换成新的消息 id，回合 id 与结局不变；
+/// 指向没复制的消息的不复制。以前新会话里那些消息不属于任何回合（02 §12.7 审定）。
+#[tokio::test]
+async fn the_fork_carries_the_turn_and_input_records_of_the_copied_messages() {
+    use rust_cli_kernel_api::ids::TurnId;
+    use rust_cli_kernel_api::input_extras::{InputRecord, Quote};
+    use rust_cli_kernel_api::session_api::{InputEnd, TurnOrigin};
+    use rust_cli_kernel_api::store::{TurnEnded, TurnRecord};
+
+    let t = TestStore::new();
+    three_turns(&t).await;
+    let turn = |id: &str, first: &str| TurnRecord {
+        turn: TurnId::new(id),
+        first: MessageId::new(first),
+        origin: TurnOrigin::Input,
+        started_at: 1,
+        command: None,
+        ended: Some(TurnEnded {
+            outcome: InputEnd::Completed,
+            cancelled: Vec::new(),
+            time: Some(rust_cli_kernel_api::session_api::TurnTime {
+                ended_at: 9,
+                active_ms: 5,
+            }),
+            files: Vec::new(),
+        }),
+        fell_back: None,
+        works: Vec::new(),
+        compactions: Vec::new(),
+    };
+    let quoted = InputRecord {
+        quotes: vec![Quote {
+            text: "q".to_owned(),
+            path: None,
+            sender_name: None,
+            sender_id: None,
+            message_id: None,
+            sent_at_ms: None,
+        }],
+        ..InputRecord::new(MessageId::new("msg_3_u2"))
+    };
+    let records = vec![
+        turn("turn_1", "msg_1_u1").fact(),
+        turn("turn_2", "msg_3_u2").fact(),
+        turn("turn_3", "msg_5_u3").fact(),
+        quoted.fact(),
+    ];
+    t.store
+        .commit(&sid("sess_1"), batch(None, records))
+        .await
+        .unwrap();
+    t.store.fork(request("msg_4_a2")).await.unwrap();
+    let loaded = t.store.load(&sid("sess_2")).await.unwrap();
+    let id_of = |text: &str| {
+        loaded
+            .messages
+            .iter()
+            .find(|message| format!("{message:?}").contains(text))
+            .map(|message| message.id().clone())
+            .unwrap()
+    };
+    let (first, second) = (id_of("\"first\""), id_of("\"second\""));
+    assert_ne!(second, MessageId::new("msg_3_u2"));
+    assert_eq!(
+        loaded.turns,
+        [
+            TurnRecord {
+                first,
+                ..turn("turn_1", "msg_1_u1")
+            },
+            TurnRecord {
+                first: second.clone(),
+                ..turn("turn_2", "msg_3_u2")
+            },
+        ]
+    );
+    assert_eq!(
+        loaded.inputs,
+        [InputRecord {
+            message: second,
+            ..quoted
+        }]
+    );
+}
+
+/// 调用方给的 id 已经是这个父会话分出的 fork（重发同一次分叉，session-lifecycle.md §10.57）：回 `Existing`，什么都不再写。
+#[tokio::test]
+async fn an_existing_fork_of_the_same_parent_is_not_written_again() {
+    use rust_cli_kernel_api::store::ForkReceipt;
+    let t = TestStore::new();
+    three_turns(&t).await;
+    assert_eq!(
+        t.store.fork(request("msg_4_a2")).await.unwrap(),
+        ForkReceipt::Created { copied: 4 }
+    );
+    let count = |table: &str| {
+        t.rows(&format!(
+            "select count(*) from {table} where session_id = 'sess_2'"
+        ))[0][0]
+            .clone()
+    };
+    let (messages, parts) = (count("message"), count("part"));
+    assert_eq!(
+        t.store.fork(request("msg_4_a2")).await.unwrap(),
+        ForkReceipt::Existing
+    );
+    assert_eq!((count("message"), count("part")), (messages, parts));
+    assert_eq!(
+        t.rows("select count(*) from session where parent_id = 'sess_1'"),
+        [[json!(1)]]
+    );
+}
+
+/// 调用方给的 id 是别的会话：拒绝，不改写那个会话。以前分叉对会话行是 upsert：那个会话的行被改成 fork、复制的消息追加进它。
+#[tokio::test]
+async fn a_child_id_taken_by_another_session_is_refused() {
+    use rust_cli_kernel_api::store::StoreError;
+    let t = TestStore::new();
+    three_turns(&t).await;
+    started(&t, "sess_2").await;
+    t.store
+        .commit(&sid("sess_2"), batch(None, vec![user("msg_9_u1", "mine")]))
+        .await
+        .unwrap();
+    let before = t.rows("select parent_id, task_type, title from session where id = 'sess_2'");
+    assert_eq!(
+        t.store.fork(request("msg_4_a2")).await,
+        Err(StoreError::Exists {
+            session: sid("sess_2")
+        })
+    );
+    assert_eq!(
+        t.rows("select parent_id, task_type, title from session where id = 'sess_2'"),
+        before
+    );
+    assert_eq!(
+        t.rows("select count(*) from message where session_id = 'sess_2'"),
+        [[json!(1)]]
+    );
+}
+
+/// 复制的用户消息保留原来的命令（Node `cloneMessageAnchorForFork`，session-lifecycle.md §10.57）：子会话冷读的 `sources` 指向原命令。
+#[tokio::test]
+async fn the_copied_inputs_keep_their_commands() {
+    let t = TestStore::new();
+    started(&t, "sess_1").await;
+    for (command, fact) in [
+        (Some("cmd_1"), user("msg_1_u1", "first")),
+        (None, assistant("msg_2_a1", vec![text("one")], None)),
+        (Some("cmd_2"), user("msg_3_u2", "second")),
+        (None, assistant("msg_4_a2", vec![text("two")], None)),
+    ] {
+        t.store
+            .commit(&sid("sess_1"), batch(command, vec![fact]))
+            .await
+            .unwrap();
+    }
+    t.store.fork(request("msg_4_a2")).await.unwrap();
+    let loaded = t.store.load(&sid("sess_2")).await.unwrap();
+    let commands: Vec<&str> = loaded
+        .sources
+        .iter()
+        .map(|source| source.command.as_str())
+        .collect();
+    assert_eq!(commands, ["cmd_1", "cmd_2"]);
+    // 指向的是子会话里换了 id 的那两条输入
+    let inputs: Vec<&MessageId> = loaded
+        .messages
+        .iter()
+        .filter(|message| matches!(message, Message::User(_)))
+        .map(Message::id)
+        .collect();
+    let keyed: Vec<&MessageId> = loaded
+        .sources
+        .iter()
+        .map(|source| &source.message)
+        .collect();
+    assert_eq!(keyed, inputs);
+    assert!(!keyed.contains(&&MessageId::new("msg_1_u1")));
+}
+
+/// ExitPlanMode 的计划随 fork 走（session-lifecycle.md §10.57）：复制范围里的调用的 `rust-cli/plan` entry 写进子会话，键（调用 id）不变；
+/// 范围外的不跟。以前不复制：子会话冷读时计划行没有计划文字。
+#[tokio::test]
+async fn the_plans_of_the_copied_calls_go_with_the_fork() {
+    use rust_cli_kernel_api::message::ContentBlock;
+    use rust_cli_kernel_api::plan::ShownPlan;
+    use rust_cli_kernel_api::store::entry_kinds;
+    let t = TestStore::new();
+    started(&t, "sess_1").await;
+    let call = |id: &str| ContentBlock::ToolUse {
+        id: ToolUseId::new(id),
+        name: "ExitPlanMode".into(),
+        input: json!({}),
+    };
+    let plan = |id: &str, text: &str| Fact::Entry {
+        kind: entry_kinds::PLAN.to_owned(),
+        id: id.to_owned(),
+        data: json!({"plan": text, "path": "/w/plan.md"}),
+    };
+    for fact in [
+        user("msg_1_u1", "first"),
+        assistant("msg_2_a1", vec![call("toolu_p1")], None),
+        plan("toolu_p1", "copied"),
+        assistant("msg_3_a1", vec![text("one")], None),
+        user("msg_4_u2", "second"),
+        assistant("msg_5_a2", vec![call("toolu_p2")], None),
+        plan("toolu_p2", "left behind"),
+    ] {
+        t.store
+            .commit(&sid("sess_1"), batch(None, vec![fact]))
+            .await
+            .unwrap();
+    }
+    t.store.fork(request("msg_3_a1")).await.unwrap();
+    let loaded = t.store.load(&sid("sess_2")).await.unwrap();
+    assert_eq!(
+        loaded.plans,
+        [ShownPlan {
+            tool_use: ToolUseId::new("toolu_p1"),
+            plan: "copied".to_owned(),
+            path: "/w/plan.md".to_owned(),
+        }]
     );
 }

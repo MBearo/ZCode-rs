@@ -110,19 +110,23 @@ fn tokens_left_since(history: &[Message], anchor_at: usize) -> u64 {
     TOTAL_TOKENS_BUDGET.saturating_sub(used)
 }
 
+/// 决定“这一步跟在什么后面”的那条消息：跳过 attachment 与 Skill 载入的正文。
+///
+/// 修 bug（L17）：Skill 的正文是排在 tool_result 之后的 meta user 消息（同一批新消息），以前把它当作“最后一条”，工具结果之后
+/// 就不宣布剩余 token 了；静默回合提醒同样（silent.rs）。它算在这次工具结果里，所以跳过它往前看。
+pub(crate) fn last_step_message(history: &[Message]) -> Option<&Message> {
+    history.iter().rev().find(|message| {
+        !matches!(message, Message::Attachment(_))
+            && !matches!(message, Message::User(user)
+                if matches!(&user.origin, UserOrigin::Meta { source } if source == SKILL_SOURCE))
+    })
+}
+
 /// 这一步是否宣布剩余 token：最后一条非 attachment 消息是人类输入或工具结果时（普通的用户输入，
 /// 或回合中途没有新输入）。
 /// 通知等投递开启的回合、恢复重试的提示与 Stop hook 的反馈之后不宣布。
 pub(crate) fn tokens_due(history: &[Message]) -> bool {
-    // 修 bug（L17）：Skill 的正文是排在 tool_result 之后的 meta user 消息（同一批新消息），以前把它当作
-    // “最后一条”，工具结果之后就不宣布了。它算在这次工具结果里，照常宣布，
-    // 所以跳过它往前看。
-    let last = history.iter().rev().find(|message| {
-        !matches!(message, Message::Attachment(_))
-            && !matches!(message, Message::User(user)
-                if matches!(&user.origin, UserOrigin::Meta { source } if source == SKILL_SOURCE))
-    });
-    match last {
+    match last_step_message(history) {
         // 修 bug（L22）：用户调用 skill 时人类输入是命令标签，不算普通的用户输入，这一步不宣布；
         // 以前按普通输入宣布了。
         Some(Message::User(user)) if user.origin == UserOrigin::Human => !user.content.iter().any(

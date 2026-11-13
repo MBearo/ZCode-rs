@@ -167,9 +167,19 @@ async fn ctrl_t_reads_a_session_as_a_page() {
             let screen = ui.wait_for("alpha reply").await;
             assert!(screen.contains("   Sessions  ›  Alpha task"), "{screen}");
             assert!(screen.contains("alpha prompt"), "{screen}");
-            // `c` 复制这一页的字（tui-kit.md §4.3「页的复制」）。
+            // 页的键在状态栏第 1 行右边（tui-kit.md §4.0「页的键」，2026-11-12 起；以前什么键都不写）。
+            let keys = ui
+                .wait("the page keys", |s| {
+                    super::support::status_row(s).ends_with("↑↓ scroll  esc back")
+                })
+                .await;
+            assert!(!keys.contains("? keys"), "{keys}");
+            // `c` 复制这一页的字（tui-kit.md §4.3「页的复制」）：说明写在键的位置，到下一个键。
             ui.key(KeyCode::Char('c'));
-            ui.wait_for("Copied the page").await;
+            ui.wait("the copied note in the keys' place", |s| {
+                super::support::status_row(s).ends_with("Copied the page")
+            })
+            .await;
             let page = ui.copied().last().cloned().unwrap_or_default();
             // 共同的缩进照 Puffin 去掉（你的消息的 `›` 在第 2 列，面包屑留下两格）。
             assert!(page.starts_with("  Sessions  ›  Alpha task\n"), "{page}");
@@ -392,7 +402,10 @@ async fn ctrl_f_filters_by_status() {
 
 /// 这一行去掉两头的空白后正好是 `text`（组名）。启动头的前 3 行不算：它的第 3 行也是文件夹。
 fn titled(screen: &str, text: &str) -> Option<usize> {
-    let mut rows = screen.lines().enumerate().skip(3);
+    // 状态栏第 2 行也写目录（tui-display.md §2.6）：不算它。
+    let lines: Vec<&str> = screen.lines().collect();
+    let body = lines.len().saturating_sub(1);
+    let mut rows = lines.into_iter().enumerate().take(body).skip(3);
     rows.find(|(_, line)| line.trim() == text).map(|(at, _)| at)
 }
 

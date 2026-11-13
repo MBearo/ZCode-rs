@@ -6,14 +6,13 @@
 //! cwd ──stat .git──▶ git 根 ──读 .git / commondir / gitdir──▶ 规范根（worktree 的主仓库）
 //! 候选 = [项目键 = key(规范根 ?? cwd), key(cwd), 上一层 …（仓库里到 git 根为止，否则到根）]
 //! store.trusted_workspace(候选) ── 项目键 ──▶ 直接信任
-//!                               ── 其他 ────▶ 经父目录信任（项目有授权且不是 home 时补问，§2.5）
+//!                               ── 其他 ────▶ 经父目录信任（不再补问：项目文件不给授权，§2.5、config.md §1.1）
 //!                               ── 没有 ────▶ 问
 //! ```
 //!
 //! 信任状态的唯一来源是 db 的记录（node-store）；home 的“本次有效”只在这次启动的判定结果里，不另存。
 
 mod git;
-mod grants;
 mod in_app;
 mod key;
 
@@ -23,11 +22,10 @@ use anyhow::Result;
 use rust_cli_kernel_api::env::WorkspaceRef;
 use rust_cli_kernel_api::env_files::PathStyle;
 use rust_cli_kernel_api::machine::{EnvInfo, Files};
-use rust_cli_kernel_api::store::LocalSettings;
+use rust_cli_kernel_api::store::Store;
 use rust_cli_kernel_api::workspace_trust::TrustKey;
-use rust_cli_tui_ports::trust::{Grants, TrustAnswer, TrustPrompt};
+use rust_cli_tui_ports::trust::{TrustAnswer, TrustPrompt};
 
-pub(crate) use self::grants::grants;
 pub(crate) use self::in_app::InAppTrust;
 use self::key::Key;
 
@@ -36,10 +34,8 @@ pub(crate) struct Inputs<'a> {
     /// 路径事实（home、路径风格）与工作区的 `.git`：都在本机（cli 从注册表的本机取）。
     pub info: &'a dyn EnvInfo,
     pub files: &'a dyn Files,
-    pub store: &'a dyn LocalSettings,
+    pub store: &'a dyn Store,
     pub workspace: &'a WorkspaceRef,
-    /// 项目级配置文件里会生效的 allow 规则（`config` 组装时得出）。
-    pub grants: Option<Grants>,
 }
 
 /// 判定与回答的结果。
@@ -47,19 +43,8 @@ pub(crate) struct Inputs<'a> {
 pub(crate) enum Outcome {
     /// 已信任（或刚同意）：照常启动。
     Continue,
-    /// 后备询问里拒绝了项目授权：照常启动，去掉项目级的 allow 规则（§2.5）。
-    ContinueWithoutGrants,
     /// 拒绝：不建会话、不启动扩展，以这个退出码退出（不打印文字）。
     Exit(u8),
-}
-
-/// 这次启动的信任状态。
-enum State {
-    /// 项目键自己有记录。
-    Direct,
-    /// 只有 cwd 或它的某个祖先有记录。
-    Inherited,
-    Untrusted,
 }
 
 /// 判定的结果：已信任，或要问（问什么、同意后写哪个键、是不是 home）。
@@ -110,23 +95,17 @@ pub(crate) async fn decide(inputs: Inputs<'_>) -> Decision {
             None
         }
     };
+    // 项目键自己有记录（直接信任）或 cwd、它的某个祖先有记录（经父目录信任）都算已信任。经父目录信任时不再补问
+    // （workspace-trust.md §2.5）：PROJECT-CONFIG 起项目文件不给授权（config.md §1.1），后备询问要护住的项目授权没有了来源。
+    if found.is_some() {
+        return Decision::Continue;
+    }
     let project_key = project.trust_key();
-    let state = match found {
-        Some(key) if key == project_key => State::Direct,
-        Some(_) => State::Inherited,
-        None => State::Untrusted,
-    };
-    let backstop = match state {
-        State::Direct => return Decision::Continue,
-        State::Inherited if home || inputs.grants.is_none() => return Decision::Continue,
-        State::Inherited => true,
-        State::Untrusted => false,
-    };
     Decision::Ask {
         prompt: TrustPrompt {
             path: root.to_owned(),
-            backstop,
-            grants: inputs.grants,
+            backstop: false,
+            grants: None,
         },
         key: project_key,
         home,
@@ -135,7 +114,7 @@ pub(crate) async fn decide(inputs: Inputs<'_>) -> Decision {
 
 /// 同意之后写记录：home 不写（只本次有效）；写失败记 warn，本次仍按已信任继续（不等
 /// 保存的结果）。
-pub(crate) async fn record(store: &dyn LocalSettings, key: &TrustKey, home: bool) {
+pub(crate) async fn record(store: &dyn Store, key: &TrustKey, home: bool) {
     if !home && let Err(error) = store.trust_workspace(key).await {
         tracing::warn!(%error, workspace = %key, "the workspace trust could not be saved");
     }
@@ -155,7 +134,8 @@ pub(crate) async fn ensure(
             record(store, &key, home).await;
             Outcome::Continue
         }
-        TrustAnswer::WithoutGrants => Outcome::ContinueWithoutGrants,
+        // 界面只在后备询问里给这个回答（“不带项目授权继续、不写记录”）；没有项目授权时它就是不写记录地继续。
+        TrustAnswer::WithoutGrants => Outcome::Continue,
         TrustAnswer::Exit(code) => Outcome::Exit(code),
     })
 }

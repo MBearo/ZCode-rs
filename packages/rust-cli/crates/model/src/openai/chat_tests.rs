@@ -102,3 +102,17 @@ fn documents_are_file_parts_with_the_ai_sdk_name() {
         "{body}"
     );
 }
+
+/// 停止序列在 Chat Completions 里是 `stop`，排在 `max_tokens` 之后（model.md §10.1）；Responses 没有对应的参数，不写。
+#[test]
+fn stop_sequences_become_stop() {
+    let mut request = request(conversation());
+    request.stop_sequences = vec!["</block>".to_owned()];
+    let chat = body(models::GLM_5, request.clone(), &[]).unwrap();
+    assert!(
+        chat.contains(r#""max_tokens":32000,"stop":["</block>"]"#),
+        "{chat}"
+    );
+    let responses = crate::openai::responses::body(models::GLM_5, request, &[]).unwrap();
+    assert!(!responses.contains("</block>"), "{responses}");
+}

@@ -46,38 +46,6 @@ pub fn mode_description(lang: Lang, mode: PermissionMode) -> &'static str {
     }
 }
 
-/// 模式变了时输入框上方安静的一句（Puffin `mode_says`，kit `modes::says`）；以前是 `Mode switched to …`。
-pub fn mode_says(lang: Lang, mode: PermissionMode) -> &'static str {
-    match (mode, lang) {
-        (PermissionMode::Guarded, Lang::En) => {
-            "Autonomous: it asks only before commands that can destroy work."
-        }
-        (PermissionMode::Guarded, Lang::Zh) => "自主：只在可能毁掉工作的命令前问。",
-        (PermissionMode::BypassPermissions, Lang::En) => {
-            "Full access: it runs commands and edits files without asking."
-        }
-        (PermissionMode::BypassPermissions, Lang::Zh) => "完全访问：跑命令、改文件都不问。",
-        (PermissionMode::AcceptEdits, Lang::En) => {
-            "Edit automatically: it edits files without asking, and asks before commands."
-        }
-        (PermissionMode::AcceptEdits, Lang::Zh) => "自动编辑：改文件不问，跑命令前问。",
-        (PermissionMode::Plan, Lang::En) => {
-            "Plan mode: it reads and plans, and changes nothing until you approve."
-        }
-        (PermissionMode::Plan, Lang::Zh) => "计划模式：只读与计划，你批准之前什么都不改。",
-        (_, Lang::En) => "Ask before changes: it asks before each file change and each command.",
-        (_, Lang::Zh) => "变更前确认：每次改文件、跑命令前都先问。",
-    }
-}
-
-/// 计划模式关上时的一句（Puffin `PLAN_OFF_SAYS`）。
-pub fn plan_off_says(lang: Lang) -> &'static str {
-    match lang {
-        Lang::En => "Plan mode is off.",
-        Lang::Zh => "计划模式已关闭。",
-    }
-}
-
 /// footer 右侧“上下文快满”的提示（四种文字，compact.md §2.1）；不显示时为 None。
 pub fn context_notice(lang: Lang, notice: ContextNotice) -> Option<String> {
     Some(match (notice, lang) {
@@ -135,6 +103,14 @@ pub fn not_implemented(lang: Lang, name: &str) -> String {
     match lang {
         Lang::Zh => format!("/{name} 还没有实现。"),
         Lang::En => format!("/{name} is not implemented yet."),
+    }
+}
+
+/// 单击的链接打不开（tui-select.md §10）：写出网址，用户能看到是哪个链接、自己去打开。
+pub fn link_not_opened(lang: Lang, url: &str) -> String {
+    match lang {
+        Lang::Zh => format!("打不开链接：{url}"),
+        Lang::En => format!("Couldn't open the link: {url}"),
     }
 }
 

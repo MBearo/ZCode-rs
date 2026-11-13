@@ -120,6 +120,7 @@ impl Sandbox {
             search_tools: false,
             task_tools: None,
             limits: Default::default(),
+            additional_directories: Vec::new(),
         };
         LocalKernel::new(ports, defaults).with_titles(TitleModel { model, directory })
     }
@@ -137,6 +138,9 @@ impl Sandbox {
                 selection,
                 mode: PermissionMode::BypassPermissions,
                 plan: false,
+                persistence: rust_cli_kernel_api::session_api::Persistence::Immediate,
+                additional_directories: Vec::new(),
+                preferences: Default::default(),
             })
             .await
             .unwrap();
@@ -147,8 +151,9 @@ impl Sandbox {
                 id: CommandId::new("cmd_title"),
                 command: Command::Submit {
                     text: "read the provider configuration files".to_owned(),
-                    attachments: Vec::new(),
+                    extras: Default::default(),
                     delivery: Delivery::Queue,
+                    target: None,
                 },
             })
             .await;
@@ -188,6 +193,7 @@ async fn services(clock: Arc<dyn Clock>) -> (Arc<Egress>, AccountServices) {
             client_version: "0.0.0-test".to_owned(),
             usage_quota_url: None,
         },
+        keys: std::sync::Arc::new(rust_cli_platform::testing::MemoryKeyStore::default()),
     };
     (egress, services)
 }
@@ -214,6 +220,7 @@ async fn a_catalog_title_request_sends_the_node_output_limit() {
     let (egress, services) = services(clock.clone()).await;
     let secret = CredentialSecret {
         explicit: Some(RedactedString::new("test-secret")),
+        explicit_file: None,
         platform: rust_cli_platform::node_platform().to_owned(),
         home: sandbox.home.to_string_lossy().into_owned(),
         username: "dev".to_owned(),

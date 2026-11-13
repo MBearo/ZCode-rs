@@ -240,3 +240,30 @@ async fn an_invalid_url_is_a_request_error() {
     assert!(matches!(error, NetError::Request(_)), "{error:?}");
     assert!(!error.is_transient());
 }
+
+/// 建不起客户端的出口（config.md §2.4.1，SMALL-6：App 里根证书文件读不出）：每个请求报构造时给的原因，不发出去；WebSocket 同样。
+#[tokio::test]
+async fn an_unavailable_egress_fails_every_request_with_its_reason() {
+    let server = Fixture::start(vec![Reply::new(200).send("ok")]).await;
+    let reason = "cannot read the CA certificate file ca.pem: No such file or directory";
+    let egress = Egress::unavailable(reason.to_owned());
+    for _ in 0..2 {
+        let error = egress
+            .send(HttpRequest::get(server.url()))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error, NetError::Policy(reason.to_owned()));
+    }
+    assert!(matches!(
+        egress
+            .websocket(
+                &server.url().replace("http", "ws"),
+                (&[], &[]),
+                rust_cli_net::websocket::MAX_PAYLOAD
+            )
+            .await,
+        Err(rust_cli_net::websocket::WsError::Net(NetError::Policy(text))) if text == reason
+    ));
+    assert!(server.requests().is_empty());
+}

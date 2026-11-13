@@ -2,7 +2,7 @@
 #![allow(clippy::disallowed_methods, reason = "测试直接准备文件系统夹具与进程")]
 
 use crate::probe::{Probe, Report, Resident};
-use crate::target::{SshTarget, quote};
+use crate::target::SshTarget;
 
 #[test]
 fn the_probe_output_is_parsed() {
@@ -68,7 +68,6 @@ fn ssh_arguments_and_quoting() {
         ..target
     };
     assert!(bad.args("x").is_err());
-    assert_eq!(quote("it's"), "'it'\\''s'");
 }
 
 #[cfg(unix)]

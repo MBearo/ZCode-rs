@@ -15,16 +15,20 @@ doctest = false
 
 [dependencies]
 arc-swap.workspace = true
-# WebSocket 握手的 key 与 accept（Monitor 的 ws 来源，F83）。
-base64.workspace = true
 bytes.workspace = true
+# WebSocket 的读写两半（futures 的 Stream 与 Sink 拆成两半）。
+futures-util = { workspace = true, features = ["sink"] }
 httpdate.workspace = true
+# WS 服务端读升级请求的请求行与请求头（`ws_server`，README §3.2.1）。
+httparse.workspace = true
 reqwest.workspace = true
 rust-cli-base.workspace = true
 rustls.workspace = true
 thiserror.workspace = true
 # 跨会话的收件箱：Unix 域套接字（docs/specs/rust-cli/cross-session.md §2.1，F28）。
 tokio = { workspace = true, features = ["net"] }
+# WebSocket 的帧（README §3.2.1）：握手经出口的 HTTP 客户端，升级后的连接交给它。
+tokio-tungstenite.workspace = true
 tracing.workspace = true
 # 内置的 Mozilla 根证书（docs/specs/rust-cli/config.md §2.4，F44）。
 webpki-root-certs.workspace = true

@@ -43,7 +43,8 @@ struct Snapshot {
     generation: u64,
     policy: Arc<NetworkPolicy>,
     headers: HeaderMap,
-    client: reqwest::Client,
+    /// 建不起客户端时（[`Egress::unavailable`]）是每个请求要报的错误。
+    client: Result<reqwest::Client, NetError>,
 }
 
 impl Snapshot {
@@ -56,7 +57,7 @@ impl Snapshot {
                 generation,
                 policy: Arc::new(policy),
                 headers,
-                client,
+                client: Ok(client),
             })
         })
         .await
@@ -80,6 +81,20 @@ impl Egress {
         })
     }
 
+    /// 建不起客户端的出口（docs/specs/rust-cli/config.md §2.4.1：App 里根证书文件读不出）：进程照常起来，之后每个请求都报
+    /// `NetError::Policy(reason)`，不发出去。读文件、定原因是入口的事。
+    pub fn unavailable(reason: String) -> Self {
+        Self {
+            current: ArcSwap::from_pointee(Snapshot {
+                generation: 0,
+                policy: Arc::default(),
+                headers: HeaderMap::new(),
+                client: Err(NetError::Policy(reason)),
+            }),
+            issued: AtomicU64::new(0),
+        }
+    }
+
     /// 整份替换策略。新策略无效时返回错误，旧策略继续生效。
     pub async fn replace(&self, policy: NetworkPolicy) -> Result<(), NetError> {
         let generation = self.issued.fetch_add(1, Ordering::AcqRel) + 1;
@@ -101,6 +116,7 @@ impl Egress {
     /// 发送请求，返回响应头已到达的响应。非 2xx 状态也是 `Ok`，由调用方分类。
     pub async fn send(&self, request: HttpRequest) -> Result<HttpResponse, NetError> {
         let snapshot = self.current.load_full();
+        let client = snapshot.client.as_ref().map_err(Clone::clone)?;
         let mut headers = snapshot.headers.clone();
         for (name, value) in &request.headers {
             let (name, value) = header_pair(name, value).map_err(NetError::Request)?;
@@ -109,8 +125,7 @@ impl Egress {
         let url = redact_secrets(&request.url).into_owned();
         let method = request.method.as_str();
         let started = Instant::now();
-        let pending = snapshot
-            .client
+        let pending = client
             .request(request.method.to_reqwest(), &request.url)
             .headers(headers)
             .body(request.body)
@@ -137,15 +152,24 @@ impl Egress {
 }
 
 impl Egress {
-    /// 开一个 WebSocket（Monitor 的 ws 来源，docs/specs/rust-cli/tools-more.md §19.7）：升级请求经当前快照的客户端，
-    /// 带策略的 header。
+    /// 开一个 WebSocket（Monitor 的 ws 来源，docs/specs/rust-cli/tools-more.md §19.7；远端执行的 ws 传输，
+    /// remote-exec.md §29.4）：升级请求经当前快照的客户端，带策略的 header 与这一次连接的 `headers`。`max_payload`
+    /// 是单条消息的上限（Monitor 用 [`crate::websocket::MAX_PAYLOAD`]）。
     pub async fn websocket(
         &self,
         url: &str,
-        protocols: &[String],
+        (protocols, headers): (&[String], &[(String, crate::HeaderValue)]),
+        max_payload: u64,
     ) -> Result<crate::websocket::WebSocket, crate::websocket::WsError> {
         let snapshot = self.current.load_full();
-        crate::websocket::connect(&snapshot.client, snapshot.headers.clone(), url, protocols).await
+        let client = snapshot.client.as_ref().map_err(Clone::clone)?;
+        crate::websocket::connect(
+            client,
+            snapshot.headers.clone(),
+            (url, protocols, headers),
+            max_payload,
+        )
+        .await
     }
 }
 

@@ -23,7 +23,6 @@ use super::app::App;
 use super::composer::InputMode;
 use super::i18n::Lang;
 use super::lines::truncate;
-use super::task_line::Title;
 
 /// 输入的文字从第 3 列起（Puffin 的 `COMPOSER_INDENT`）：`draw.rs` 按它换算输入框的点击位置。
 pub const TEXT_COL: usize = 3;
@@ -301,21 +300,6 @@ fn rule(app: &App) -> Option<Style> {
     } else {
         None
     }
-}
-
-/// 标题行右边写的字（tui-tasks.md §2.3）：查看子代理时它的描述（`agent` 墨，不走开），浏览输入历史时 `History k/n`，否则
-/// 会话标题（fg3）；没有字时没有。
-pub fn title(app: &App) -> Option<Title> {
-    let fg3 = app.ink.theme.fg3;
-    let (text, style, stays) = if let Some(viewing) = &app.viewing {
-        let words: Vec<&str> = viewing.description.split_whitespace().collect();
-        (words.join(" "), app.ink.subagent_ink(), true)
-    } else if let Some((index, total)) = app.composer.history_position() {
-        (format!("History {index}/{total}"), fg3, false)
-    } else {
-        (app.view.title().trim().to_owned(), fg3, false)
-    };
-    (!text.is_empty()).then_some(Title { text, style, stays })
 }
 
 /// 开头的命令名（`/名字` 后面是空白或结尾，名字是已知的命令或 skill）的字节长度（Puffin `command_name`）。

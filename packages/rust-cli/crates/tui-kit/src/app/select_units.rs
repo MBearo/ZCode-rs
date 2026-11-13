@@ -3,6 +3,8 @@
 //! Puffin 的 `TranscriptView` 与旧界面的选区都用它，两个界面选中与复制的是同一段。
 //! 移植自 Puffin 的 shell/transcript.rs 的 `word_at`、`line_at`、`glyphs` 与 transcript/copy.rs
 //! （TranscriptView.scala）。
+use std::sync::Arc;
+
 use crate::app::widgets::playhead;
 use crate::render::StyledLine;
 use crate::render::line::Continuation;
@@ -202,14 +204,20 @@ fn jtrim(s: &str) -> &str {
 ///
 /// 修复原因（Scala）：以前每个屏幕行都用换行连接，拖选一段因宽度折成几行的文字，复制出的文字在每个折行处多了换行。排版
 /// 现在记下软换行（StyledLine.cont），复制时把它接回上一行。
+///
+/// 回答里的公式与 Mermaid 图（带 `Decor::copy` 的格子）复制成原文，见 [`copied_cells`]（用户决定 2026-11-12，
+/// docs/specs/rust-cli/tui-kit.md §3.5「复制」；以前复制出的是屏幕上的方框图与 Unicode 公式）。
 pub fn copy_text(ls: &[StyledLine], c1: usize, c2: usize) -> String {
     let mut rows: Vec<String> = Vec::new();
+    let mut said = Vec::new();
     let n = ls.len();
     for (i, line) in ls.iter().enumerate() {
         let until = if i + 1 == n { c2 + 1 } else { usize::MAX };
         match line.cont {
             Some(c) if i > 0 && !rows.is_empty() => {
-                let text = cell_text(line, c.at, until);
+                let Some(text) = copied_cells(line, c.at, until, &mut said) else {
+                    continue;
+                };
                 if let Some(r) = rows.last_mut() {
                     if c.space {
                         r.push(' ');
@@ -217,15 +225,24 @@ pub fn copy_text(ls: &[StyledLine], c1: usize, c2: usize) -> String {
                     r.push_str(&text);
                 }
             }
-            _ => rows.push(cell_text(line, if i == 0 { c1 } else { 0 }, until)),
+            _ => {
+                let from = if i == 0 { c1 } else { 0 };
+                let Some(text) = copied_cells(line, from, until, &mut said) else {
+                    continue;
+                };
+                rows.push(text);
+            }
         }
         if let Some(r) = rows.last_mut() {
             let kept = r.trim_end_matches(re_space).len();
             r.truncate(kept);
         }
     }
+    // 原文里的换行拆成行，再照常去掉行尾空白、只有半块边的行与共同的缩进。
     let kept: Vec<String> = rows
-        .into_iter()
+        .iter()
+        .flat_map(|r| r.split('\n'))
+        .map(|r| r.trim_end_matches(re_space).to_owned())
         .filter(|r| r.is_empty() || !jtrim(r).chars().all(|ch| ch == '▄' || ch == '▀'))
         .collect();
     let indent = kept
@@ -246,17 +263,52 @@ pub fn copy_text(ls: &[StyledLine], c1: usize, c2: usize) -> String {
         .join("\n")
 }
 
-/// 铺好的一行在格子 `[from, until)` 里的文字。
-pub fn cell_text(line: &StyledLine, from: usize, until: usize) -> String {
+/// `/export` 的行（docs/specs/rust-cli/tui-manage.md §3.1）：每一行全部的字，带原文的格子换成原文（同 [`copy_text`]：
+/// 每份原文只写一次，整行都被跳过的行不留），原文里的换行拆成行，每行去掉行尾空白。不接软折行、不去共同的缩进：导出一行
+/// 一行写屏幕上的行。
+pub fn copied_rows(ls: &[StyledLine]) -> Vec<String> {
+    let mut said = Vec::new();
+    ls.iter()
+        .filter_map(|line| copied_cells(line, 0, usize::MAX, &mut said))
+        .flat_map(|row| {
+            row.split('\n')
+                .map(|r| r.trim_end().to_owned())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// 铺好的一行在格子 `[from, until)` 里复制出的字：带原文（`Decor::copy`）的格子换成原文，每份原文只写一次（`said` 记着
+/// 写过的，按同一个 `Arc` 认），之后它的格子都跳过；所以只选了块或公式的一部分时也给整份原文。范围里有格子、却都是写过的
+/// 原文的格子时是 `None`：这一行整个属于已经写出的块，不留空行。
+fn copied_cells(
+    line: &StyledLine,
+    from: usize,
+    until: usize,
+    said: &mut Vec<Arc<str>>,
+) -> Option<String> {
     let mut out = String::new();
+    let (mut seen, mut wrote) = (false, false);
     let mut cell = 0;
     for sp in &line.spans {
         for cp in sp.text.chars() {
             if cell >= from && cell < until {
-                out.push(cp);
+                seen = true;
+                match &sp.decor.copy {
+                    Some(text) if said.iter().any(|s| Arc::ptr_eq(s, text)) => {}
+                    Some(text) => {
+                        said.push(Arc::clone(text));
+                        out.push_str(text);
+                        wrote = true;
+                    }
+                    None => {
+                        out.push(cp);
+                        wrote = true;
+                    }
+                }
             }
             cell += display_width(cp);
         }
     }
-    out
+    (wrote || !seen).then_some(out)
 }

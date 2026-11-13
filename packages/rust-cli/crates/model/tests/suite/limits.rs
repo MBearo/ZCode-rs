@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use rust_cli_kernel_api::model::{ModelError, QuerySource};
 use rust_cli_kernel_api::provider::{
-    Credential, EndpointQuery, ModelCapabilities, ModelEndpoint, ModelEndpoints, WireProtocol,
+    Credential, EndpointAccess, EndpointQuery, ModelCapabilities, ModelEndpoint, ModelEndpoints,
+    WireProtocol,
 };
 use rust_cli_kernel_api::side_request::SideSource;
 use rust_cli_model::{ProviderModel, RouteOptions};
@@ -86,6 +87,9 @@ impl ModelEndpoints for Patching {
                 ..ModelCapabilities::default()
             },
             renewable: false,
+            binding: None,
+            single_use: false,
+            access: EndpointAccess::default(),
         })
     }
 }

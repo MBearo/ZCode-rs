@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use rust_cli_kernel_api::mcp::McpTransportConfig;
+use rust_cli_kernel_api::mcp::{McpOAuth, McpTransportConfig};
 use serde_json::Value;
 
 use super::config::{McpScope, McpServer};
@@ -75,14 +75,63 @@ fn transport(
                 .into_iter()
                 .map(|(key, value)| (key, expand(&value)))
                 .collect();
-            Ok(if kind == "sse" {
+            let transport = if kind == "sse" {
                 McpTransportConfig::sse(url, headers)
             } else {
                 McpTransportConfig::http(url, headers)
+            };
+            // `oauth`（ext.md §3.12.1、§3.12.15）：`clientId`、`callbackPort`、`authServerMetadataUrl`、`scopes`；`xaa` 不认。
+            Ok(match config.get("oauth") {
+                Some(oauth) => transport.with_oauth(Some(oauth_config(oauth)?)),
+                None => transport,
             })
         }
         other => Err(format!("unsupported transport type \"{other}\"")),
     }
+}
+
+/// 元数据地址不是 https 时的文字（§3.12.15）。
+const METADATA_URL_NOT_HTTPS: &str = "authServerMetadataUrl must use https://";
+const HTTPS: &str = "https://";
+
+/// `mcpServers` 写法的 `oauth`（ext.md §3.12.15）：`clientId` 字符串；`callbackPort` 正整数；`authServerMetadataUrl` https 的 URL；
+/// `scopes` 非空字符串。形状不对是整个服务器不合法（同别的字段）。`callbackPort` 超过 65535 也不合法。
+fn oauth_config(oauth: &Value) -> Result<McpOAuth, String> {
+    let text = |field: &str| -> Result<Option<String>, String> {
+        match oauth.get(field) {
+            None => Ok(None),
+            Some(Value::String(text)) => Ok(Some(text.clone())),
+            Some(_) => Err(format!("oauth.{field} must be a string")),
+        }
+    };
+    let callback_port = match oauth.get("callbackPort") {
+        None => None,
+        Some(port) => Some(
+            port.as_u64()
+                .filter(|port| *port > 0)
+                .and_then(|port| u16::try_from(port).ok())
+                .ok_or_else(|| "oauth.callbackPort must be a positive port number".to_owned())?,
+        ),
+    };
+    let metadata_url = text("authServerMetadataUrl")?;
+    // URL 的其余形状在取元数据时才查（platform 解析它，ext.md §3.12.15）
+    if metadata_url
+        .as_deref()
+        .is_some_and(|url| !url.starts_with(HTTPS) || url.len() == HTTPS.len())
+    {
+        return Err(METADATA_URL_NOT_HTTPS.to_owned());
+    }
+    let scope = text("scopes")?;
+    if scope.as_deref() == Some("") {
+        return Err("oauth.scopes must not be empty".to_owned());
+    }
+    Ok(McpOAuth {
+        client_id: text("clientId")?.filter(|id| !id.is_empty()),
+        scope,
+        callback_port,
+        metadata_url,
+        ..McpOAuth::default()
+    })
 }
 
 /// 服务器表（`mcpServers` 的值）里的服务器，按名字排序；返回服务器与警告。

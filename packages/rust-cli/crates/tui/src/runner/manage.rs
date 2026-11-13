@@ -31,6 +31,16 @@ pub(super) enum ManageDone {
         path: String,
         result: Result<rust_cli_kernel_api::manage::DirectoryChanged, KernelError>,
     },
+    /// `/add-dir` 确认框之前的检查与命令的参数（permission-updates.md §6.1）。
+    DirectoryChecked {
+        path: String,
+        result: Result<rust_cli_kernel_api::manage::DirectoryChecked, KernelError>,
+    },
+    /// `/add-dir` 的结果与命令的参数（还没有会话时的草稿与记录用，session-dirs.md §5.1）。
+    DirectoryAdded {
+        path: String,
+        result: Result<rust_cli_kernel_api::manage::DirectoryAdded, KernelError>,
+    },
     /// `/mcp` 控制的前置快照（tui-manage.md §6.2）。
     McpPlanned {
         args: String,
@@ -41,6 +51,16 @@ pub(super) enum ManageDone {
         run: crate::ui::mcp_control::Run,
         infos: Result<Vec<McpServerInfo>, KernelError>,
         failed: Vec<(String, String)>,
+    },
+    /// 远程 MCP 服务器的 Sign in 开始了（tui-manage.md §6.5）：授权地址与完成的 future，或开始不了的原因。
+    McpSignInStarted {
+        name: String,
+        started: Result<rust_cli_kernel_api::manage::McpSignIn, KernelError>,
+    },
+    /// Sign in 结束：重连之后的状态，或失败的原因；被后一次 Sign in 丢下时 None。
+    McpSignedIn {
+        name: String,
+        result: Option<Result<McpServerInfo, String>>,
     },
     /// `/diff` 的未提交改动（tui-manage.md §4）。
     Diff(Result<rust_cli_kernel_api::env_git::GitDiff, KernelError>),
@@ -69,6 +89,21 @@ pub(super) fn touches_background(event: &KernelEvent) -> bool {
 }
 
 impl Loop<'_> {
+    /// `/add-dir` 的请求：视图的工作区与会话，还没有会话时带上草稿里的目录。
+    fn directory_request(
+        &self,
+        path: String,
+        remember: bool,
+    ) -> rust_cli_kernel_api::manage::AddDirectory {
+        rust_cli_kernel_api::manage::AddDirectory {
+            workspace: self.app.view.workspace().clone(),
+            session: self.outbox.session().map(|session| session.id().clone()),
+            path,
+            drafts: self.app.view.additional_directories().to_vec(),
+            remember,
+        }
+    }
+
     pub(super) fn manage(&mut self, manage: Manage) -> anyhow::Result<()> {
         match manage {
             // `/tasks`：打开任务卡，顺便重取一次快照（tui-tasks.md §3.1）。
@@ -89,8 +124,8 @@ impl Loop<'_> {
                     .boxed(),
                 );
             }
-            Manage::Usage => self.open_usage(),
-            Manage::UsageRange { range, seq } => self.usage_range(range, seq),
+            Manage::Stats => self.open_stats(),
+            Manage::StatsRange { range, seq } => self.stats_range(range, seq),
             // 先改名，再离开（tui-display.md §4.6）。改名的命令先进 actor 的队列。
             Manage::ClearNamed(name) => {
                 let name_args = name.clone();
@@ -117,8 +152,9 @@ impl Loop<'_> {
                     // 输入框的发送走 `submit`，该留下时留下。
                     self.submit(Command::Submit {
                         text,
-                        attachments: Vec::new(),
+                        extras: Default::default(),
                         delivery: Delivery::Queue,
+                        target: None,
                     });
                 }
             },
@@ -168,12 +204,56 @@ impl Loop<'_> {
                     .boxed(),
                 );
             }
+            Manage::AddDirectory(path) => {
+                let kernel = self.kernel.clone();
+                let request = self.directory_request(path.clone(), false);
+                self.pending.push(
+                    async move {
+                        Done::Manage(ManageDone::DirectoryChecked {
+                            path,
+                            result: kernel.check_directory(request).await,
+                        })
+                    }
+                    .boxed(),
+                );
+            }
+            Manage::ConfirmDirectory { path, remember } => {
+                let kernel = self.kernel.clone();
+                let request = self.directory_request(path.clone(), remember);
+                self.pending.push(
+                    async move {
+                        Done::Manage(ManageDone::DirectoryAdded {
+                            path,
+                            result: kernel.add_directory(request).await,
+                        })
+                    }
+                    .boxed(),
+                );
+            }
             Manage::McpControl(args) => {
                 let kernel = self.kernel.clone();
                 self.pending.push(
                     async move {
                         let servers = kernel.mcp_servers().await;
                         Done::Manage(ManageDone::McpPlanned { args, servers })
+                    }
+                    .boxed(),
+                );
+            }
+            Manage::McpSignIn(name) => {
+                // 同时只有一个：丢下前一个（它的本机监听随之关掉）。
+                if let Some((previous, cancel)) = self.mcp_sign_in.take() {
+                    cancel.cancel();
+                    self.app.info(crate::ui::mcp_sign_in::sign_in_cancelled(
+                        &previous,
+                        self.app.lang,
+                    ));
+                }
+                let kernel = self.kernel.clone();
+                self.pending.push(
+                    async move {
+                        let started = kernel.mcp_sign_in(name.clone()).await;
+                        Done::Manage(ManageDone::McpSignInStarted { name, started })
                     }
                     .boxed(),
                 );
@@ -283,16 +363,64 @@ impl Loop<'_> {
         );
     }
 
+    /// Sign in 开始了：打开浏览器（远程 shell 里不打开）、在 transcript 里给出地址，等完成（可被后一次丢下）。
+    fn mcp_sign_in_started(
+        &mut self,
+        name: String,
+        started: Result<rust_cli_kernel_api::manage::McpSignIn, KernelError>,
+    ) {
+        use crate::ui::mcp_sign_in::{self, Browser};
+        let lang = self.app.lang;
+        let sign_in = match started {
+            Ok(sign_in) => sign_in,
+            Err(error) => {
+                self.app
+                    .error(mcp_sign_in::sign_in_failed(&name, &error.to_string(), lang));
+                return;
+            }
+        };
+        // 与回答里的链接同一个打开方式（tui-select.md §10 的 `Opener`）。
+        let opened = match (&self.options.services.opener, self.options.ui.remote_shell) {
+            (Some(opener), false) => match opener.open(&sign_in.url) {
+                Ok(()) => Browser::Opened,
+                Err(error) => {
+                    tracing::warn!(%error, "could not open the browser for the MCP sign-in");
+                    Browser::Yourself
+                }
+            },
+            _ => Browser::Yourself,
+        };
+        self.app
+            .info(mcp_sign_in::signing_in(&name, &sign_in.url, opened, lang));
+        let cancel = tokio_util::sync::CancellationToken::new();
+        self.mcp_sign_in = Some((name.clone(), cancel.clone()));
+        let done = sign_in.done;
+        self.pending.push(
+            async move {
+                // 授权之后这个服务器不在内核里了（配置变了）：同以前「重连没有给出它的状态」
+                let result = cancel.run_until_cancelled(done).await.map(|done| {
+                    done.and_then(|info| {
+                        info.ok_or_else(|| format!("There's no MCP server named \"{name}\"."))
+                    })
+                });
+                Done::Manage(ManageDone::McpSignedIn { name, result })
+            }
+            .boxed(),
+        );
+    }
+
     pub(super) fn on_manage(&mut self, done: ManageDone) -> anyhow::Result<()> {
         let lang = self.app.lang;
         match done {
             ManageDone::Stopped { label, ack } => {
                 match ack {
-                    Ack::Accepted { .. } | Ack::Duplicate => self.app.info(match lang {
+                    Ack::Accepted { .. } | Ack::Duplicate { .. } => self.app.info(match lang {
                         i18n::Lang::En => format!("Stopped {label}"),
                         i18n::Lang::Zh => format!("已停止 {label}"),
                     }),
-                    Ack::Rejected { reason } => self.app.error(reason),
+                    Ack::Rejected { reason, .. } | Ack::OutcomeUnknown { reason } => {
+                        self.app.error(reason)
+                    }
                 }
                 // 面板、footer 与子代理列表随新的快照一起更新（修复线 F34：同一份快照）。
                 self.refresh_tasks();
@@ -353,10 +481,61 @@ impl Loop<'_> {
                 }
                 Err(error) => self.app.info(error.to_string()),
             },
+            // 有会话时目录随 `DirectoryAdded` 进视图、记录由 actor 提交（session-dirs.md §3.2）；还没有会话时加进新会话的草稿、
+            // 记录记在草稿里（同 `/cd`）。失败的文字是 runtime 给的（有会话时已经记进对话）。
+            ManageDone::DirectoryAdded { path, result } => match result {
+                Ok(added) => {
+                    let directory = added.directory.as_str().to_owned();
+                    if self.outbox.session().is_none() {
+                        self.app.view.add_draft_directory(added.directory);
+                        self.record_command(super::records::record(
+                            rust_cli_kernel_api::working_dirs::COMMAND,
+                            &path,
+                            rust_cli_kernel_api::working_dirs::added_record(
+                                &directory,
+                                &added.remembered,
+                            ),
+                            true,
+                        ));
+                    }
+                    self.app.info(crate::ui::add_dir::added(
+                        lang,
+                        &directory,
+                        &added.remembered,
+                    ));
+                }
+                Err(error) => self.app.info(error.to_string()),
+            },
+            // 能加：弹确认框（permission-updates.md §6.1）。用不了的文字是 runtime 给的（有会话时已经记进对话）。
+            ManageDone::DirectoryChecked { path, result } => match result {
+                Ok(checked) => self.app.ask_directory(path, checked.directory),
+                Err(error) => self.app.info(error.to_string()),
+            },
             ManageDone::McpPlanned { args, servers } => {
                 match crate::ui::mcp_control::plan(&args, &servers, lang) {
                     crate::ui::mcp_control::Plan::Say(text) => self.app.info(text),
                     crate::ui::mcp_control::Plan::Run(run) => self.mcp_run(run),
+                }
+            }
+            ManageDone::McpSignInStarted { name, started } => {
+                self.mcp_sign_in_started(name, started)
+            }
+            ManageDone::McpSignedIn { name, result } => {
+                if self
+                    .mcp_sign_in
+                    .as_ref()
+                    .is_some_and(|(current, _)| *current == name)
+                {
+                    self.mcp_sign_in = None;
+                }
+                match result {
+                    Some(Ok(info)) => self
+                        .app
+                        .info(crate::ui::mcp_sign_in::signed_in(&name, &info, lang)),
+                    Some(Err(reason)) => self
+                        .app
+                        .error(crate::ui::mcp_sign_in::sign_in_failed(&name, &reason, lang)),
+                    None => {}
                 }
             }
             ManageDone::McpControlled { run, infos, failed } => match infos {
@@ -385,7 +564,7 @@ impl Loop<'_> {
                         .info(crate::ui::slash_theme::theme_set(lang, choice)),
                     Err(reason) => self
                         .app
-                        .error(crate::ui::slash_theme::theme_failed(lang, &reason)),
+                        .preference_unsaved(crate::ui::preferences::Pref::Theme, &reason),
                 }
                 if let Some(next) = next {
                     self.manage(Manage::SetTheme(next))?;
@@ -393,15 +572,18 @@ impl Loop<'_> {
             }
             ManageDone::AutoCompactSaved { at, result } => self.auto_compact_saved(at, result),
             ManageDone::Planned { ack, text } => match ack {
-                Ack::Accepted { .. } | Ack::Duplicate => self.send(
+                Ack::Accepted { .. } | Ack::Duplicate { .. } => self.send(
                     Sent::Submit(String::new()),
                     Command::Submit {
                         text,
-                        attachments: Vec::new(),
+                        extras: Default::default(),
                         delivery: Delivery::Queue,
+                        target: None,
                     },
                 ),
-                Ack::Rejected { reason } => self.app.error(i18n::rejected(lang, &reason)),
+                Ack::Rejected { reason, .. } | Ack::OutcomeUnknown { reason } => {
+                    self.app.error(i18n::rejected(lang, &reason))
+                }
             },
         }
         Ok(())

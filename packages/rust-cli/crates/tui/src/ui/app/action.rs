@@ -74,6 +74,8 @@ pub enum Action {
     Clear,
     /// 复制这段文字（系统剪贴板与 OSC 52，tui-select.md §3.2）。
     Copy(String),
+    /// 单击了回答里的链接（tui-select.md §10）：入口的打开方式打开它（`Services::opener`）。
+    OpenLink(String),
     /// 复制鼠标选区：runner 先重画一次，再取选区文字（`clear` 为真时复制后清掉选区）。
     CopySelection {
         clear: bool,
@@ -96,10 +98,9 @@ pub enum Action {
     Rename(String),
     /// 不带名字的 `/rename`：会话 actor 用模型起名（titles.md §8）。
     GenerateName,
-    /// 数字的卡或上下文的页开着：问内核上下文的计数（tui-panels.md §4.1；只有一次在途，`runner/services.rs`）。
+    /// 设置显示 Status 或 Context：问内核上下文的计数与 Status 的事实（MCP、hooks、账号、分支）；runner 按各自的 wanted 决定问
+    /// 不问，各自只有一次在途（tui-panels.md §4.1，`runner/services.rs`）。
     CountContext,
-    /// 统计的页显示 Session：问它的事实（MCP、hooks、账号、分支；tui-panels.md §4.5，`runner/services.rs`）。
-    SessionFacts,
     /// `/locale <值>`：写回配置文件，成功后切换界面语言（tui.md §7.1）。
     SetLocale(crate::services::UiLocale),
     /// 浏览器授权登录（tui.md §7.2）。

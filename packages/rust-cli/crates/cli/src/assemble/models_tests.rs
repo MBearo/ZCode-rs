@@ -214,3 +214,179 @@ fn the_effort_flag_sets_the_new_session_level() {
         Some("max".to_owned())
     );
 }
+
+/// 只有内置配置、没有个人配置的平台层，注入了外部账号层（App 的 v5 模式，platform.md §12）。
+async fn hosted_platform(
+    home: &std::path::Path,
+) -> (
+    Arc<Platform>,
+    rust_cli_kernel_api::external_accounts::ExternalAccounts,
+) {
+    let paths = rust_cli_paths::StoragePaths::resolve(&Default::default(), home, home);
+    let origin = "http://127.0.0.1:9".to_owned();
+    let services = rust_cli_platform::AccountServices {
+        egress: Arc::new(
+            rust_cli_net::Egress::new(rust_cli_net::NetworkPolicy::default())
+                .await
+                .unwrap(),
+        ),
+        clock: Arc::new(rust_cli_kernel_api::testing::ManualClock::new(0)),
+        origins: rust_cli_platform::AccountOrigins {
+            zcode_api: format!("{origin}/api/v1"),
+            zai_api: origin.clone(),
+            bigmodel_team_plans: format!("{origin}/coding-plan/team/plans"),
+            bigmodel_api: origin,
+            client_version: "0.0.0-test".to_owned(),
+            usage_quota_url: None,
+        },
+        keys: std::sync::Arc::new(rust_cli_platform::testing::MemoryKeyStore::default()),
+    };
+    let secret = rust_cli_platform::CredentialSecret {
+        explicit: secret("test-secret"),
+        explicit_file: None,
+        platform: rust_cli_platform::node_platform().to_owned(),
+        home: home.to_string_lossy().into_owned(),
+        username: "dev".to_owned(),
+    };
+    let accounts = rust_cli_kernel_api::external_accounts::ExternalAccounts::new();
+    let platform =
+        Platform::new(&paths, &secret, services).with_external_accounts(accounts.clone());
+    (Arc::new(platform), accounts)
+}
+
+/// 有外部账号层时的组装（App 的 v5 模式）：缺省模型跟着格子（platform.md §12.2）。
+async fn following(
+    home: &std::path::Path,
+) -> (
+    Assembled,
+    Arc<Platform>,
+    rust_cli_kernel_api::external_accounts::ExternalAccounts,
+) {
+    let (platform, accounts) = hosted_platform(home).await;
+    let assembled = assemble(
+        platform.clone(),
+        &Override {
+            base_url: None,
+            api_key: None,
+            model: None,
+        },
+        &Assumptions::default(),
+        (None, None),
+        Some(accounts.clone()),
+    )
+    .await;
+    (assembled, platform, accounts)
+}
+
+/// 平台层读的内置配置（这些测试不给显式文件：随包的一份），Host 推的账号层带它的摘要才对得上（22 §15.1）。
+const BUNDLED_BUILTIN: &str =
+    rust_cli_base::include_lf!("../../../platform/assets/zcode-builtin.json");
+
+/// Host 推的一份账号层：摘要是平台层读的那份内置配置的。
+fn layer(
+    grants: rust_cli_kernel_api::external_accounts::AccountGrants,
+) -> rust_cli_kernel_api::external_accounts::AccountLayer {
+    rust_cli_kernel_api::external_accounts::AccountLayer {
+        builtin_digest: rust_cli_base::hash::sha256_hex(BUNDLED_BUILTIN.as_bytes()),
+        grants,
+    }
+}
+
+fn individual_plan() -> rust_cli_kernel_api::external_accounts::AccountGrants {
+    rust_cli_kernel_api::external_accounts::AccountGrants::from([(
+        "account:zai-individual-coding-plan".to_owned(),
+        rust_cli_kernel_api::external_accounts::AccountGrant {
+            entitled: true,
+            current: Some(true),
+            models: None,
+        },
+    )])
+}
+
+/// 跟随的缺省模型（`wait`，App 当场等第一份）：返回定下的缺省与它的任务作用域（丢了作用域任务就停）。
+async fn followed_default(
+    assembled: Assembled,
+    home: &std::path::Path,
+) -> (DefaultModel, rust_cli_base::TaskScope) {
+    let memory =
+        rust_cli_paths::StoragePaths::resolve(&Default::default(), home, home).default_model();
+    default_model(assembled.selection, memory, true, Instant::now()).await
+}
+
+/// 等缺省模型变成 `provider`（读的一方每次读现值）：跟随的任务重新选要读目录（文件 IO），测试按短间隔看，最多 5 s。
+async fn until_default_is(default: &DefaultModel, provider: &str) {
+    let seen = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while default.current().provider != provider {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(seen.is_ok(), "the default stayed {:?}", default.current());
+}
+
+/// 缺陷修复（22 §2.3 第 1 条）：App 的 v5 模式等 Host 的第一份账号层再选缺省模型；选不出时不写晚到原因（以前写死在模型端口里，之后每个请求都报它）。
+/// 之后买了套餐：账号模型进目录，端点照样取得到。
+#[tokio::test]
+async fn the_default_waits_for_the_host_account_layer_and_never_latches_a_reason() {
+    let home = tempfile::tempdir().unwrap();
+    let (assembled, platform, accounts) = following(home.path()).await;
+    assert!(matches!(assembled.selection, Chosen::Following(_)));
+    let late = assembled.late.clone();
+    let waiting = tokio::spawn({
+        let home = home.path().to_path_buf();
+        async move { followed_default(assembled, &home).await }
+    });
+    tokio::task::yield_now().await;
+    assert!(!waiting.is_finished(), "waits for the first account layer");
+    // 第一份：没有可用的账号套餐 → 选不出模型
+    accounts.set(layer(Default::default()));
+    let (default, _scope) = waiting.await.unwrap();
+    assert!(default.current().provider.is_empty());
+    assert!(late.get().is_none(), "no latched reason");
+    accounts.set(layer(individual_plan()));
+    let catalog = platform.catalog().await;
+    assert!(
+        catalog
+            .models
+            .iter()
+            .any(|model| model.provider == "account:zai-individual-coding-plan"),
+        "{catalog:?}"
+    );
+}
+
+/// 同上（22 §3.5 第 6 项）：缺省模型按 Host 的第一份账号层选。选之前测试先把目录读几遍：不等账号层的写法这时已经选完（空），等的写法还在等。
+#[tokio::test]
+async fn the_default_is_chosen_from_the_first_account_layer() {
+    let home = tempfile::tempdir().unwrap();
+    let (assembled, platform, accounts) = following(home.path()).await;
+    let waiting = tokio::spawn({
+        let home = home.path().to_path_buf();
+        async move { followed_default(assembled, &home).await }
+    });
+    for _ in 0..3 {
+        let _ = platform.catalog().await;
+        tokio::task::yield_now().await;
+    }
+    accounts.set(layer(individual_plan()));
+    let (default, _scope) = waiting.await.unwrap();
+    assert_eq!(
+        default.current().provider,
+        "account:zai-individual-coding-plan"
+    );
+}
+
+/// 修 bug（ACCOUNT-OVERLAY 报的，platform.md §12.2）：启动后才登录的用户，进程级的缺省模型（任务工具的开关、旁路请求的兜底）跟着账号层换。
+/// 以前只按第一份定一次，一直是空的，直到 App 重启。
+#[tokio::test]
+async fn the_default_follows_a_later_account_layer() {
+    let home = tempfile::tempdir().unwrap();
+    let (assembled, _platform, accounts) = following(home.path()).await;
+    accounts.set(layer(Default::default()));
+    let (default, _scope) = followed_default(assembled, home.path()).await;
+    assert!(default.current().provider.is_empty(), "no plan at start");
+    accounts.set(layer(individual_plan()));
+    until_default_is(&default, "account:zai-individual-coding-plan").await;
+    // 退出登录：又是空的
+    accounts.set(layer(Default::default()));
+    until_default_is(&default, "").await;
+}

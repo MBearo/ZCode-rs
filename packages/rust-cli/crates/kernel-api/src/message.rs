@@ -19,6 +19,16 @@ pub enum ContentBlock {
     },
     Image {
         source: ImageSource,
+        /// 用户附上的图片是哪个文件（[`MediaOrigin`]）；粘贴的、工具读出的没有。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<MediaOrigin>,
+    },
+    /// 用户附上的 PDF（docs/specs/rust-cli/session-lifecycle.md §10.41）：`source` 与图片同一种写法，`media_type` 是
+    /// `application/pdf`；线格式同 tool_result 里的 [`ToolResultContent::Document`]。
+    Document {
+        source: ImageSource,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<MediaOrigin>,
     },
     Thinking {
         thinking: String,
@@ -52,6 +62,30 @@ pub enum ContentBlock {
         tool_use_id: String,
         content: Value,
     },
+}
+
+/// 用户附上的媒体是哪个文件（docs/specs/rust-cli/session-lifecycle.md §10.47）：模型不收这种媒体时占位里的名字、落库的 file part 的
+/// 文件名与来源、预览找这一轮写下的 Artifact。不进模型请求。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaOrigin {
+    /// 文件名：本机附上的是路径的最后一段，上传的是上传时的名字。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
+    /// 本机附上时界面给的路径（原样）；上传的没有。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+impl MediaOrigin {
+    /// 图片的占位里的名字（Node 的 `source.placeholder`）：本机的是路径，上传的是文件名。
+    pub fn image_label(&self) -> Option<&str> {
+        self.path.as_deref().or(self.file_name.as_deref())
+    }
+
+    /// PDF 的占位里的名字（Node 的 `block.name ?? source.placeholder`）：文件名，再取路径。
+    pub fn document_label(&self) -> Option<&str> {
+        self.file_name.as_deref().or(self.path.as_deref())
+    }
 }
 
 /// 图片来源。大图不内联在消息里，用 Artifact 引用，在发给模型的一侧物化（§6 规则 10）。
@@ -129,6 +163,10 @@ pub enum UserOrigin {
     /// 压缩摘要。
     CompactSummary,
 }
+
+/// 输出上限（或上下文窗口用满）之后的续写提示的来源（[`UserOrigin::Meta`] 的 `source`，落库的值）：它之后的那条 assistant
+/// 接着前一条往下写。前端据此把续写接进同一段正文（docs/specs/rust-cli/query.md 的 ①）。
+pub const OUTPUT_LIMIT_RESUME_SOURCE: &str = "max_output_tokens_recovery";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UserMessage {
@@ -260,6 +298,18 @@ const USER_ROLE_SOURCES: &[&str] = &[
     "cowork_memory_context",
     "account_memory_recall",
     "artifact_opening_prefetch",
+    // 用户引用的材料（session-lifecycle.md §10.14）：是用户自己的内容，不折进 system 消息（v4 把它接在用户正文里）。
+    crate::input_extras::QUOTE_SOURCE,
+    // 用户上传的文字（session-lifecycle.md §10.41）：同引用，是用户给的材料；只有它、正文为空的输入靠它成为那一条 user 消息。
+    crate::input_extras::PROMPT_ATTACHMENT_SOURCE,
+    // 修 bug（context.md §15.8）：页面状态是网页给的不可信数据，以前不在表里，支持对话中间 system 的模型下去掉包装成了
+    // `role: system` 轮，等于让网页写 system 文字。输入材料一律 user 角色（槽位 A5，同 Node 留在 user 侧）。
+    crate::input_extras::PAGE_STATE_SOURCE,
+    // `@` 插件的引用（context.md §15.11）：只有标识符的输入材料，同上 user 角色（Node 在支持中途 system 的模型下升成 system 轮，
+    // 登记差异）。
+    crate::frontend_prompt::PLUGIN_REFERENCE_SOURCE,
+    // 侧聊边界（session-lifecycle.md §10.58）：v4 在侧聊的新问题之前输出 user `<system-reminder>`、不走对话中间的 system 消息，与问题同一条 user 消息。
+    crate::store::side_chat::SOURCE,
 ];
 
 /// attachment 在 `text` 之后的内容块所在的 `data` 成员（docs/specs/rust-cli/tui-input.md §1.3）。
@@ -347,6 +397,31 @@ impl Message {
             Self::System(SystemMessage::CompactBoundary(boundary)) => &boundary.id,
             Self::System(SystemMessage::Interrupted { id }) => id,
         }
+    }
+
+    /// 这条消息在存储里所在的那条消息（docs/specs/rust-cli/node-store.md §5.5）：工具结果随它的 assistant 落库与读回，压缩边界随它的摘要，
+    /// 其余的消息就是自己。按 id 读历史的一段（`StoreQueries::history`）给的是这些 id。
+    pub fn record(&self) -> &MessageId {
+        match self {
+            Self::User(UserMessage {
+                origin: UserOrigin::ToolResult { assistant },
+                ..
+            }) => assistant,
+            Self::System(SystemMessage::CompactBoundary(boundary)) => &boundary.summary,
+            _ => self.id(),
+        }
+    }
+
+    /// 这条消息里的工具调用（只有 assistant 有）：fork 按它们找复制范围里调用的记录（session-lifecycle.md §10.57）。
+    pub fn tool_uses(&self) -> impl Iterator<Item = &ToolUseId> {
+        let blocks: &[ContentBlock] = match self {
+            Self::Assistant(assistant) => &assistant.content,
+            _ => &[],
+        };
+        blocks.iter().filter_map(|block| match block {
+            ContentBlock::ToolUse { id, .. } => Some(id),
+            _ => None,
+        })
     }
 }
 

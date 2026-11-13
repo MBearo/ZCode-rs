@@ -34,7 +34,12 @@ impl Doing {
             QueryEvent::Delta { .. }
             | QueryEvent::ToolStarted { .. }
             | QueryEvent::ToolFinished { .. } => None,
-            QueryEvent::ToolProgress { .. } => return None,
+            // 块的开始（工作线 F147）不改变活动：子代理不转出它（`ChildSink::emit`），随后的增量照旧清掉活动。工具进度与提示
+            // （Stop hook 到了上限）不改变活动；执行覆盖的退回只在主线程（子代理的请求不带退回规则）。
+            QueryEvent::BlockStart { .. }
+            | QueryEvent::ToolProgress { .. }
+            | QueryEvent::Notice { .. }
+            | QueryEvent::ExecutionFellBack { .. } => return None,
             QueryEvent::ModelNotice { notice } => match notice {
                 ModelNotice::Retrying {
                     attempt,

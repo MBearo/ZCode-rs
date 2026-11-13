@@ -18,6 +18,8 @@ use rust_cli_kernel_api::machine::Commands;
 use tokio_util::sync::CancellationToken;
 
 use rust_cli_base::names::vars;
+use rust_cli_base::plugin::{expand_plain_options, mentions_options};
+use rust_cli_base::shell::single_quote;
 
 use crate::config::{CommandHook, HookShell};
 use crate::result::Raw;
@@ -64,51 +66,64 @@ pub(crate) fn task_id(operation: &OperationId) -> ShellTaskId {
     ))
 }
 
-fn single_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', r"'\''"))
-}
-
-/// 插件目录的环境变量（`CLAUDE_PLUGIN_ROOT` 与 `ZCODE_PLUGIN_ROOT` 两套名字都给，与 ext 的 MCP 配置变量相同）。
-const PLUGIN_ROOT_VARS: [&str; 2] = [vars::CLAUDE_PLUGIN_ROOT, vars::ZCODE_PLUGIN_ROOT];
-
-/// 插件的 hook：命令里的插件目录变量先换成插件目录。
+/// 插件的 hook：命令里的插件目录与数据目录变量先换掉（两种形式都换，同 Node `expandPluginVariables`）。
 fn plugin_expand(text: &str, hook: &CommandHook) -> String {
-    match &hook.plugin_root {
-        Some(root) => PLUGIN_ROOT_VARS.iter().fold(text.to_owned(), |text, var| {
-            text.replace(&format!("${{{var}}}"), root)
-        }),
+    match &hook.plugin {
+        Some(plugin) => plugin.expand_paths(text),
         None => text.to_owned(),
     }
 }
 
 /// shell 形式原样交给 shell（变量由 shell 从 [`hook_env`] 的环境展开）；exec 形式（`args`）每一项加单引号，参数里的
 /// 项目目录与会话 ID 变量先替换（Node `expandPluginVariables`；会话 ID 是 F42 加的）。插件的 hook 在两种形式里都先
-/// 替换插件目录变量。
-pub(crate) fn command_line(hook: &CommandHook, project_dir: &str, session: Option<&str>) -> String {
+/// 替换插件目录与数据目录变量；`${user_config.KEY}` 只在 exec 形式里换成非敏感的值（docs/specs/rust-cli/ext.md §4.10）。
+///
+/// PLUG-P0：shell 形式里写了 `${user_config.*}`、exec 形式引用了敏感键或没有值的键时这个 hook 不运行（返回错误文字）：
+/// 值被 shell 再解释一遍会变成命令注入，敏感值放进命令行会出现在进程列表里。
+pub(crate) fn command_line(
+    hook: &CommandHook,
+    project_dir: &str,
+    session: Option<&str>,
+) -> Result<String, String> {
     let Some(args) = &hook.args else {
-        return plugin_expand(&hook.command, hook);
+        if let Some(plugin) = &hook.plugin
+            && mentions_options(&hook.command)
+        {
+            return Err(format!(
+                "Hook from plugin {} references ${{user_config.*}} in a shell-form command. Use the exec form (\"args\") or read ${}_<KEY> from the hook's environment",
+                plugin.id,
+                vars::ZCODE_PLUGIN_OPTION
+            ));
+        }
+        return Ok(plugin_expand(&hook.command, hook));
     };
-    let expand = |text: &str| {
+    let expand = |text: &str| -> Result<String, String> {
         let text = PROJECT_DIR_VARS
             .iter()
             .fold(plugin_expand(text, hook), |text, var| {
                 text.replace(&format!("${{{var}}}"), project_dir)
             });
-        match session {
+        let text = match session {
             Some(session) => SESSION_ID_VARS.iter().fold(text, |text, var| {
                 text.replace(&format!("${{{var}}}"), session)
             }),
             None => text,
+        };
+        match &hook.plugin {
+            Some(plugin) => expand_plain_options(&text, &plugin.options)
+                .map_err(|error| format!("Hook from plugin {}: {error}", plugin.id)),
+            None => Ok(text),
         }
     };
-    std::iter::once(&hook.command)
+    let parts = std::iter::once(&hook.command)
         .chain(args)
-        .map(|part| single_quote(&expand(part)))
-        .collect::<Vec<_>>()
-        .join(" ")
+        .map(|part| expand(part).map(|part| single_quote(&part)))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(parts.join(" "))
 }
 
-/// hook 进程额外的环境变量：项目目录与会话 ID（两套名字，按 Node）；插件的 hook 另有插件目录。
+/// hook 进程额外的环境变量：项目目录与会话 ID（两套名字，按 Node）；插件的 hook 另有插件目录、数据目录、id、名字与
+/// 配置值（ext.md §4.10）。
 ///
 /// 修复线 F42：以前只有 `ZCODE_PROJECT_DIR`，插件读 `$CLAUDE_PROJECT_DIR` 时是空的；Node 两套都给。
 fn hook_env(
@@ -125,10 +140,8 @@ fn hook_env(
             env.insert(var.to_owned(), session.to_owned());
         }
     }
-    if let Some(root) = &hook.plugin_root {
-        for var in PLUGIN_ROOT_VARS {
-            env.insert(var.to_owned(), root.clone());
-        }
+    if let Some(plugin) = &hook.plugin {
+        env.extend(plugin.hook_env());
     }
     env
 }
@@ -149,6 +162,10 @@ pub(crate) async fn run(run: CommandRun<'_>, cancel: CancellationToken) -> Raw {
         Origin::Agent { session, .. } => Some(session.as_str().to_owned()),
         Origin::User { session } => session.as_ref().map(|session| session.as_str().to_owned()),
     };
+    let line = match command_line(run.hook, &project_dir, session.as_deref()) {
+        Ok(line) => line,
+        Err(error) => return Raw::Failed(error),
+    };
     let request = StartCommand {
         timeout_ms: Some(run.timeout_ms),
         shell: match run.hook.shell {
@@ -162,11 +179,7 @@ pub(crate) async fn run(run: CommandRun<'_>, cancel: CancellationToken) -> Raw {
                 env: hook_env(run.hook, &project_dir, session.as_deref()),
             },
         },
-        ..StartCommand::new(
-            command_line(run.hook, &project_dir, session.as_deref()),
-            EnvPath::new(project_dir.clone()),
-            task_id(&operation),
-        )
+        ..StartCommand::new(line, EnvPath::new(project_dir.clone()), task_id(&operation))
     };
     let mut events = match run
         .commands

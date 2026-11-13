@@ -126,3 +126,35 @@ async fn the_conversation_goes_to_a_file_or_the_clipboard() {
     let text = read(&env, &format!("/Users/dev/project/{name}")).await;
     assert!(text.contains("   world"));
 }
+
+/// `/export` 写回答里公式与 Mermaid 图的原文（tui-manage.md §3.1，tui-kit.md §3.5「复制」，用户决定 2026-11-12）。修改前
+/// 写的是屏幕上的 Unicode 公式与方框图。
+#[tokio::test(flavor = "multi_thread")]
+async fn the_export_writes_formulas_and_diagrams_as_their_source() {
+    let reply = "Roots $\\alpha^2$:\n\n$$\nx=\\frac{1}{2}\n$$\n\n```mermaid\nflowchart LR\n    A[Ask] --> B[Reply]\n```\n\nDone.";
+    let model = GatedModel::scripted(vec![text_response(&[reply])]);
+    let env = env();
+    let setup = Setup {
+        environments: environments(env.clone()),
+        ..Setup::default()
+    };
+    let check = env.clone();
+    with_ui(model, setup, |mut ui| async move {
+        ui.submit("hello there");
+        ui.wait("the reply", |s| idle(s, "Done.")).await;
+        ui.submit("/export math");
+        ui.wait_for("Exported to ~/project/math.txt").await;
+        let text = read(&check, "/Users/dev/project/math.txt").await;
+        assert!(text.contains("   Roots $\\alpha^2$:"), "{text}");
+        assert!(text.contains("   $$\n   x=\\frac{1}{2}\n   $$\n"), "{text}");
+        assert!(
+            text.contains("   ```mermaid\n   flowchart LR\n       A[Ask] --> B[Reply]\n   ```\n"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("x=─") && !text.contains("│ Ask │") && !text.contains("α²"),
+            "{text}"
+        );
+    })
+    .await;
+}

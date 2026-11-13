@@ -144,7 +144,8 @@ fn forks_round_trip() {
         mode: PermissionMode::Default,
         plan: true,
     });
-    round_trip(&ForkReceipt { copied: 3 });
+    round_trip(&ForkReceipt::Created { copied: 3 });
+    round_trip(&ForkReceipt::Existing);
 }
 
 /// 写下续写占位的命令（session-lifecycle.md §6.3.1，F79）：没有字段。

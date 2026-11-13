@@ -20,11 +20,14 @@
 //! | [`peers`] | 跨会话通信的包装、回执与工具结果的固定句子（`prompts/peers/`） |
 //! | [`monitor`] | Monitor 的结果、事件、说明与随开关多出的句子（`prompts/monitor/`，F83） |
 //! | [`notification`] | 后台命令与 Monitor 的终态通知（`<task-notification>`，F131 从 query 移来） |
+//! | [`input_material`] | 附件给模型的写法：上传的文字与附件占位（CTX-P05 从 kernel-api 移来；App 的文字在 `prompts/app/`，归 cli 的 App 前端层） |
 
 pub mod agents;
+pub mod auto_mode;
 pub mod commands;
 pub mod compact;
 pub mod goal;
+pub mod input_material;
 pub mod loops;
 pub mod models;
 pub mod monitor;

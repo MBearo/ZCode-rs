@@ -2,58 +2,120 @@
 
 use std::sync::Arc;
 
-use rust_cli_kernel_api::abort::{Abort, AbortReason};
 use rust_cli_kernel_api::env_shell;
 use rust_cli_kernel_api::ids::{AgentId, SessionId, TraceId};
 use rust_cli_kernel_api::message::{ContentBlock, Message, UserMessage, UserOrigin};
 use rust_cli_kernel_api::metering::CallStatus;
-use rust_cli_kernel_api::model::{ModelSelection, QuerySource};
+use rust_cli_kernel_api::model::{ModelPort, ModelSelection, QuerySource, effort_level};
 use rust_cli_kernel_api::orchestration::{QueryError, QueryRequest, QueryStop, ToolRegistry};
 use rust_cli_kernel_api::permission::PermissionMode;
 use rust_cli_kernel_api::run_ledger::RunLedger;
 use rust_cli_kernel_api::store::entry_kinds;
 use rust_cli_kernel_api::store::{Fact, SessionKind, SessionMeta, StoreError};
+use rust_cli_kernel_api::turn_execution::{RunExecution, TurnExecution};
 use tokio_util::sync::CancellationToken;
 
 use crate::Core;
 use crate::child::{ChildSink, Parent, tool_use_blocks};
 use crate::context::SubagentContext;
-use crate::live::{AgentState, LiveAgent};
-use crate::report::{self, Ending, Report};
+use crate::live::{AgentState, LiveAgent, Stop};
+use crate::report::{self, Ending, Report, StoppedBy};
 use crate::routing;
 use crate::runs::{RunInfo, Tracked};
 use crate::toolset::{FilteredTools, ToolRule};
 
-/// 子代理的模型：定义里的模型 ID（`inherit` 与缺省继承父运行），`effort` 参数优先于定义。provider 与账号连接
-/// （Team Plan 的团队项目，工作线 F49）都跟父运行：同一个团队项目、换一个模型。
-pub(crate) fn selection(
-    parent: &ModelSelection,
-    model: Option<&str>,
-    effort: Option<String>,
-) -> ModelSelection {
-    let mut selection = match model.filter(|model| *model != "inherit") {
+/// 子代理的模型：定义里的模型 ID（`inherit` 与缺省继承父运行，连档位一起；换了模型时档位是缺省）。effort 意图由
+/// [`selections`] 对档。provider 与账号连接（Team Plan 的团队项目，工作线 F49）都跟父运行：同一个团队项目、换一个模型。
+pub(crate) fn selection(parent: &ModelSelection, model: Option<&str>) -> ModelSelection {
+    match model.filter(|model| *model != "inherit") {
         Some(model) => ModelSelection {
             connection: parent.connection.clone(),
             ..ModelSelection::new(parent.provider.clone(), model.to_owned())
         },
         None => parent.clone(),
+    }
+}
+
+/// 子代理跟随的执行覆盖（agents.md §4.1）：沿用父运行模型的子代理（fork、定义没写模型
+/// 或写 `inherit`）在父运行还没退回时用它的执行选择与凭据引用；不带退回规则，照常重试。父运行已经退回、或定义指定了
+/// 别的模型时没有（用会话的模型：加速 provider 的目录里只有卡的模型）。
+pub(crate) fn execution(
+    parent: &RunInfo,
+    (fork, model): (bool, Option<&str>),
+) -> Option<TurnExecution> {
+    let active = parent.execution.as_ref()?.active()?;
+    if !fork && model.is_some_and(|model| model != "inherit") {
+        return None;
+    }
+    Some(TurnExecution {
+        selection: active.selection.clone(),
+        credential: active.credential.clone(),
+        fallback: None,
+    })
+}
+
+/// 子代理的选择与执行覆盖（agents.md §2、§4.1）。`intent` 是 effort 意图（Agent 的 `effort` 优先于定义的 `effort`）：
+/// 两个选择各按自己可选的档位对一次（kernel-api `effort_level`，model-options.md §12.2），对不上时不改（沿用父运行的模型时是
+/// 父运行的档位）。fork
+/// 总用父运行的模型与档位（`effort` 忽略）。
+///
+/// 修 bug（D3）：以前意图原样写进选择，glm-5.1（`disabled`、`enabled`）上 `effort: high` 让子代理的请求报
+/// `reasoning level high is not offered`，子代理失败。
+pub(crate) async fn selections(
+    model: &dyn ModelPort,
+    parent: &RunInfo,
+    (fork, declared): (bool, Option<&str>),
+    intent: Option<&str>,
+) -> (ModelSelection, Option<TurnExecution>) {
+    let mut followed = execution(parent, (fork, declared));
+    if fork {
+        return (parent.selection.clone(), followed);
+    }
+    let chosen = with_effort(model, selection(&parent.selection, declared), intent).await;
+    if let Some(followed) = followed.as_mut() {
+        followed.selection = with_effort(model, followed.selection.clone(), intent).await;
+    }
+    (chosen, followed)
+}
+
+/// 把 effort 意图对到这个选择可选的档位；没有意图或对不上时不改。
+async fn with_effort(
+    model: &dyn ModelPort,
+    mut selection: ModelSelection,
+    intent: Option<&str>,
+) -> ModelSelection {
+    let Some(intent) = intent else {
+        return selection;
     };
-    if effort.is_some() {
-        selection.reasoning = effort;
+    let offered = model.reasoning_levels(&selection).await;
+    if let Some(level) = effort_level(intent, offered.as_deref()) {
+        selection.reasoning = Some(level);
     }
     selection
 }
 
-/// 子代理的模式：定义里的 `permissionMode` 覆盖父运行；bypassPermissions 只在父也是 bypass 时生效
-/// （授权检查）。
+/// 子代理的模式（agents.md §4.1.3）：`parent` 是父会话**此刻**的模式，`declared` 是定义的
+/// `permissionMode`。没有声明时跟父会话；父会话在宽松的模式里时仍用父会话的（声明更严的模式不把父会话已经放开的收回）；
+/// 声明的完全访问只在父会话也是完全访问时生效（授权检查）；其余用声明的。
 pub(crate) fn mode(parent: PermissionMode, declared: Option<PermissionMode>) -> PermissionMode {
     match declared {
-        Some(PermissionMode::BypassPermissions) if parent != PermissionMode::BypassPermissions => {
-            parent
-        }
-        Some(mode) => mode,
         None => parent,
+        Some(_) if lenient(parent) => parent,
+        Some(PermissionMode::BypassPermissions) => parent,
+        Some(mode) => mode,
     }
+}
+
+/// 定义的 `permissionMode` 不覆盖的父模式（`bypassPermissions` / `acceptEdits` / `auto`）；自主（guarded，同完全访问、
+/// 只在危险命令前问）也算（agents.md §4.1.3，用户决定 2026-11-12）。
+fn lenient(mode: PermissionMode) -> bool {
+    matches!(
+        mode,
+        PermissionMode::BypassPermissions
+            | PermissionMode::AcceptEdits
+            | PermissionMode::Auto
+            | PermissionMode::Guarded
+    )
 }
 
 fn user(core: &Core, text: &str, origin: UserOrigin) -> Message {
@@ -74,8 +136,9 @@ async fn commit(
     ledger: &mut RunLedger,
     facts: Vec<Fact>,
 ) -> Result<(), StoreError> {
-    let batch = ledger.batch(None, facts, core.ports.ids.as_ref());
+    let batch = ledger.batch(None, facts, || core.ports.ids.turn());
     let turn = batch.turn.clone();
+
     core.ports.store.commit(session, batch).await?;
     ledger.committed(turn);
     Ok(())
@@ -103,8 +166,6 @@ pub(crate) async fn create(
         trace: TraceId::new(agent.root.as_str()),
         created_at_ms: core.ports.clock.now_ms(),
     };
-    core.ports.store.create(meta).await?;
-    inherit_directory(core, &agent).await;
     let first = user(core, prompt, UserOrigin::Human);
     let mut facts = vec![
         Fact::ModelSelected {
@@ -131,12 +192,14 @@ pub(crate) async fn create(
     facts.push(Fact::MessageAppended {
         message: first.clone(),
     });
+    // 子会话和初始事实在同一事务提交（pg-store.md §3）。
     let mut ledger = RunLedger::new(None);
-    commit(core, &agent.child, &mut ledger, facts).await?;
-    agent.state = AgentState::Running {
-        abort: Abort::new(),
-        mailbox: Vec::new(),
-    };
+    let batch = ledger.batch(None, facts, || core.ports.ids.turn());
+    let turn = batch.turn.clone();
+    core.ports.store.create(meta, batch).await?;
+    ledger.committed(turn);
+    inherit_directory(core, &agent).await;
+    agent.state = AgentState::running(Vec::new());
     core.live.insert(agent.clone());
     let messages = with_prefix(&agent, vec![first]);
     Ok((agent, Opening { messages, ledger }))
@@ -195,10 +258,11 @@ pub(crate) struct Finished {
     pub(crate) error: Option<QueryError>,
 }
 
-fn abort_of(agent: &LiveAgent) -> Abort {
+/// 这次运行的停止句柄：条目里的那一个（TaskStop 与用户的停止经 `Live::stop` 停的就是它）。
+fn stop_of(agent: &LiveAgent) -> Stop {
     match &agent.state {
-        AgentState::Running { abort, .. } => abort.clone(),
-        AgentState::Parked { .. } | AgentState::Finished(_) => Abort::new(),
+        AgentState::Running { stop, .. } => stop.clone(),
+        AgentState::Parked { .. } | AgentState::Finished(_) => Stop::default(),
     }
 }
 
@@ -234,7 +298,7 @@ pub(crate) async fn drive(
         depth = agent.depth,
         "subagent started"
     );
-    let abort = abort_of(agent);
+    let stop = stop_of(agent);
     // 这次运行开头的 user 消息是列表的最后一条（新建时是 prompt，续跑时是追加的消息）。
     let prompt = messages
         .last()
@@ -250,12 +314,12 @@ pub(crate) async fn drive(
             parent,
         )
         .with_ledger(ledger)
-        .asking(&agent.definition.agent_type, agent.asks.clone())
+        .asking(agent.asked_by(), agent.asks.clone())
         .with_core(core.clone()),
     );
     let result = match core.registry() {
         Some(registry) => {
-            run_loop(core, agent, registry, messages, sink.clone(), abort, cancel).await
+            run_loop(core, agent, registry, messages, sink.clone(), &stop, cancel).await
         }
         // 主线程的注册表已随内核释放（R1-13）：不带工具空跑没有意义，按失败结束。
         None => Err(QueryError::Unsupported {
@@ -281,7 +345,8 @@ pub(crate) async fn drive(
     let tool_uses = earlier + run_tool_uses;
     let mut text = report::final_text(last.as_ref());
     let (ending, error) = match result {
-        Ok(QueryStop::Aborted) => (Ending::Killed, None),
+        // 被停：停止者在停止命令进来时记在停止句柄上，随中止带进终态（agents.md §5）
+        Ok(QueryStop::Aborted) => (Ending::Killed(stop.by()), None),
         Ok(QueryStop::ApiError { message } | QueryStop::Blocked { message }) => {
             // 子循环以一条 API 错误消息结束，它就是最后的文本。
             if text.is_empty() {
@@ -333,7 +398,7 @@ async fn run_loop(
     registry: Arc<dyn ToolRegistry>,
     messages: Vec<Message>,
     sink: Arc<ChildSink>,
-    abort: Abort,
+    stop: &Stop,
     cancel: Option<CancellationToken>,
 ) -> Result<QueryStop, QueryError> {
     // fork：主线程的整份注册表与主线程的 system（同对照实现，修复线 L-A，agents.md §8.1.2）。
@@ -368,6 +433,15 @@ async fn run_loop(
         max_turns: agent.definition.max_turns,
         // 子代理的缺省机器（R3，remote-exec.md §20.6）：派生时 Agent 的 `machine`。
         default_machine: agent.machine.clone(),
+        // 会话级的资源（MCP 连接）用派生它的顶层会话那一份（工作线 F145）。
+        root: Some(agent.root.clone()),
+        // 派生它的运行不许用的工具，这里照样不许用（session-lifecycle.md §10.15）。
+        disallowed_tools: agent.disallowed_tools.clone(),
+        additional_directories: agent.additional_directories.clone(),
+        preferences: agent.preferences,
+        prompt: agent.prompt.clone(),
+        // 派生时跟随的执行覆盖（§4.1）：请求按它的选择与引用发；子会话的模型仍是 `selection`
+        execution: agent.execution.clone().map(RunExecution::new),
         ..QueryRequest::new(
             agent.child.clone(),
             core.ports.ids.run(),
@@ -382,14 +456,16 @@ async fn run_loop(
         &runner,
         request,
         sink.clone(),
-        abort.clone(),
+        stop.abort().clone(),
     );
     tokio::pin!(run);
     match cancel {
         Some(cancel) => tokio::select! {
             result = &mut run => result,
+            // 前台：父调用被取消（父回合被停）。不是用户停了这个子代理，模型之后可以续跑它（agents.md §6）；前台子代理没有通知，
+            // 这个值不出现在文字里
             () = cancel.cancelled() => {
-                abort.abort(AbortReason::User);
+                stop.stop(StoppedBy::CallCancelled);
                 run.await
             }
         },

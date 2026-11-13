@@ -19,7 +19,7 @@ pub enum CommandResult {
     /// 没有要带回的。
     #[default]
     Done,
-    /// `Fork` 与 `ForkFromInput`：分出的新会话（两种 fork 同一种回执）。
+    /// `Fork`、`ForkFromInput`、`ForkFromInputAs` 与 `SideChatAs`：分出的新会话（几种 fork 同一种回执）。
     Forked(Forked),
     /// `GenerateName`：起的名字与给用户的说明（`Session renamed to: …`，或新的改名先落地时的说明）。
     Renamed { name: String, message: String },
@@ -37,8 +37,17 @@ pub enum CommandResult {
     Stopped { message: String },
     /// `ChangeDirectory` 与 `ChangeDirectoryRecorded`：会话 actor 的判定（docs/specs/rust-cli/tui-manage.md §7.1）。
     Directory(DirectoryOutcome),
+    /// `AddDirectory`：会话 actor 的判定（docs/specs/rust-cli/session-dirs.md §3.2）。
+    DirectoryAddition(crate::working_dirs::Addition),
     /// `BackgroundForeground`：转到后台的前台命令数。
     Backgrounded { count: usize },
+    /// 命令要的状态已经成立，什么都没做（指名停止一个已经结束的回合，session-lifecycle.md §10.5）。
+    Unchanged,
+    /// `Interrupt` 中止了一个回合（§10.7）：停止之后仍在队列的输入与随这个回合取消的输入。
+    Halted {
+        queued: Vec<crate::ids::CommandId>,
+        cancelled: Vec<crate::ids::CommandId>,
+    },
 }
 
 impl CommandResult {
@@ -51,7 +60,7 @@ impl CommandResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Forked {
     pub session: SessionId,
-    /// 复制到原会话的哪一条（含）；什么都没复制时为 None。
+    /// 复制到原会话的哪一条（含）；什么都没复制、或侧聊（按边界分，不按一条消息，session-lifecycle.md §10.58）时为 None。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub through: Option<MessageId>,
     /// 复制了几条消息。

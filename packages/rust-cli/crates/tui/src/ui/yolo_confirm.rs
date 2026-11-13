@@ -36,17 +36,14 @@ pub struct YoloConfirm {
 
 impl App {
     /// 显式入口要切到 `mode`（tui.md §7.8）：从别的模式切到完全访问时弹确认框、不发命令（框已经开着时什么都不做，
-    /// 不叠框、不重置）；其余照旧 `SetMode`，`announce` 时先提示（`/mode` 的入口）。
-    pub(super) fn switch_mode(&mut self, mode: PermissionMode, announce: bool) -> Option<Action> {
+    /// 不叠框、不重置）；其余照旧 `SetMode`。
+    pub(super) fn switch_mode(&mut self, mode: PermissionMode) -> Option<Action> {
         let full = PermissionMode::BypassPermissions;
         if mode == full && self.view.mode() != full {
             if !matches!(self.overlay, Some(Overlay::YoloConfirm(_))) {
                 self.overlay = Some(Overlay::YoloConfirm(YoloConfirm::default()));
             }
             return None;
-        }
-        if announce {
-            self.mode_switched(mode);
         }
         Some(Action::SetMode(mode))
     }

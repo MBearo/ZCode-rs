@@ -159,6 +159,7 @@ fn a_256_color_pool_interns_the_nearest_cells() {
     let d = Decor {
         underline: Color::TrueColor(99, 168, 248),
         link: "https://example.com".to_owned(),
+        copy: None,
     };
     let lid = pool.intern(Style::UNDERLINE, &d);
     assert_eq!(pool.decor_of(lid).underline, Color::Indexed(75));

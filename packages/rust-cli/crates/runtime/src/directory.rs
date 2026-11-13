@@ -3,7 +3,6 @@
 
 use rust_cli_kernel_api::env::{EnvError, EnvPath};
 use rust_cli_kernel_api::env_files::{FileKind, PathStyle, StatFile};
-use rust_cli_kernel_api::ids::CommandId;
 use rust_cli_kernel_api::machine::{EnvInfo, Files, Shell};
 use rust_cli_kernel_api::manage::{ChangeDirectory, DirectoryChanged, DirectoryOutcome};
 use rust_cli_kernel_api::session_api::{Ack, Command, CommandEnvelope, CommandResult, KernelError};
@@ -118,7 +117,7 @@ async fn refuse(kernel: &LocalKernel, request: &ChangeDirectory, refused: Refuse
         use rust_cli_kernel_api::session_api::Kernel;
         if let Ok(handle) = kernel.open_session(session).await {
             let envelope = CommandEnvelope {
-                id: CommandId::new(format!("cmd_cd_record_{}", kernel.ports.ids.operation())),
+                id: kernel.ports.ids.command(),
                 command: Command::RecordLocalCommand {
                     record: record(&request.path, refused.recorded, true),
                 },
@@ -167,7 +166,7 @@ pub(crate) async fn change(
     let handle = kernel.open_session(session).await?;
     // 命令 ID 只要在会话里唯一：取注入的 Ids 给的操作 ID。
     let envelope = CommandEnvelope {
-        id: CommandId::new(format!("cmd_cd_{}", kernel.ports.ids.operation())),
+        id: kernel.ports.ids.command(),
         // 移动成功时的记录（对照实现的 system 显示：命令输入与 `Moved to <粗体目录>`，排在说明文字之前，修复线 L-A）。
         command: Command::ChangeDirectoryRecorded {
             root: root.clone(),
@@ -211,13 +210,16 @@ pub(crate) async fn change(
             | CommandResult::Rewound { .. }
             | CommandResult::Restored { .. }
             | CommandResult::Stopped { .. }
-            | CommandResult::Backgrounded { .. }) => {
+            | CommandResult::Backgrounded { .. }
+            | CommandResult::DirectoryAddition(_)
+            | CommandResult::Unchanged
+            | CommandResult::Halted { .. }) => {
                 Err(failed(format!("unexpected /cd receipt: {other:?}")))
             }
         },
         // 运行中或会话已关闭：actor 给的就是给用户看的文字。
-        Ack::Rejected { reason } => Err(failed(reason)),
-        Ack::Duplicate => Err(failed("the /cd command was already handled".to_owned())),
+        Ack::Rejected { reason, .. } | Ack::OutcomeUnknown { reason } => Err(failed(reason)),
+        Ack::Duplicate { .. } => Err(failed("the /cd command was already handled".to_owned())),
     }
 }
 

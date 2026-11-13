@@ -25,11 +25,9 @@ impl App {
     ) {
         self.view
             .in_flight_mut()
-            .send(rust_cli_kernel_api::session_api::QueuedInput {
-                command,
-                text,
-                delivery,
-            });
+            .send(rust_cli_kernel_api::session_api::QueuedInput::new(
+                command, text, delivery,
+            ));
     }
 
     /// 栈上有没有消息（等这个回合结束的排队输入，与等回合结束的 `/clear`、`/resume`，`bottom::queue` 画的那些）。
@@ -113,8 +111,10 @@ impl App {
             self.open_find(false);
             return Some(None);
         }
-        // ⇥：回合进行中把草稿排到这个回合结束之后，其他时候同 ⏎；空草稿什么也不做（Puffin「发出的消息」的「两条车道」）。
-        // 面板开着时的 ⇥ 是补全，在这之前处理（`keys.rs`）。
+        // ⇥：回合进行中把草稿排到这个回合结束之后（Puffin「发出的消息」的「两条车道」）；空闲时与空草稿什么也不做。面板开着时
+        // 的 ⇥ 是补全，在这之前处理（`keys.rs`）。
+        //
+        // 修改原因（用户决定 2026-11-12，tui.md §5.1）：以前空闲时 ⇥ 同 ⏎ 发出草稿，本想补全时按 ⇥，消息就发走了。
         if key.code == KeyCode::Tab && !ctrl && !alt {
             // `/rename ` 后面的 ghost 是现在的名字：⇥ 把草稿换成 `/rename 名字`，接着改（Puffin `rename_ghost`）。
             let text = self.composer.area.text().to_owned();
@@ -125,11 +125,11 @@ impl App {
                 self.composer.set_text(&draft);
                 return Some(None);
             }
-            return Some(if self.composer.area.text().trim().is_empty() {
-                None
-            } else {
-                self.submit_in(true)
-            });
+            return Some(
+                (self.running() && !self.composer.area.text().trim().is_empty())
+                    .then(|| self.submit_in(true))
+                    .flatten(),
+            );
         }
         // 输入框为空、栈上有消息：⌫ 取回最新的一条（Puffin「发出的消息」的「取回」）。
         if matches!(key.code, KeyCode::Backspace)

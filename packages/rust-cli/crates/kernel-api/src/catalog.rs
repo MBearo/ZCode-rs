@@ -25,6 +25,33 @@ pub struct SessionCatalog {
     pub agents: Vec<String>,
     /// 用户可调用的 skill。
     pub skills: Vec<String>,
+    /// 加载好的插件，按加载顺序（headless 的 `system/init`，docs/specs/rust-cli/ext.md §4.14）。
+    #[serde(default)]
+    pub plugins: Vec<PluginInfo>,
+    /// 插件的加载错误。
+    #[serde(default)]
+    pub plugin_errors: Vec<PluginLoadError>,
+}
+
+/// 加载好的一个插件（stream-json 的形状：名字、目录、`<name>@<marketplace>`、版本）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginInfo {
+    pub name: String,
+    pub path: String,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+/// 一条插件加载错误：`kind` 是开放集合里的类型名（`path-not-found` 等）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginLoadError {
+    pub plugin: String,
+    pub kind: String,
+    pub message: String,
+    /// 整件没加载的 `--plugin-dir` 的目录。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 /// 工作区的一个 agent 类型（[`crate::session_api::Kernel::agent_definitions`]，docs/specs/rust-cli/agents.md §8 的

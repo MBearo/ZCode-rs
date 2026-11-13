@@ -85,6 +85,8 @@ pub(crate) struct Inputs<'a> {
     /// 配置文件来源的规则来自的文件（来源、种类、路径）与 `--add-dir`：设置的 Permissions 段（tui-manage.md §1.2）。
     pub rule_files: Vec<(RuleSource, RuleBehavior, String)>,
     pub add_dirs: Vec<String>,
+    /// 访问钥匙串之前的提示（macOS，platform.md §13.12）；别的平台没有。
+    pub keychain: Option<Arc<dyn rust_cli_tui::KeychainNotices>>,
 }
 
 /// 界面用到的环境变量：色深、语言、终端种类、复用器、SSH、滚轮。

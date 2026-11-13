@@ -4,7 +4,8 @@
 //! - 结果按加入顺序交付：并发安全的调用之间按完成先后，但不越过一个仍在执行的不安全调用；
 //! - Bash 出错不取消其余调用（执行器没有 sibling error，R4 F3）；
 //! - 中断：用户中断时全部换成拒绝结果；提交新输入引起的中断只取消 `InterruptBehavior::Cancel` 的工具；
-//! - 每次执行前先经 sink 登记操作意图（spec §6 规则 3）。
+//! - 每次执行前先经 sink 登记操作意图（spec §6 规则 3）；
+//! - 每个调用的上下文带这一步的对话摘录（这一步的历史与同一个回复里更早的调用，query.md §1.6.1）。
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -13,6 +14,7 @@ use futures_util::future::{BoxFuture, FutureExt, join};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use rust_cli_kernel_api::abort::AbortReason;
 use rust_cli_kernel_api::checkpoint::DISPLAY_KEY;
+use rust_cli_kernel_api::classifier::{EarlierCall, RunTranscript};
 use rust_cli_kernel_api::env::Origin;
 use rust_cli_kernel_api::ids::{MessageId, ToolUseId};
 use rust_cli_kernel_api::message::{
@@ -21,7 +23,7 @@ use rust_cli_kernel_api::message::{
 use rust_cli_kernel_api::metering::{CallStatus, ToolCall};
 use rust_cli_kernel_api::orchestration::{QueryEvent, ToolExecution};
 use rust_cli_kernel_api::tool::{InterruptBehavior, Tool, ToolOutput, ToolUseContext};
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -79,6 +81,8 @@ struct Tracked {
     started_at: Option<u64>,
     /// 找不到、但它的 MCP 服务器在首次连接：执行时先等工具出现（ext.md §3.8，修复线 F36）。
     waits_for_mcp: bool,
+    /// 这个调用的对话摘录：加入时定（`earlier` 是加入顺序在它前面的调用），与开工、完成的先后无关。
+    transcript: Arc<RunTranscript>,
 }
 
 pub(crate) struct ToolBatch {
@@ -89,6 +93,8 @@ pub(crate) struct ToolBatch {
     mcp_waited: Arc<AtomicU64>,
     /// 本批有工具的 hook 要求停止（`continue: false`，hooks.md §6）：结果都提交后以 `hook_stopped` 结束。
     stop_requested: bool,
+    /// 这一步发给模型的消息的快照：第一个调用加入时取，同一个回复的调用共用（query.md §1.6.1）。
+    history: Option<Arc<[Message]>>,
 }
 
 fn text_output(text: String) -> ToolOutput {
@@ -100,13 +106,17 @@ fn text_output(text: String) -> ToolOutput {
 }
 
 /// 工具结束后才被中止时给模型的结果：中断文本。工具已经写完的文件仍要能回退（写入
-/// 前已把文件记进 file history），所以带上原输出的 checkpoint，只带它（session-lifecycle.md §4.2）。
+/// 前已把文件记进 file history），所以带上原输出的 checkpoint（session-lifecycle.md §4.2）。
 /// 以前整个输出被换掉，这次写入的 checkpoint 随之丢失。
+/// 同理，已经起了的后台工作（后台命令、子代理）仍在跑：带上说明它的 `background`（K-W1，§10.28），否则会话 actor 记不下它的
+/// 开始，它的终态到了也对不上。其余界面数据不带。
 fn interrupted(text: String, real: &ToolOutput) -> ToolOutput {
     let mut output = text_output(text);
-    let checkpoint = &real.display[DISPLAY_KEY];
-    if !checkpoint.is_null() {
-        output.display = json!({ DISPLAY_KEY: checkpoint });
+    for key in [DISPLAY_KEY, rust_cli_kernel_api::background::DISPLAY_KEY] {
+        let kept = &real.display[key];
+        if !kept.is_null() {
+            output.display[key] = kept.clone();
+        }
     }
     output
 }
@@ -119,10 +129,32 @@ impl ToolBatch {
             running: FuturesUnordered::new(),
             mcp_waited: Arc::default(),
             stop_requested: false,
+            history: None,
         }
     }
 
-    pub(crate) fn add(&mut self, id: ToolUseId, name: String, input: Value, assistant: MessageId) {
+    /// 加入一个调用。`history` 是这一步发给模型的消息：流式期间不变（assistant 与结果在流结束之后才提交）。
+    pub(crate) fn add(
+        &mut self,
+        (id, name, input): (ToolUseId, String, Value),
+        assistant: MessageId,
+        history: &[Message],
+    ) {
+        let transcript = Arc::new(RunTranscript {
+            history: self
+                .history
+                .get_or_insert_with(|| Arc::from(history))
+                .clone(),
+            earlier: self
+                .tools
+                .iter()
+                .map(|tool| EarlierCall {
+                    id: tool.id.clone(),
+                    name: tool.name.clone(),
+                    input: tool.input.clone(),
+                })
+                .collect(),
+        });
         let tool = self.scope.parts.tools.find(&name);
         // 找不到、它的服务器在首次连接时排成不可并发的调用，执行时再等。
         let waits_for_mcp = tool.is_none() && mcp_wait::connecting(&self.scope, &name);
@@ -152,6 +184,7 @@ impl ToolBatch {
             status,
             started_at: None,
             waits_for_mcp,
+            transcript,
         });
         self.process_queue();
     }
@@ -241,16 +274,18 @@ impl ToolBatch {
         tracked.started_at = Some(started_at);
         let scope = self.scope.clone();
         let cancel = self.scope.abort.token().child_token();
-        let (id, name, input) = (
-            tracked.id.clone(),
-            tracked.name.clone(),
-            tracked.input.clone(),
-        );
+        let call = Call {
+            id: tracked.id.clone(),
+            name: tracked.name.clone(),
+            input: tracked.input.clone(),
+            transcript: tracked.transcript.clone(),
+        };
+        // 开工时读的时钟：计量（`Tracked.started_at`）与 `ToolStarted` 用同一个值（session-lifecycle.md §10.37）
         let run = match (tracked.tool.clone(), tracked.waits_for_mcp) {
-            (Some(tool), _) => execute(scope, tool, id, name, input, cancel).boxed(),
+            (Some(tool), _) => execute(scope, tool, call, started_at, cancel).boxed(),
             (None, true) => {
                 let waited = self.mcp_waited.clone();
-                execute_when_connected(scope, id, name, input, cancel, waited).boxed()
+                execute_when_connected(scope, call, started_at, cancel, waited).boxed()
             }
             (None, false) => return,
         };
@@ -301,7 +336,13 @@ impl ToolBatch {
             before,
             after,
             prevent_continuation,
+            interrupt,
         } = execution;
+        // PermissionRequest hook 的拒绝要求中止整个回合（hooks.md §6.2）：同用户的停止，这次调用自己也按被中止交付（结果是
+        // 拒绝的文字，hook 的 message 不进模型）。执行管线只有这次调用的取消，所以由这里中止回合；`Abort` 只认第一次。
+        if interrupt {
+            self.scope.abort.abort(AbortReason::User);
+        }
         // 被中止的调用只交付拒绝结果，不带执行管线的其他消息与停止请求；写入的 checkpoint 保留。
         let (output, before, after, status) = match self.abort_text(&self.tools[index]) {
             Some(text) => (
@@ -335,6 +376,8 @@ impl ToolBatch {
             .emit(QueryEvent::ToolFinished {
                 tool_use: tracked.id.clone(),
                 output: output.clone(),
+                // 被中止的调用只交付拒绝结果（上面的 `abort_text`）：告诉会话它是取消，不是失败（session-lifecycle.md §10.17）
+                cancelled: matches!(status, CallStatus::Cancelled),
             })
             .await;
         let message = self.result(&tracked.id, &tracked.assistant, output);
@@ -412,35 +455,47 @@ fn log_finished(scope: &RunScope, tracked: &Tracked, output: &ToolOutput, call: 
     );
 }
 
+/// 一个要执行的调用。
+struct Call {
+    id: ToolUseId,
+    name: String,
+    input: Value,
+    transcript: Arc<RunTranscript>,
+}
+
 /// 找不到、它的 MCP 服务器在首次连接的调用：先等工具出现（ext.md §3.8），找到了照常执行，否则回 `No such tool
 /// available`。等的时候被中止时给中断文本，用户中断由 [`ToolBatch::complete`] 照常换成拒绝结果。
 async fn execute_when_connected(
     scope: Arc<RunScope>,
-    id: ToolUseId,
-    name: String,
-    input: Value,
+    call: Call,
+    started_at: u64,
     cancel: CancellationToken,
     waited: Arc<AtomicU64>,
 ) -> ToolExecution {
-    match mcp_wait::wait_for_tool(&scope, &name, &waited, &cancel).await {
-        Some(tool) => execute(scope, tool, id, name, input, cancel).await,
+    match mcp_wait::wait_for_tool(&scope, &call.name, &waited, &cancel).await {
+        Some(tool) => execute(scope, tool, call, started_at, cancel).await,
         None if cancel.is_cancelled() => {
             ToolExecution::output(text_output(texts::REJECT_MESSAGE.to_owned()))
         }
-        None => ToolExecution::output(text_output(texts::no_such_tool(&name))),
+        None => ToolExecution::output(text_output(texts::no_such_tool(&call.name))),
     }
 }
 
-/// 执行一个调用：登记意图 → 通知开始 → 执行管线（进度同时转发）。管线排在结果前后的消息一并交出。
+/// 执行一个调用：登记意图 → 通知开始 → 执行管线（进度同时转发）。管线排在结果前后的消息一并交出。`started_at` 是开工时读的时钟。
 async fn execute(
     scope: Arc<RunScope>,
     tool: Arc<dyn Tool>,
-    id: ToolUseId,
-    name: String,
-    input: Value,
+    Call {
+        id,
+        name,
+        input,
+        transcript,
+    }: Call,
+    started_at: u64,
     cancel: CancellationToken,
 ) -> ToolExecution {
     // 不再先落库操作意图（工作线 F119）：没有读者，执行侧也不按 operationId 重放。
+    // owner epoch 来自会话（云端会话持有租约，deployment.md §9；本机是 LOCAL）。
     let operation = scope.parts.operations.next(
         scope.workspace.environment.clone(),
         Origin::Agent {
@@ -455,6 +510,9 @@ async fn execute(
             tool_use: id.clone(),
             name,
             input: input.clone(),
+            // 修 bug（TOOL-TIME，session-lifecycle.md §10.37）：以前开工的事件不带时刻，前端的工具行没有开工的时刻；计量另读的时钟只进了库。
+            // 现在用计量的同一次读，活会话与冷读（tool part 的 `time.start`）同值。
+            started_at,
         })
         .await;
     // 会话现在的模式与工作目录：一次读取（工作线 F134：以前分两次问会话 actor）。
@@ -464,8 +522,14 @@ async fn execute(
         run: scope.run.clone(),
         tool_use: id.clone(),
         agent: scope.agent.clone(),
+        // 修 bug（21-request-auth.md §14）：以前上下文只有子会话，子代理里的工具发的旁路请求（WebSearch、WebFetch、prompt hook）经宿主
+        // 取凭据时找不到会话。顶层会话随上下文交给工具与它的 hook 事件。
+        root: scope.nested_root(),
         workspace: view.workspace,
-        mode: view.mode,
+        mode: view.execution.effective(),
+        additional_directories: view.additional_directories,
+        session_rules: view.session_rules,
+        tools: scope.tools.clone(),
         cancel,
         // 缺省机器（R3，remote-exec.md §20.6）：主线程是本机，子代理是派生时给的机器；执行管线再按调用的 `machine` 换。
         machine: scope.default_machine_env(),
@@ -474,6 +538,7 @@ async fn execute(
         interactions: scope.sink.clone(),
         session_ops: scope.sink.clone(),
         operation,
+        transcript: Some(transcript),
     };
     let (progress, mut updates) = mpsc::channel(PROGRESS);
     let run = scope.parts.executor.execute(tool, input, context, progress);
@@ -501,3 +566,15 @@ mod message_tests;
 #[cfg(test)]
 #[path = "executor_checkpoint_tests.rs"]
 mod checkpoint_tests;
+
+#[cfg(test)]
+#[path = "executor_interrupt_tests.rs"]
+mod interrupt_tests;
+
+#[cfg(test)]
+#[path = "executor_root_tests.rs"]
+mod root_tests;
+
+#[cfg(test)]
+#[path = "executor_transcript_tests.rs"]
+mod transcript_tests;

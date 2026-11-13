@@ -88,21 +88,14 @@ impl Field {
         Field::new(self.text[..self.cursor].to_owned(), self.cursor)
     }
 
-    /// 光标前一个词的开头（先跳过空白）。
+    /// 光标前一个词的开头。词的边界与输入框同一份（tui-input.md §5）：以前按空白分，`a-b` 是一个词，输入框里是两个。
     fn word_start(&self) -> usize {
-        let head = &self.text[..self.cursor];
-        let trimmed = head.trim_end();
-        trimmed.rfind(char::is_whitespace).map_or(0, |i| {
-            i + trimmed[i..].chars().next().map_or(1, char::len_utf8)
-        })
+        crate::ui::line_edit::word_start(&self.text, self.cursor)
     }
 
-    /// 光标后一个词的末尾（先跳过空白）。
+    /// 光标后一个词的末尾。
     fn word_end(&self) -> usize {
-        let tail = &self.text[self.cursor..];
-        let lead = tail.len() - tail.trim_start().len();
-        let rest = &tail[lead..];
-        self.cursor + lead + rest.find(char::is_whitespace).unwrap_or(rest.len())
+        crate::ui::line_edit::word_end(&self.text, self.cursor)
     }
 
     pub fn word_left(&self) -> Field {
@@ -118,5 +111,12 @@ impl Field {
         let mut text = self.text.clone();
         text.replace_range(from..self.cursor, "");
         Field::new(text, from)
+    }
+
+    pub fn cut_word_right(&self) -> Field {
+        let to = self.word_end();
+        let mut text = self.text.clone();
+        text.replace_range(self.cursor..to, "");
+        Field::new(text, self.cursor)
     }
 }

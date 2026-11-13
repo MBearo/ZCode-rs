@@ -7,8 +7,8 @@
 //
 // 证明：读出三条记录、不抛异常；会话、排序、来源分类、模型、回复的汇总与失败那次的错误都按 App 的映射读出；
 // 工作线 F93（model-io.md §4.2）：Node 形状的回复字段——App 读出回复文字、工具调用（名字与参数）、停止原因（AI SDK 的
-// 统一值）与用量（IN / OUT）。消息与工具名本工程不写（App 显示为空，model-io.md §4.3）。文件里有 `full`（失败的那次）与
-// `delta`（重发与下一步）。
+// 统一值）与用量（IN / OUT）。消息与工具名本工程不写（App 显示为空，model-io.md §4.3）。文件里有 `full`（失败的那次与下一步）
+// 与 `delta`（重发）。
 import { spawn } from "node:child_process";
 import { mkdir, readFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -106,9 +106,9 @@ export async function checkModelIo({ nodeRoot, base, expectEqual, zcode }) {
       ZCODE_DATA_BASE_DIR: home,
       ZCODE_MODEL_BASE_URL: url,
       ZCODE_API_KEY: "sk-interop-model-io",
-      // GLM 按 opus 的卡片形状（支持对话中间的 system，工作线 F121）：环境与日期在 system 消息里，缓存断点落在它上面，第一条
-      // user 消息到下一步不变，重发与下一步都是增量（最长公共前缀 ≥ 1，model-io.md §3.3）。没有这个形状的模型只有一条
-      // user 消息、断点在它的最后一块，下一步断点移走、没有公共前缀，那一条是全文（F121 实测）。
+      // 对话中间的 system 照配置（MODEL-OPTIONS 的 MO-1，model-options.md §12.1）：127.0.0.1 不命中站点规则，GLM 不支持它，
+      // 环境与日期的提醒并进 user 消息，断点在它的最后一块；下一步断点移走、没有公共前缀，那一条是全文（F121 实测）。重发与
+      // 上一次相同，是增量（最长公共前缀 ≥ 1，model-io.md §3.3）。F121 到 MO-1 之间 GLM 强制支持，下一步也是增量。
       ZCODE_MODEL: GLM_5_3,
     };
     result = await run(zcode, ["-p", "list the docs", "--session-id", SESSION], env, work);
@@ -120,9 +120,9 @@ export async function checkModelIo({ nodeRoot, base, expectEqual, zcode }) {
   const file = join(home, ".zcode/cli/debug", `model-io-${taskId}.jsonl`);
   const raw = (await readFile(file, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
   expectEqual(
-    "model-io: the raw records are compacted like Node's (the failed one in full, then deltas)",
+    "model-io: the raw records are compacted like Node's (the failed one in full, its retry a delta, the next step in full)",
     raw.map((record) => record.request.bodyMessagesKind),
-    ["full", "delta", "delta"],
+    ["full", "delta", "full"],
   );
   const services = (path) =>
     import(pathToFileURL(join(nodeRoot, "packages/services/src", path)).href);

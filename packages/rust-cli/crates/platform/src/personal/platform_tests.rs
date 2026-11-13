@@ -32,6 +32,7 @@ fn golden() -> Value {
 fn golden_secret() -> CredentialSecret {
     CredentialSecret {
         explicit: Some(RedactedString::new(golden()["secret"].as_str().unwrap())),
+        explicit_file: None,
         platform: "linux".to_owned(),
         home: "/Users/dev".to_owned(),
         username: "dev".to_owned(),
@@ -290,7 +291,10 @@ async fn an_app_location_is_reused() {
         let value = login["location"]["value"].as_str().unwrap().to_owned();
         harness
             .store()
-            .mutate(|credentials| credentials.set(&key, &value))
+            .mutate(|credentials| {
+                credentials.set(&key, &value);
+                Ok(())
+            })
             .await
             .unwrap();
         assert!(listed(&harness, &provider(name)).await, "{name}");
@@ -444,12 +448,13 @@ async fn a_manual_key_wins_over_the_app_login_without_a_subscription_check() {
     harness
         .store()
         .mutate(|credentials| {
-            credentials.set(&format!("account-provider:{zai}:identity"), identity)?;
-            credentials.set(&format!("account-provider:{zai}:auth-source"), "manual")?;
+            credentials.set(&format!("account-provider:{zai}:identity"), identity);
+            credentials.set(&format!("account-provider:{zai}:auth-source"), "manual");
             credentials.set(
                 &format!("account-provider:coding-plan:{zai}:account:{identity}:api-key"),
                 "sk-manual",
-            )
+            );
+            Ok(())
         })
         .await
         .unwrap();
@@ -478,7 +483,10 @@ async fn a_rejected_token_is_not_retried_after_the_zcode_jwt_changed() {
     // App 的账号范围含 zcodejwttoken：它变了之后，旧令牌的 401 不拿新范围重发。
     harness
         .store()
-        .mutate(|credentials| credentials.set("zcodejwttoken", "zcode-jwt-2"))
+        .mutate(|credentials| {
+            credentials.set("zcodejwttoken", "zcode-jwt-2");
+            Ok(())
+        })
         .await
         .unwrap();
     let message = match harness

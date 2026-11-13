@@ -90,15 +90,6 @@ string_id!(
     ShellTaskId
 );
 
-/// 会话 owner 的租约版本。存储与执行环境拒绝旧版本的写入；本地只有一个 owner，恒为 1。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct OwnerEpoch(pub u64);
-
-impl OwnerEpoch {
-    pub const LOCAL: Self = Self(1);
-}
-
 /// 消息 ID 里创建毫秒的 36 进制位数上限（11 位够到公元 5 千年以后；更长的不是本格式）。
 const MAX_CREATED_MS_DIGITS: usize = 11;
 /// 消息 ID 里创建毫秒的进制。

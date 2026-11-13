@@ -33,6 +33,8 @@ impl PermissionGate for FixedGate {
 
     async fn local_rules_committed(&self, _: &WorkspaceRef) {}
 
+    async fn session_rules_committed(&self, _: &crate::ids::SessionId, _: &WorkspaceRef) {}
+
     async fn check_rules(
         &self,
         _: &dyn Tool,

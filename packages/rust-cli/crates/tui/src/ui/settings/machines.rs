@@ -8,14 +8,63 @@ use rust_cli_tui_kit::app::widgets::settings::{Applies, Ink, Part};
 
 use super::machine_words as words;
 use super::page::{Act, Ctx, ItemRow, Page, Row, TextRow, View};
-use crate::machines::{ConnectStep, MachineRow, MachineStatus};
+use crate::machines::{ConnectStep, MachineFailure, MachineRow, MachineStatus};
+use crate::ui::i18n::Lang;
+use crate::ui::i18n_machines as said;
 
 /// 添加页的表单的键。
 pub const SSH: &str = "nm.ssh";
 pub const NAME: &str = "nm.name";
 pub const DIR: &str = "nm.dir";
-pub const NEEDS_TARGET: &str = "Needs an SSH target.";
-const CONNECTS: &str = "Checks the machine, uploads the executor if needed, and connects.";
+
+pub fn needs_target(l: Lang) -> &'static str {
+    l.pick("Needs an SSH target.", "需要一个 SSH 目标。")
+}
+
+fn connects(l: Lang) -> &'static str {
+    l.pick(
+        "Checks the machine, uploads the executor if needed, and connects.",
+        "检查机器，需要时上传执行器，然后连接。",
+    )
+}
+
+/// 机器页的动作行的名字（随状态，[`words::action_word`] 的这种语言、首字母大写的写法）。
+fn action_label(l: Lang, status: &MachineStatus) -> String {
+    match l {
+        Lang::En => {
+            let word = words::action_word(status);
+            format!("{}{}", word[..1].to_uppercase(), &word[1..])
+        }
+        Lang::Zh => match status {
+            MachineStatus::Ready => "断开",
+            MachineStatus::Reconnecting { .. } => "立即重试",
+            MachineStatus::Connecting(_) => "停止",
+            MachineStatus::Failed(_) => "再试一次",
+            MachineStatus::Disconnected => "连接",
+        }
+        .to_owned(),
+    }
+}
+
+/// 机器页的说明：这台的处境（[`words::situation`] 的这种语言）。
+fn situation(l: Lang, name: &str, ssh: &str, status: &MachineStatus) -> String {
+    match (l, status) {
+        (Lang::En, _) => words::situation(name, ssh, status),
+        (
+            Lang::Zh,
+            MachineStatus::Failed(MachineFailure::Unreachable(m) | MachineFailure::Lost(m)),
+        ) => format!(
+            "{name} 连不上：{}。看看它开着没有、在终端里 ssh {ssh} 能不能用。",
+            said::explain(l, m).trim_end_matches('。')
+        ),
+        (Lang::Zh, MachineStatus::Failed(other)) => said::failure_text(l, name, other),
+        (Lang::Zh, MachineStatus::Reconnecting { reason, .. }) if !reason.is_empty() => format!(
+            "{name} 断了连接，正在重连：{}。",
+            said::explain(l, reason).trim_end_matches('。')
+        ),
+        _ => String::new(),
+    }
+}
 
 /// 对一台机器的操作。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,19 +145,22 @@ fn flip(m: &MachineRow) -> MachineAct {
 }
 
 /// 一台的状态（清单的状态列与机器页的 Status）。
-fn status_parts(m: &MachineRow, since: Option<u64>, now_ms: u64) -> Vec<Part> {
+fn status_parts(l: Lang, m: &MachineRow, since: Option<u64>, now_ms: u64) -> Vec<Part> {
     let dot = || Part::new(" · ", Ink::Line);
+    let list = said::list_words(l);
     match &m.status {
         MachineStatus::Ready => {
-            let mut out = vec![Part::new("connected", Ink::Fg)];
+            let mut out = vec![Part::new(l.pick("connected", "已连接"), Ink::Fg)];
             if let Some(ms) = m.latency_ms {
                 out.extend([dot(), Part::new(format!("{ms}ms"), Ink::Fg3)]);
             }
             out
         }
         MachineStatus::Reconnecting { retry_at_ms, .. } => {
-            let mut out = vec![Part::new("reconnecting", Ink::Warn)];
-            if let Some(next) = words::next_try(retry_at_ms.map(|at| at.saturating_sub(now_ms))) {
+            let mut out = vec![Part::new(said::reconnecting(l), Ink::Warn)];
+            if let Some(next) =
+                retry_at_ms.and_then(|at| said::next_try(l, Some(at.saturating_sub(now_ms))))
+            {
                 out.extend([dot(), Part::new(next, Ink::Fg3)]);
             }
             out
@@ -116,18 +168,18 @@ fn status_parts(m: &MachineRow, since: Option<u64>, now_ms: u64) -> Vec<Part> {
         MachineStatus::Connecting(step) => {
             let since = since.unwrap_or(now_ms);
             vec![
-                Part::new(words::step_word(*step), Ink::Fg2),
+                Part::new(said::step_word(l, *step), Ink::Fg2),
                 dot(),
                 Part::new(words::elapsed(now_ms.saturating_sub(since)), Ink::Fg3),
             ]
         }
-        MachineStatus::Failed(_) => vec![Part::new(words::state_word(&m.status), Ink::Err)],
-        MachineStatus::Disconnected => vec![Part::new(words::state_word(&m.status), Ink::Fg3)],
+        MachineStatus::Failed(_) => vec![Part::new(list.could_not_connect, Ink::Err)],
+        MachineStatus::Disconnected => vec![Part::new(list.not_connected, Ink::Fg3)],
     }
 }
 
 /// 连接中的分步（同列表，spec §11.1）。
-fn step_parts(m: &MachineRow) -> Vec<Part> {
+fn step_parts(l: Lang, m: &MachineRow) -> Vec<Part> {
     let MachineStatus::Connecting(now) = m.status else {
         return Vec::new();
     };
@@ -144,24 +196,31 @@ fn step_parts(m: &MachineRow) -> Vec<Part> {
         if let Some((text, ink)) = mark {
             out.push(Part::new(text, ink));
         }
-        out.push(Part::new(words::step_done(step, phase == Phase::Done), ink));
+        out.push(Part::new(
+            said::step_done(l, step, phase == Phase::Done),
+            ink,
+        ));
     }
     out
 }
 
 /// 段自己的行：每台一项，最后 `+ Add a machine`。没有机器服务时说不可用。
 pub fn machines(ctx: &Ctx<'_>) -> Vec<Row> {
+    let l = ctx.lang;
     let Some(all) = ctx.machines else {
-        return vec![Row::Note(words::UNAVAILABLE.to_owned())];
+        return vec![Row::Note(said::unavailable(l).to_owned())];
     };
     let mut rows: Vec<Row> = all
         .iter()
         .map(|m| {
             let run = ctx.connecting.get(&m.name).copied();
             let desc = match &m.status {
-                MachineStatus::Failed(f) => format!("{} ⏎ opens it.", words::cause(&m.name, f)),
+                MachineStatus::Failed(f) => match l {
+                    Lang::En => format!("{} ⏎ opens it.", said::cause(l, &m.name, f)),
+                    Lang::Zh => format!("{}⏎ 打开它。", said::cause(l, &m.name, f)),
+                },
                 MachineStatus::Reconnecting { reason, .. } if !reason.is_empty() => {
-                    words::last_error(reason)
+                    said::last_error(l, reason)
                 }
                 _ => String::new(),
             };
@@ -170,11 +229,11 @@ pub fn machines(ctx: &Ctx<'_>) -> Vec<Row> {
                 name: m.name.clone(),
                 toggle: Some(m.status != MachineStatus::Disconnected),
                 scope: m.ssh.clone(),
-                status: status_parts(m, run, ctx.now_ms),
+                status: status_parts(l, m, run, ctx.now_ms),
                 desc,
                 open: Some(Act::Push(Page::Machine(m.name.clone()))),
                 flip: Some(Act::Machine(flip(m))),
-                detail: step_parts(m),
+                detail: step_parts(l, m),
                 remove: None,
                 enter: String::new(),
                 words: String::new(),
@@ -182,11 +241,13 @@ pub fn machines(ctx: &Ctx<'_>) -> Vec<Row> {
         })
         .collect();
     if all.is_empty() {
-        rows.push(Row::Note("No machines yet.".to_owned()));
+        rows.push(Row::Note(
+            l.pick("No machines yet.", "还没有机器。").to_owned(),
+        ));
     }
     rows.push(Row::plus(
         "machine:+",
-        words::ADD,
+        said::list_words(l).add,
         "",
         Act::Push(Page::NewMachine),
     ));
@@ -195,25 +256,34 @@ pub fn machines(ctx: &Ctx<'_>) -> Vec<Row> {
 
 /// 工作目录的一行（机器页与添加页）：空时 `not set` 接 `remote home`。
 fn directory_row(
+    l: Lang,
     key: &str,
     value: &str,
     save: impl Fn(&str) -> Act + Send + Sync + 'static,
 ) -> Row {
-    let mut t = TextRow::new(key, "Working directory", value, "", Applies::Form, save);
+    let mut t = TextRow::new(
+        key,
+        l.pick("Working directory", "工作目录"),
+        value,
+        "",
+        Applies::Form,
+        save,
+    );
     t.placeholder = "/path/on/the/machine".to_owned();
     if value.is_empty() {
-        t.note = words::REMOTE_HOME.to_owned();
+        t.note = said::remote_home(l).to_owned();
     }
     Row::Text(t)
 }
 
 /// 一台机器的页（spec §11.1）：处境、Status、可改的 SSH 目标与工作目录、系统与执行器、随状态的动作、删除（先问）。
 pub fn machine(name: &str, ctx: &Ctx<'_>) -> View {
+    let l = ctx.lang;
     let Some(m) = ctx
         .machines
         .and_then(|all| all.iter().find(|m| m.name == name))
     else {
-        return View::loading(name);
+        return View::loading(l, name);
     };
     let run = ctx.connecting.get(&m.name).copied();
     let reconnect = m.status != MachineStatus::Disconnected;
@@ -222,14 +292,14 @@ pub fn machine(name: &str, ctx: &Ctx<'_>) -> View {
         let (name, dir) = (m.name.clone(), m.working_directory.clone());
         TextRow::new(
             "m.ssh",
-            "SSH target",
+            ssh_target(l),
             m.ssh.clone(),
             "",
             Applies::Form,
             move |v| {
                 let v = v.trim();
                 if v.is_empty() {
-                    Act::Refuse(NEEDS_TARGET.to_owned())
+                    Act::Refuse(needs_target(l).to_owned())
                 } else {
                     Act::Machine(MachineAct::Edit {
                         name: name.clone(),
@@ -241,10 +311,10 @@ pub fn machine(name: &str, ctx: &Ctx<'_>) -> View {
             },
         )
     };
-    ssh.hint = "a Host from ~/.ssh/config, or user@host".to_owned();
+    ssh.hint = target_hint(l).to_owned();
     let directory = {
         let (name, target) = (m.name.clone(), m.ssh.clone());
-        directory_row("m.dir", &dir, move |v| {
+        directory_row(l, "m.dir", &dir, move |v| {
             let v = v.trim();
             Act::Machine(MachineAct::Edit {
                 name: name.clone(),
@@ -259,29 +329,35 @@ pub fn machine(name: &str, ctx: &Ctx<'_>) -> View {
             format!("{} {}", words::os_name(&e.os), e.arch),
             Ink::Fg,
         )],
-        None => vec![Part::italic("known once it connects", Ink::Fg3)],
+        None => vec![Part::italic(
+            l.pick("known once it connects", "连上后才知道"),
+            Ink::Fg3,
+        )],
     };
     let mut rows = vec![
-        Row::info("Status", status_parts(m, run, ctx.now_ms)),
+        Row::info(
+            l.pick("Status", "状态"),
+            status_parts(l, m, run, ctx.now_ms),
+        ),
         Row::Text(ssh),
         directory,
-        Row::info("System", system),
+        Row::info(l.pick("System", "系统"), system),
     ];
     if let Some(e) = &m.executor {
         let mut parts = vec![Part::new(e.version.clone(), Ink::Fg)];
         if !e.refreshes_env {
             parts.push(Part::new(
-                format!("  {}", words::ENV_NOT_REFRESHED),
+                format!("  {}", said::env_not_refreshed(l)),
                 Ink::Fg3,
             ));
         }
-        rows.push(Row::info("Executor", parts));
+        rows.push(Row::info(l.pick("Executor", "执行器"), parts));
     }
     let word = words::action_word(&m.status);
-    let label = format!("{}{}", word[..1].to_uppercase(), &word[1..]);
+    let label = action_label(l, &m.status);
     let op = enter_op(&m.status);
     let desc = if op == MachineOp::Connect {
-        CONNECTS
+        connects(l)
     } else {
         ""
     };
@@ -295,12 +371,21 @@ pub fn machine(name: &str, ctx: &Ctx<'_>) -> View {
             word,
         }),
     ));
+    let remove = match l {
+        Lang::En => format!("Remove {}", m.name),
+        Lang::Zh => format!("删除 {}", m.name),
+    };
     rows.push(Row::danger(
         "m.remove",
-        &format!("Remove {}", m.name),
+        &remove,
         Act::Confirm {
-            label: "Remove".to_owned(),
-            note: "This can't be undone. Nothing on the machine is deleted.".to_owned(),
+            label: l.pick("Remove", "删除").to_owned(),
+            note: l
+                .pick(
+                    "This can't be undone. Nothing on the machine is deleted.",
+                    "删了就恢复不了。机器上的东西不会删。",
+                )
+                .to_owned(),
             next: Box::new(Act::Machine(MachineAct::Op {
                 op: MachineOp::Remove,
                 name: m.name.clone(),
@@ -310,13 +395,25 @@ pub fn machine(name: &str, ctx: &Ctx<'_>) -> View {
     ));
     View::new(
         vec![m.name.clone()],
-        words::situation(&m.name, &m.ssh, &m.status),
+        situation(l, &m.name, &m.ssh, &m.status),
         rows,
+    )
+}
+
+fn ssh_target(l: Lang) -> &'static str {
+    l.pick("SSH target", "SSH 目标")
+}
+
+fn target_hint(l: Lang) -> &'static str {
+    l.pick(
+        "a Host from ~/.ssh/config, or user@host",
+        "~/.ssh/config 里的一个 Host，或 user@host",
     )
 }
 
 /// 添加页（spec §11.1）：SSH 目标、名字（没填时从目标取）、工作目录，`Add and connect`；`~/.ssh/config` 里还没添加的主机。
 pub fn new_machine(ctx: &Ctx<'_>) -> View {
+    let l = ctx.lang;
     let form = |k: &str| {
         ctx.form
             .get(k)
@@ -332,18 +429,18 @@ pub fn new_machine(ctx: &Ctx<'_>) -> View {
     let (target, given) = (form(SSH), form(NAME));
     let mut ssh = TextRow::new(
         SSH,
-        "SSH target",
+        ssh_target(l),
         target.clone(),
         "",
         Applies::Form,
         set(SSH),
     );
-    ssh.hint = "a Host from ~/.ssh/config, or user@host".to_owned();
+    ssh.hint = target_hint(l).to_owned();
     ssh.placeholder = "user@host".to_owned();
     let derived = words::name_from(&target);
     let mut name = TextRow::new(
         NAME,
-        "Name",
+        l.pick("Name", "名字"),
         if given.is_empty() {
             derived.clone()
         } else {
@@ -354,20 +451,21 @@ pub fn new_machine(ctx: &Ctx<'_>) -> View {
         set(NAME),
     );
     if given.is_empty() {
+        let from = l.pick("from the target", "取自目标").to_owned();
         if derived.is_empty() {
-            name.empty = "from the target".to_owned();
+            name.empty = from;
         } else {
-            name.note = "from the target".to_owned();
+            name.note = from;
         }
     }
     let mut rows = vec![
         Row::Text(ssh),
         Row::Text(name),
-        directory_row(DIR, &form(DIR), set(DIR)),
+        directory_row(l, DIR, &form(DIR), set(DIR)),
     ];
     let mut add = Row::action(
         "nm.add",
-        "Add and connect",
+        l.pick("Add and connect", "添加并连接"),
         "",
         Act::Machine(MachineAct::Add),
     );
@@ -376,7 +474,7 @@ pub fn new_machine(ctx: &Ctx<'_>) -> View {
     }
     rows.push(add);
     if target.is_empty() {
-        rows.push(Row::Note(NEEDS_TARGET.to_owned()));
+        rows.push(Row::Note(needs_target(l).to_owned()));
     }
     let added = |alias: &str| {
         ctx.machines
@@ -384,7 +482,10 @@ pub fn new_machine(ctx: &Ctx<'_>) -> View {
     };
     let hosts: Vec<_> = ctx.ssh_hosts.iter().filter(|h| !added(&h.alias)).collect();
     if !hosts.is_empty() {
-        rows.push(Row::Heading("From ~/.ssh/config".to_owned()));
+        rows.push(Row::Heading(
+            l.pick("From ~/.ssh/config", "来自 ~/.ssh/config")
+                .to_owned(),
+        ));
         for h in hosts {
             let mut row = Row::plus(
                 &format!("nm.host:{}", h.alias),
@@ -402,8 +503,11 @@ pub fn new_machine(ctx: &Ctx<'_>) -> View {
         }
     }
     View::new(
-        vec!["New machine".to_owned()],
-        "Paste the SSH target: a Host from ~/.ssh/config or user@host. ZCode copies its executor there when it first connects (Linux x86_64 / aarch64 or macOS arm64).",
+        vec![l.pick("New machine", "新机器").to_owned()],
+        l.pick(
+            "Paste the SSH target: a Host from ~/.ssh/config or user@host. ZCode copies its executor there when it first connects (Linux x86_64 / aarch64 or macOS arm64).",
+            "粘贴 SSH 目标：~/.ssh/config 里的一个 Host，或 user@host。第一次连接时 ZCode 把它的执行器复制过去（Linux x86_64 / aarch64 或 macOS arm64）。",
+        ),
         rows,
     )
 }

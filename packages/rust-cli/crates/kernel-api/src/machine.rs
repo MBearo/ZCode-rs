@@ -25,8 +25,9 @@ use crate::env::{
     StartCommand, WorkspaceRef, WriteFile, WriteReceipt,
 };
 use crate::env_files::{
-    DirEntry, EnsureDir, FileList, FileStat, FileWritten, GlobFiles, GlobMatches, GrepOutcome,
-    GrepSearch, ListDir, ListFiles, PathFacts, PutFile, ReadText, StatFile, StatMany, TextRead,
+    DirEntry, EnsureDir, FileList, FileStat, FileTail, FileWritten, GlobFiles, GlobMatches,
+    GrepOutcome, GrepSearch, ListDir, ListFiles, PathFacts, PutFile, ReadTail, ReadText, StatFile,
+    StatMany, TextRead,
 };
 use crate::env_git::{GitDiff, GitDiffRequest, GitStatus, GitStatusRequest};
 use crate::env_pdf::{PdfPageCount, PdfRender, RenderPdfPages};
@@ -97,6 +98,16 @@ pub trait Files: Send + Sync {
         _request: ReadText,
     ) -> Result<TextRead, EnvError> {
         Err(not_provided("read_text"))
+    }
+
+    /// 文件最后至多 `max_bytes` 字节（read，docs/specs/rust-cli/session-lifecycle.md §10.44）：不存在时返回 [`EnvError::NotFound`]，
+    /// 不是普通文件时是 [`EnvError::Io`]。
+    async fn read_tail(
+        &self,
+        _workspace: &WorkspaceRef,
+        _request: ReadTail,
+    ) -> Result<FileTail, EnvError> {
+        Err(not_provided("read_tail"))
     }
 
     /// 一次取多个路径的元数据（read，remote-exec.md §20.7.4）：每个路径一项，顺序同请求；路径不存在时那一项是

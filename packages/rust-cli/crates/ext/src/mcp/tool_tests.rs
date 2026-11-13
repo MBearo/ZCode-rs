@@ -3,7 +3,7 @@ use std::sync::Weak;
 
 use serde_json::{Value, json};
 
-use super::McpTool;
+use super::{McpTool, arguments, hidden_from_model};
 
 fn always_load(listed: &Value, server_always_load: bool) -> bool {
     McpTool::from_listed("files", listed, server_always_load, Weak::new())
@@ -51,4 +51,37 @@ fn the_server_option_does_not_look_at_the_tool() {
         &with_meta(json!({"anthropic/alwaysLoad": false})),
         true
     ));
+}
+
+/// MCP 工具给分类器看的参数（auto-classifier.md §15.3）：`k=v`，对象与数组写成 JSON；没有参数时是工具原名。
+#[test]
+fn mcp_arguments_are_listed_for_the_classifier() {
+    use rust_cli_kernel_api::classifier::ClassifierInput;
+    assert_eq!(
+        arguments(
+            &json!({"path": "/w/a", "depth": 2, "flags": ["x"], "opts": {"a": true}}),
+            "list"
+        ),
+        ClassifierInput::Text(r#"path=/w/a depth=2 flags=["x"] opts={"a":true}"#.to_owned())
+    );
+    assert_eq!(
+        arguments(&json!({}), "list"),
+        ClassifierInput::Text("list".to_owned())
+    );
+}
+
+/// 只给界面的工具不给模型（ext.md §4.11 的判定；旧代码全部给模型）。
+#[test]
+fn tools_without_model_visibility_are_kept_from_the_model() {
+    let hidden = |meta: Value| hidden_from_model(&with_meta(meta));
+    assert!(!hidden_from_model(&json!({"name": "read"})));
+    assert!(!hidden(json!({"ui": null})));
+    assert!(!hidden(json!({"ui": {"resourceUri": "ui://x"}})));
+    assert!(!hidden(json!({"ui": {"visibility": null}})));
+    assert!(!hidden(json!({"ui": {"visibility": ["model", "app"]}})));
+    assert!(hidden(json!({"ui": {"visibility": ["app"]}})));
+    // 认不出的写法也不给（与 Node 的缺省不同，D46）。
+    assert!(hidden(json!({"ui": {"visibility": []}})));
+    assert!(hidden(json!({"ui": {"visibility": "model"}})));
+    assert!(hidden(json!({"ui": "app"})));
 }

@@ -14,17 +14,17 @@ use rust_cli_kernel_api::env_registry::EnvironmentRegistry;
 use rust_cli_kernel_api::ids::SessionId;
 use rust_cli_kernel_api::listing::ListingEntry;
 use rust_cli_kernel_api::manage::{McpServerInfo, McpServerState};
-use rust_cli_kernel_api::mcp::{McpTransport, McpTransportConfig};
+use rust_cli_kernel_api::mcp::{McpAdmission, McpTransport, McpTransportConfig};
 use rust_cli_kernel_api::tool::Tool;
 use serde_json::Value;
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 
-use super::config::{McpServer, McpServerOptions, McpSettings};
+use super::config::{McpScope, McpServer, McpServerOptions, McpSettings};
 use super::connection::{self, Session, has_capability};
 use super::resources;
-use super::rpc::{Client, Notice};
-use super::tool::{McpTool, name_too_long, note_long_names};
+use super::rpc::{Client, Notice, Refusal};
+use super::tool::{McpTool, hidden_from_model, name_too_long, note_long_names};
 
 /// 断开后重连的次数与退避。
 const MAX_RECONNECTS: u32 = 5;
@@ -51,6 +51,13 @@ pub(crate) enum McpStatus {
     },
     /// 停用（配置里 `enabled: false`，或 `/mcp disable`，docs/specs/rust-cli/tui-manage.md §6）：不连接。
     Disabled,
+    /// 工作区声明的服务器没有信任记录（App 形态的准入，docs/specs/rust-cli/ext.md §3.1 与 18-mcp-trust.md §12.4）：不连接，不重连。
+    Untrusted,
+    /// 远程服务器要（重新）授权（OAuth，ext.md §3.12.3）：不连接、不重连，等 Sign in。`scope` 是服务器 403 时要的更多权限，
+    /// 下次授权并进请求的 scope（step-up）。
+    NeedsAuth {
+        scope: Option<String>,
+    },
 }
 
 impl McpStatus {
@@ -69,6 +76,9 @@ impl McpStatus {
             Self::Connected { .. } => McpServerState::Connected,
             Self::Failed { .. } => McpServerState::Failed,
             Self::Disabled => McpServerState::Disabled,
+            // 只有 App 形态会有它（App 没有 `/mcp`）：界面与等待按“没连上”报，原因在 `server_infos`（18 §12.4）
+            Self::Untrusted => McpServerState::Failed,
+            Self::NeedsAuth { .. } => McpServerState::NeedsAuth,
         }
     }
 
@@ -81,7 +91,7 @@ impl McpStatus {
     }
 }
 
-struct Server {
+pub(crate) struct Server {
     config: McpServer,
     status: McpStatus,
     client: Option<Arc<Client>>,
@@ -118,11 +128,18 @@ pub(crate) struct Inner {
     transport: Arc<dyn McpTransport>,
     /// 远端机器的注册表（R5）：绑定到远端的服务器从这里取那台机器的 `mcp()`（remote-exec.md §22.6）。
     machines: OnceLock<Arc<dyn EnvironmentRegistry>>,
+    /// 工作区声明的准入（App 形态，18-mcp-trust.md §12.4）：项目级服务器连接之前问它；没有时照常连（TUI、`-p`）。
+    pub(super) admission: OnceLock<Arc<dyn McpAdmission>>,
+    /// 进程级的授权登记（OAuth，ext.md §3.12.6、§3.12.14）：TUI、`-p` 与 v5 的 App 有；没有时（入口不装它、测试）不能 Sign in。
+    pub(super) sign_ins: OnceLock<Arc<McpSignIns>>,
+    /// 问用户的端口与前端声明的询问（ext.md §3.13）：组装时给一次；没有时（只给测试的组装）什么都不声明。兄弟管理器共用这一份。
+    pub(super) asking: OnceLock<Arc<super::asks::AskPorts>>,
     spawner: Spawner,
     settings: McpSettings,
     servers: Mutex<BTreeMap<String, Server>>,
-    /// 每次状态变化加一；等待方据此醒来重新检查。
-    changed: watch::Sender<u64>,
+    /// 每次状态变化加一；等待方据此醒来重新检查。兄弟管理器（[`McpManager::sibling`]，会话级的连接）共用这一个，
+    /// 等一个集合的状态时一次订阅就够（工作线 F145）。
+    changed: Arc<watch::Sender<u64>>,
     /// `start` 给的工作区（重连与启用时用）。
     workspace: Mutex<Option<WorkspaceRef>>,
     /// 等待的截止时刻用注入的时钟算（ext.md §3.3.1、§3.8）。
@@ -197,7 +214,11 @@ impl Inner {
                 }
                 Some((McpStatus::Connected { .. }, _)) => {}
                 Some((
-                    McpStatus::Pending { .. } | McpStatus::Failed { .. } | McpStatus::Disabled,
+                    McpStatus::Pending { .. }
+                    | McpStatus::Failed { .. }
+                    | McpStatus::Disabled
+                    | McpStatus::Untrusted
+                    | McpStatus::NeedsAuth { .. },
                     _,
                 ))
                 | None => return None,
@@ -224,7 +245,10 @@ impl Inner {
                         .client
                         .as_ref()
                         .is_some_and(|client| !Arc::ptr_eq(client, old)),
-                    McpStatus::Failed { .. } | McpStatus::Disabled => true,
+                    McpStatus::Failed { .. }
+                    | McpStatus::Disabled
+                    | McpStatus::Untrusted
+                    | McpStatus::NeedsAuth { .. } => true,
                     McpStatus::Pending { .. } => false,
                 },
                 None => true,
@@ -242,6 +266,18 @@ impl Inner {
             Ok(listed) => {
                 let tools: Vec<Arc<dyn Tool>> = listed
                     .iter()
+                    .filter(|item| {
+                        let hidden = hidden_from_model(item);
+                        if hidden {
+                            let tool = item.get("name").and_then(Value::as_str).unwrap_or_default();
+                            tracing::debug!(
+                                server,
+                                tool,
+                                "the MCP tool is kept from the model: its _meta.ui.visibility omits \"model\""
+                            );
+                        }
+                        !hidden
+                    })
                     .filter_map(|item| {
                         McpTool::from_listed(
                             server,
@@ -285,6 +321,7 @@ impl Inner {
             mut notices,
             capabilities,
             instructions,
+            protocol_version,
         } = session;
         let tools = if has_capability(&capabilities, "tools") {
             self.tools_of(name, &client).await
@@ -309,7 +346,7 @@ impl Inner {
             server.instructions = instructions;
             server.resources = resources;
         });
-        tracing::info!(server = name, "MCP server connected");
+        tracing::info!(server = name, protocol_version, "MCP server connected");
         while let Some(notice) = notices.recv().await {
             match notice {
                 Notice::ListChanged(kind) if kind == "tools" => {
@@ -331,22 +368,62 @@ impl Inner {
         (None, false)
     }
 
-    /// 一个服务器的连接任务：收到取消消息（重连、停用）时停下（tui-manage.md §6.1）。
-    async fn run(
+    /// 一个服务器的连接任务：收到取消消息（重连、停用）时停下（tui-manage.md §6.1）。`slots` 是 `start` 这一批的
+    /// 并发上限（ext.md §3.3.4），只罩住首次连接；重连、`/mcp reconnect`、启用不经它（None）。
+    pub(super) async fn run(
         self: Arc<Self>,
         workspace: WorkspaceRef,
         config: McpServer,
-        generation: u64,
+        (generation, slots): (u64, Option<Arc<Semaphore>>),
         cancel: CancellationToken,
     ) {
         tokio::select! {
             () = cancel.cancelled() => {}
-            () = self.clone().connect(workspace, config, generation) => {}
+            () = self.clone().admit_and_connect(workspace, config, generation, slots) => {}
         }
     }
 
-    /// 连接与重连（ext.md §3.3）：首次连接失败即失败；连上后断开时 stdio 失败，HTTP / SSE 退避重连。
-    async fn connect(self: Arc<Self>, workspace: WorkspaceRef, config: McpServer, generation: u64) {
+    /// 先过工作区声明的准入（18-mcp-trust.md §12.4），再连接。
+    ///
+    /// 根因（MCP-TRUST 线跑过）：Node CLI 对工作区声明的 MCP 逐条要求信任，rust 以前没有这道门，App 里打开一个仓库就执行了仓库声明
+    /// 的命令；止血时 App 形态干脆不连项目级服务器（18 §6）。修法：判定放在起进程的这一方，连接之前按将要执行的那份声明问注入的
+    /// 准入端口；没有记录就不 spawn、不发请求，状态 `Untrusted`。只问这一次：之后的重连沿用这次结论（准入在连接开始时固定，同 Node）。
+    async fn admit_and_connect(
+        self: Arc<Self>,
+        workspace: WorkspaceRef,
+        config: McpServer,
+        generation: u64,
+        slots: Option<Arc<Semaphore>>,
+    ) {
+        let gate = self
+            .admission
+            .get()
+            .filter(|_| config.scope == McpScope::Project);
+        if let Some(admission) = gate
+            && !admission.admits(&config.name).await
+        {
+            tracing::info!(
+                event = "mcp.project.untrusted",
+                server = config.name,
+                "the workspace has not trusted this MCP server declaration; not connecting it"
+            );
+            self.update(&config.name, generation, |server| {
+                server.status = McpStatus::Untrusted;
+            });
+            return;
+        }
+        self.connect(workspace, config, generation, slots).await;
+    }
+
+    /// 连接与重连（ext.md §3.3）：首次连接失败即失败；连上后断开时 stdio 失败，HTTP / SSE 退避重连。首次连接先取
+    /// `slots` 的一个名额，连上（握手完成）或失败就还回去，之后拉清单不占名额（§3.3.4）。
+    async fn connect(
+        self: Arc<Self>,
+        workspace: WorkspaceRef,
+        config: McpServer,
+        generation: u64,
+        mut slots: Option<Arc<Semaphore>>,
+    ) {
         let remote = !matches!(config.transport, McpTransportConfig::Stdio { .. });
         let timeout = Duration::from_millis(self.settings.connect_timeout_for(config.options));
         let name = config.name.clone();
@@ -358,15 +435,23 @@ impl Inner {
                 machines: self.machines.get(),
                 workspace: &workspace,
             };
-            let reason = match connection::open(
+            // 只有第一次尝试取名额（`take`）；信号量不会关闭，取不到只在任务被取消时（随任务一起放下）。
+            let slot = match slots.take() {
+                Some(slots) => slots.acquire_owned().await.ok(),
+                None => None,
+            };
+            // 这个授权目标的代号（ext.md §3.12.14）：结果是要授权、而这期间有过一次授权时直接再连一次
+            let auth_generation = self.auth_generation(&config);
+            let opened = connection::open(
                 &pipe,
                 &self.spawner,
                 &config,
                 timeout,
-                &self.settings.client_version,
+                (&self.settings.client_version, self.asking.get()),
             )
-            .await
-            {
+            .await;
+            drop(slot);
+            let reason = match opened {
                 Ok(session) => {
                     connected_once = true;
                     attempts = 0;
@@ -398,7 +483,35 @@ impl Inner {
                     });
                     reason.unwrap_or_else(|| "connection closed".to_owned())
                 }
-                Err(reason) => reason,
+                // 修 bug（竞态，ext.md §3.12.14）：这次连接没带令牌、它的刷新在发布之前读过文件，状态却在授权的通知之后才写成
+                // NeedsAuth，通知那一刻它还是 Pending、没被重连，就一直停在要授权。代号变了说明这期间授权过：再连一次（下一轮记下
+                // 新的代号，所以只一次），不进 NeedsAuth。
+                Err(Refusal::AuthRequired { .. })
+                    if self.auth_generation(&config) != auth_generation =>
+                {
+                    tracing::info!(
+                        event = "mcp.oauth.signed_in_meanwhile",
+                        server = name,
+                        "the MCP server was signed in while connecting; connecting again"
+                    );
+                    continue;
+                }
+                // 要授权（OAuth，ext.md §3.12.3）：不退避重连（重连也是同一个 401），等 Sign in 或 `/mcp reconnect`。
+                Err(Refusal::AuthRequired { scope }) => {
+                    tracing::info!(
+                        event = "mcp.oauth.needs_auth",
+                        server = name,
+                        "MCP server needs authorization"
+                    );
+                    let stubs = self.auth_stubs(&config);
+                    self.update(&name, generation, |server| {
+                        server.status = McpStatus::NeedsAuth { scope };
+                        server.client = None;
+                        server.tools = stubs;
+                    });
+                    return;
+                }
+                Err(Refusal::Failed(reason)) => reason,
             };
             if !remote || !connected_once || attempts >= MAX_RECONNECTS {
                 tracing::warn!(
@@ -426,6 +539,37 @@ impl Inner {
     }
 }
 
+/// 一次 `start` 的首次连接名额（ext.md §3.3.4，按对照实现）：stdio 是本机，
+/// 别的传输是远端；alwaysLoad 的服务器另有一套（对照实现的 headless 里它们单独一组），不被慢的普通服务器挡住。
+struct Slots {
+    local: Arc<Semaphore>,
+    remote: Arc<Semaphore>,
+    always_local: Arc<Semaphore>,
+    always_remote: Arc<Semaphore>,
+}
+
+impl Slots {
+    fn new(batch: super::config::McpBatch) -> Self {
+        let pool = |size: usize| Arc::new(Semaphore::new(size.max(1)));
+        Self {
+            local: pool(batch.local),
+            remote: pool(batch.remote),
+            always_local: pool(batch.local),
+            always_remote: pool(batch.remote),
+        }
+    }
+
+    fn of(&self, config: &McpServer) -> Arc<Semaphore> {
+        let local = matches!(config.transport, McpTransportConfig::Stdio { .. });
+        match (config.options.always_load, local) {
+            (false, true) => self.local.clone(),
+            (false, false) => self.remote.clone(),
+            (true, true) => self.always_local.clone(),
+            (true, false) => self.always_remote.clone(),
+        }
+    }
+}
+
 /// MCP 连接管理。
 pub struct McpManager(Arc<Inner>);
 
@@ -440,10 +584,13 @@ impl McpManager {
         Self(Arc::new(Inner {
             transport,
             machines: OnceLock::new(),
+            admission: OnceLock::new(),
+            sign_ins: OnceLock::new(),
+            asking: OnceLock::new(),
             spawner,
             settings,
             servers: Mutex::default(),
-            changed,
+            changed: Arc::new(changed),
             workspace: Mutex::default(),
             clock,
             declared: Mutex::default(),
@@ -465,14 +612,33 @@ impl McpManager {
         });
     }
 
+    /// 工作区声明的准入（App 形态，18-mcp-trust.md §12.4）：`start` 之前给一次；之后项目级服务器连接之前问它。
+    pub fn set_admission(&self, admission: Arc<dyn McpAdmission>) {
+        let _ = self.0.admission.set(admission);
+    }
+
+    /// 问用户的端口（ext.md §3.13.1）：`start` 之前给一次。
+    pub fn set_asking(&self, asking: Arc<super::asks::AskPorts>) {
+        let _ = self.0.asking.set(asking);
+    }
+
+    /// 会话释放：它的 sampling 记录去掉（ext.md §3.14.1）。
+    pub fn asking_released(&self, session: &SessionId) {
+        if let Some(asking) = self.0.asking.get() {
+            asking.released(session);
+        }
+    }
+
     /// print 会话（`-p`、stream-json）：连上过的 stdio 服务器断开时不记失败，等下次调用再连（ext.md §3.3.3）。
     pub fn set_print_session(&self, print: bool) {
         self.0.print.store(print, Ordering::Relaxed);
     }
 
-    /// 开始连接（每个服务器一个常驻任务，不等待）。同名的服务器只连一次。
+    /// 开始连接（每个服务器一个常驻任务，不等待）。同名的服务器只连一次。这一批的首次连接按 [`Slots`] 限制同时进行的数量
+    /// （ext.md §3.3.4）。
     pub fn start(&self, workspace: WorkspaceRef, servers: Vec<McpServer>) {
         *self.0.workspace.lock_unpoisoned() = Some(workspace.clone());
+        let slots = Slots::new(self.0.settings.batch);
         for config in servers {
             let cancel = {
                 let mut known = self.0.servers();
@@ -484,7 +650,11 @@ impl McpManager {
                 known.insert(config.name.clone(), server);
                 cancel
             };
-            let task = self.0.clone().run(workspace.clone(), config, 0, cancel);
+            let slots = slots.of(&config);
+            let task = self
+                .0
+                .clone()
+                .run(workspace.clone(), config, (0, Some(slots)), cancel);
             self.0.spawner.spawn_resident("mcp-connection", task);
         }
         self.0.changed.send_modify(|version| *version += 1);
@@ -525,16 +695,25 @@ impl McpManager {
             .map(|server| {
                 let reason = match &server.status {
                     McpStatus::Failed { reason } => Some(reason.clone()),
+                    McpStatus::Untrusted => Some(untrusted_reason(&server.config.name)),
                     McpStatus::Pending { .. }
                     | McpStatus::Connected { .. }
-                    | McpStatus::Disabled => None,
+                    | McpStatus::Disabled
+                    | McpStatus::NeedsAuth { .. } => None,
                 };
                 McpServerInfo {
                     name: server.config.name.clone(),
                     state: server.status.state(),
                     reason,
-                    tools: server.tools.len(),
+                    // 要授权的服务器的两个授权伪工具不算它的工具（ext.md §3.12.16）
+                    tools: if server.status.connected() {
+                        server.tools.len()
+                    } else {
+                        0
+                    },
                     machine: server.config.machine.clone(),
+                    // 有没有令牌要读凭据文件，由 `server_infos_with_auth` 补（manager_auth.rs）。
+                    auth: None,
                 }
             })
             .collect()
@@ -569,26 +748,41 @@ impl McpManager {
 /// 持有的锁里的表：快照（manager_state.rs）与工具、状态在同一把锁里取。这是给模型的工具表：名字太长的工具不在里面
 /// （主线程、子代理、ToolSearch 与直接调用都从这里取，ext.md §3.4）；`/mcp` 的工具数仍按服务器列出的全部工具。
 fn tools_of(inner: &Arc<Inner>, servers: &BTreeMap<String, Server>) -> Vec<Arc<dyn Tool>> {
-    let connected = || servers.values().filter(|server| server.status.connected());
-    // 资源工具：有 resources 能力的服务器连上过一次之后一直在（服务器断开不撤回，ext.md §3.3.3）。
-    let seen = inner.resources_seen.load(Ordering::Relaxed);
-    let mut tools: Vec<Arc<dyn Tool>> = if seen || connected().any(|server| server.resources) {
-        resources::tools(Arc::downgrade(inner))
+    let mut tools: Vec<Arc<dyn Tool>> = if has_resources(inner, servers) {
+        resources::tools(vec![Arc::downgrade(inner)])
     } else {
         Vec::new()
     };
-    let mut own: Vec<Arc<dyn Tool>> = connected()
-        .flat_map(|server| server.tools.iter())
-        .filter(|tool| !name_too_long(tool.name()))
-        .cloned()
-        .collect();
+    let mut own = server_tools(servers);
     own.sort_by(|left, right| left.name().cmp(right.name()));
     tools.extend(own);
     tools
 }
 
+/// 资源工具在不在：有 resources 能力的服务器连上过一次之后一直在（服务器断开不撤回，ext.md §3.3.3）。
+pub(crate) fn has_resources(inner: &Inner, servers: &BTreeMap<String, Server>) -> bool {
+    inner.resources_seen.load(Ordering::Relaxed)
+        || servers
+            .values()
+            .any(|server| server.status.connected() && server.resources)
+}
+
+/// 已连接的服务器的工具（没排序；名字太长的不在里面）。
+pub(crate) fn server_tools(servers: &BTreeMap<String, Server>) -> Vec<Arc<dyn Tool>> {
+    servers
+        .values()
+        // 要授权的服务器只有它的两个授权伪工具（交互会话，ext.md §3.12.16）
+        .filter(|server| {
+            server.status.connected() || matches!(server.status, McpStatus::NeedsAuth { .. })
+        })
+        .flat_map(|server| server.tools.iter())
+        .filter(|tool| !name_too_long(tool.name()))
+        .cloned()
+        .collect()
+}
+
 /// 已连接、有 instructions 的服务器，按名字排序：`## <server>\n<instructions>`（ext.md §3.6）。
-fn instructions_of(servers: &BTreeMap<String, Server>) -> Vec<ListingEntry> {
+pub(crate) fn instructions_of(servers: &BTreeMap<String, Server>) -> Vec<ListingEntry> {
     servers
         .values()
         .filter(|server| server.status.connected())
@@ -618,6 +812,19 @@ mod control;
 #[path = "manager_state.rs"]
 mod state;
 
+#[path = "manager_set.rs"]
+mod set;
+
+#[path = "manager_auth.rs"]
+mod auth;
+#[path = "auth_tool.rs"]
+mod auth_tool;
+#[path = "sign_ins.rs"]
+mod sign_ins;
+pub use set::McpSet;
+pub use sign_ins::McpSignIns;
+pub(crate) use sign_ins::{NO_AUTHORIZER, SIGN_IN_ENDED, settled};
+
 /// 失败原因写进日志的部分：前 300 个字符（与 `tool.failed` 相同，logging.md §4）。
 ///
 /// 缺陷修复 R2-14：原来整段按 warn 记日志；HTTP 错误的原因带最多 64 KiB 的响应体（net
@@ -626,6 +833,11 @@ mod state;
 /// 截取只定义在 base 的 `log_text::head`（F58：以前这里与 query 各写一份）。
 pub(crate) fn logged_reason(reason: &str) -> String {
     rust_cli_base::log_text::head(reason)
+}
+
+/// `Untrusted` 的服务器在 `/status` 与等待里报的原因（18-mcp-trust.md §12.4）。
+fn untrusted_reason(server: &str) -> String {
+    format!("MCP server \"{server}\" is not trusted in this workspace")
 }
 
 #[cfg(test)]
@@ -643,3 +855,7 @@ mod dormant_tests;
 #[cfg(test)]
 #[path = "manager_machines_tests.rs"]
 mod machines_tests;
+
+#[cfg(test)]
+#[path = "manager_batch_tests.rs"]
+mod batch_tests;

@@ -29,13 +29,22 @@ impl Actor {
         if self.closing.is_some() {
             return;
         }
+        // 子代理表里的那一项结束（session-lifecycle.md §10.56）：在围栏之前，被截掉的调用派生的子代理停了之后也要结束
+        self.subagent_noticed(&notice.agent, notice.status);
+        // 改写历史截掉了起它的调用（session-lifecycle.md §10.55）：被停的子代理的 killed 通知、迟到的完成都不进新分支
+        if self.fenced_notice(&Waiting::Agent(notice.clone())).await {
+            return;
+        }
         let work = notice.agent.to_string();
         let status = notice.status;
         if !self.enqueue_notice(Waiting::Agent(notice)).await {
             return;
         }
-        self.log
-            .append(KernelEvent::BackgroundWork { work, status });
+        self.log.append(KernelEvent::BackgroundWork {
+            work: work.clone(),
+            status,
+        });
+        self.work_ended(&work, status);
         if self.running.is_none() {
             self.start_next().await;
         }

@@ -15,9 +15,7 @@ use rust_cli_kernel_api::env::{EnvPath, WorkspaceRef};
 use rust_cli_kernel_api::ids::EnvironmentId;
 use rust_cli_kernel_api::model::ModelPort;
 use rust_cli_kernel_api::permission::PermissionMode;
-use rust_cli_kernel_api::testing::{
-    MemoryStore, SequentialIds, UnusedEnvironment, environments, selection,
-};
+use rust_cli_kernel_api::testing::{MemoryStore, UnusedEnvironment, environments, selection};
 use rust_cli_tui::Options;
 use rustix::termios::{LocalModes, Winsize, tcgetattr};
 use tokio_util::sync::CancellationToken;
@@ -258,7 +256,7 @@ pub async fn interface_in(
         services: super::stub_services::services(),
         stop: CancellationToken::new(),
         clock: Arc::new(WallClock),
-        ids: Arc::new(SequentialIds::default()),
+        ids: kernel.ports().ids.clone(),
         os: rust_cli_tui::Os::Unix,
     };
     rust_cli_tui::run(kernel, options).await.unwrap();

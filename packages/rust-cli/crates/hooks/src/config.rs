@@ -3,6 +3,9 @@
 //! 结构是设置文件的 `hooks` 段（含 `args` 与 `continueOnBlock` 两个字段）。这里只解析入口层读好的 JSON，
 //! 不做 IO；坏项跳过并给出警告（D1）。
 
+use std::sync::Arc;
+
+use rust_cli_base::plugin::PluginContext;
 use rust_cli_base::secret::EnvSnapshot;
 use rust_cli_kernel_api::hooks::HookEventName;
 use rust_cli_kernel_api::model::ModelSelection;
@@ -36,10 +39,12 @@ pub struct CommandHook {
     pub condition: Option<String>,
     /// `async` 或 `asyncRewake`：启动后不等待（D6）。
     pub background: bool,
-    /// 插件目录：插件提供的 hook 才有（hooks.md §2.2 第 7 条）。
-    pub plugin_root: Option<String>,
+    /// 插件的上下文（目录、数据目录、id、名字、配置值）：插件提供的 hook 才有（hooks.md §2.2 第 3 条）。
+    pub plugin: Option<Arc<PluginContext>>,
     /// Node 配置的 `onError: "deny"`：PreToolUse 里出错时拦下工具（hooks.md §4.1 末段）。`settings.json` 形状的设置没有这一项。
     pub deny_on_error: bool,
+    /// Node 配置的 `statusMessage`：只给 hook 行的显示名（hooks.md §14.2），执行不看它。`settings.json` 形状的设置不读。
+    pub status_message: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -161,7 +166,8 @@ fn required(object: &Map<String, Value>, key: &str) -> Result<String, String> {
     text(object, key).ok_or_else(|| format!("missing string field `{key}`"))
 }
 
-fn parse_hook(value: &Value) -> Result<HookCommand, String> {
+/// 一个 hook；`enabled: false` 的 ZCode `process` 形态为 None（跳过，不警告）。
+fn parse_hook(value: &Value) -> Result<Option<HookCommand>, String> {
     let object = value.as_object().ok_or("hook is not an object")?;
     let condition = text(object, "if");
     let timeout = timeout(object)?;
@@ -176,30 +182,40 @@ fn parse_hook(value: &Value) -> Result<HookCommand, String> {
                 Some("powershell") => HookShell::PowerShell,
                 Some(other) => return Err(format!("unknown shell `{other}`")),
             };
-            Ok(HookCommand::Command(CommandHook {
+            Ok(Some(HookCommand::Command(CommandHook {
                 command: required(object, "command")?,
                 args,
                 shell,
                 timeout,
                 condition,
                 background: flag(object, "async") || flag(object, "asyncRewake"),
-                plugin_root: None,
+                plugin: None,
                 deny_on_error: false,
-            }))
+                status_message: None,
+            })))
         }
-        Some("prompt") => Ok(HookCommand::Prompt(PromptHook {
+        // ZCode 的 `process` 形态（hooks.md §2.2 第 4 条）：单个 hook 的形状同 Node 配置，转成 exec 形式的 command hook。
+        // 修 bug（PLUG-P0，PROMPT-CONTRIBUTIONS F6）：以前落到下面的“不支持”，插件 hooks 里这种写法全部不运行，
+        // 例如官方插件在 SessionStart 注入的工具规则静默消失。没写 `timeoutMs` 时用 Node 的缺省。
+        Some(crate::node_config::PROCESS_TYPE) => {
+            let hook = crate::node_config::parse_hook(value)?;
+            // process 形态的转换不产生警告（警告只来自 command 形态的 shell 名）。
+            Ok((hook.enabled != Some(false))
+                .then(|| hook.to_command(crate::node_config::DEFAULT_TIMEOUT_MS, &mut Vec::new())))
+        }
+        Some("prompt") => Ok(Some(HookCommand::Prompt(PromptHook {
             prompt: required(object, "prompt")?,
             model: text(object, "model"),
             timeout,
             condition,
             continue_on_block: flag(object, "continueOnBlock"),
-        })),
-        Some("agent") => Ok(HookCommand::Agent(AgentHook {
+        }))),
+        Some("agent") => Ok(Some(HookCommand::Agent(AgentHook {
             prompt: required(object, "prompt")?,
             model: text(object, "model"),
             timeout,
             condition,
-        })),
+        }))),
         Some("http") => {
             let headers = match object.get("headers") {
                 None => Vec::new(),
@@ -214,7 +230,7 @@ fn parse_hook(value: &Value) -> Result<HookCommand, String> {
                     .collect::<Result<_, _>>()?,
                 Some(_) => return Err("headers must be an object".to_owned()),
             };
-            Ok(HookCommand::Http(HttpHook {
+            Ok(Some(HookCommand::Http(HttpHook {
                 url: required(object, "url")?,
                 headers,
                 allowed_env_vars: object
@@ -223,7 +239,7 @@ fn parse_hook(value: &Value) -> Result<HookCommand, String> {
                     .unwrap_or_default(),
                 timeout,
                 condition,
-            }))
+            })))
         }
         Some(other) => Err(format!("hook type `{other}` is not supported")),
         None => Err("hook has no type".to_owned()),
@@ -252,7 +268,8 @@ fn parse_matchers(
         let mut hooks = Vec::new();
         for (position, hook) in list.iter().enumerate() {
             match parse_hook(hook) {
-                Ok(hook) => hooks.push(hook),
+                Ok(Some(hook)) => hooks.push(hook),
+                Ok(None) => {}
                 Err(error) => {
                     warnings.push(format!("hooks.{event}[{index}].hooks[{position}]: {error}"));
                 }

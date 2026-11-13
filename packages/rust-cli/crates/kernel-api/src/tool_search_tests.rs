@@ -16,6 +16,10 @@ struct Flags {
 
 #[async_trait::async_trait]
 impl Tool for Flags {
+    fn classifier_input(&self, _input: &serde_json::Value) -> crate::classifier::ClassifierInput {
+        crate::classifier::ClassifierInput::Skip
+    }
+
     fn name(&self) -> &str {
         &self.name
     }

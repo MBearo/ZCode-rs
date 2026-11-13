@@ -19,6 +19,18 @@ pub enum Armed {
     ExitD,
     /// esc（输入框为空）：再按一次在最后一条消息上挑选回退的点。
     Edit,
+    /// ←（刚删空草稿时）：再按一次打开任务列表（tui-cockpit.md §3.5）。
+    Cockpit,
+}
+
+impl Armed {
+    /// 等第二次按下多久：← 是 3 s（tui-cockpit.md §3.5），其余是 [`DOUBLE`]。
+    fn window(self) -> Duration {
+        match self {
+            Armed::Cockpit => super::cockpit_gesture::ARMED,
+            Armed::ExitC | Armed::ExitD | Armed::Edit => DOUBLE,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -35,11 +47,24 @@ pub(crate) fn armed_text(lang: Lang, armed: Armed) -> &'static str {
         (Lang::En, Armed::ExitC) => "Press {^C} again to exit",
         (Lang::En, Armed::ExitD) => "Press {^D} again to exit",
         (Lang::En, Armed::Edit) => "{esc} rewind",
+        (Lang::En, Armed::Cockpit) => "Press {←} again for the agent cockpit",
         (Lang::Zh, Armed::ExitC) => "再按一次 {^C} 退出",
         (Lang::Zh, Armed::ExitD) => "再按一次 {^D} 退出",
         (Lang::Zh, Armed::Edit) => "{esc} 回退",
+        (Lang::Zh, Armed::Cockpit) => "再按一次 {←} 打开任务列表",
     }
 }
+
+/// 本进程第一次访问 macOS 钥匙串之前的提示（用户决定 2026-11-11，platform.md §13.12、tui.md §7.10）：系统可能弹框问用户。
+pub fn keychain(lang: Lang) -> &'static str {
+    lang.pick(
+        "Reading the login key from the keychain; macOS may ask.",
+        "要读取钥匙串里的登录密钥，系统可能会弹框询问。",
+    )
+}
+
+/// 钥匙串的提示在 footer 留多久：系统弹框可能要用户想一会儿，比按键提示（[`HINT_FOR`]）长。
+pub const KEYCHAIN_FOR: Duration = Duration::from_secs(10);
 
 pub fn search_history(lang: Lang) -> &'static str {
     match lang {
@@ -79,16 +104,16 @@ impl App {
         }
         self.notice = Some(Notice {
             text: armed_text(self.lang, armed).to_owned(),
-            until: now + DOUBLE,
+            until: now + armed.window(),
             armed: Some(armed),
             keyed: true,
         });
         false
     }
 
-    /// 还在显示的提示（按键提示模板去掉标记后的文字）。
-    pub fn notice_text(&self) -> Option<String> {
-        self.live_notice().map(|n| {
+    /// `now` 时还在显示的提示（按键提示模板去掉标记后的文字）。
+    pub fn notice_text(&self, now: Instant) -> Option<String> {
+        self.live_notice(now).map(|n| {
             if n.keyed {
                 super::key_hint::plain(&n.text)
             } else {
@@ -97,8 +122,11 @@ impl App {
         })
     }
 
-    /// 还在显示的提示本身。
-    pub fn live_notice(&self) -> Option<&Notice> {
-        self.notice.as_ref().filter(|n| Instant::now() < n.until)
+    /// `now` 时还在显示的提示本身。画帧时给画的时刻；判断要不要再画时给画出的那一帧的时刻（tui.md §4.1）。
+    ///
+    /// 修 bug（FLAKES）：以前总读 `Instant::now()`。提示在“画帧”与“判断”之间到时，判断说已经消失、不再重画，槽停在
+    /// 这条提示（如 `esc rewind`），直到下一次输入或事件。
+    pub fn live_notice(&self, now: Instant) -> Option<&Notice> {
+        self.notice.as_ref().filter(|n| now < n.until)
     }
 }

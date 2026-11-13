@@ -45,6 +45,14 @@ pub fn terminal_columns() -> Option<u16> {
 }
 pub use services::{
     Account, Authorize, AutoCompactCell, Clipboard, Configured, CopyRoute, Editor, Family,
-    FamilyStatus, HistoryRecorder, ImageBytes, LocaleStore, LoginFailure, MemoryFile,
-    PlanConnection, Preferences, Services, TeamStatus, UiConfig, UiLocale,
+    FamilyStatus, HistoryRecorder, ImageBytes, KeychainNotices, LocaleStore, LoginFailure,
+    MemoryFile, PlanConnection, Preferences, Services, TeamStatus, UiConfig, UiLocale,
 };
+
+/// 访问钥匙串之前的提示（platform.md §13.12）：界面开始之前由入口写在终端里，语言照界面的规则（tui.md §7.1）。
+pub fn keychain_notice(
+    locale: Option<UiLocale>,
+    vars: &std::collections::BTreeMap<String, String>,
+) -> &'static str {
+    ui::notice::keychain(ui::i18n::resolve(locale.map(UiLocale::as_str), vars))
+}

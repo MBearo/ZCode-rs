@@ -3,9 +3,6 @@
 // 这里是唯一来源：README 的依赖表、IO 类别表、第三方归属表与 tokio 特性表由 check.mjs 逐行比对。
 // 新增 crate、依赖、IO 入口或第三方库时先改这里与 README，并写一行理由。
 
-// ZCode App 协议的方法名表（PROTOCOLS.zcode，app-protocol.md §9.2）：由 scripts/rust-cli/app-protocol/inventory.mjs --write
-// 从 App 的协议源码生成，--check 查漂移。
-import ZCODE_METHODS from "./zcode-methods.json" with { type: "json" };
 import { PUFFIN_LITERAL_EXCEPTIONS, PUFFIN_NUMBER_RAISES } from "./policy-puffin.mjs";
 import { TOOL_NAME_EXCEPTIONS, TOOL_NAME_LITERAL } from "./policy-vocabulary.mjs";
 
@@ -16,6 +13,8 @@ export const LAYERS = {
   fs: "foundation",
   net: "foundation",
   proc: "foundation",
+  // 系统凭据库（macOS 钥匙串、Windows 凭据管理器、Linux Secret Service）的唯一入口（docs/specs/rust-cli/platform.md §13.8）。
+  keyring: "foundation",
   prompts: "foundation",
   // 远端执行的协议与传输（docs/specs/rust-cli/remote-exec.md §15.4）：不认识 kernel-api。
   "exec-wire": "foundation",
@@ -23,6 +22,8 @@ export const LAYERS = {
   "exec-client": "foundation",
   "kernel-api": "kernel",
   policy: "kernel",
+  // 自动模式的分类器（docs/specs/rust-cli/auto-classifier.md §15）：实现 kernel-api 的 AutoClassifier，只经 ModelPort 发请求。
+  classifier: "kernel",
   hooks: "kernel",
   context: "kernel",
   tools: "kernel",
@@ -34,7 +35,8 @@ export const LAYERS = {
   session: "kernel",
   runtime: "kernel",
   "node-store": "adapter",
-  // Node 记录格式的纯函数（F128，审查 X5）：node-store 的仓储与事务之外的那一半，以后别的存储适配器复用。
+  "pg-store": "adapter",
+  // Node 记录格式与编排（F128，审查 X5；pg-store.md §12）：node-store 与 pg-store 的仓储与事务之外的那一半，两个存储适配器共用。
   "node-records": "adapter",
   model: "adapter",
   "env-local": "adapter",
@@ -43,10 +45,17 @@ export const LAYERS = {
   "exec-server": "adapter",
   // SSH 的连接与部署（remote-exec.md §15.4、§19.9）：只认 exec-transport 的 Connector 与 machines 的 Provisioner（F128）。
   "ssh-connect": "adapter",
+  // 执行中转的拨号规矩（remote-exec.md §29.3、§29.6，F142）：只实现 exec-transport 的 Connector，与 ssh-connect 对称。
+  "relay-connect": "adapter",
   // 远端机器（remote-exec.md §15.4、§19.10、§20.3）：机器清单 machines.json（R3）与一台机器的连接状态机（R2），只认
   // Connector、自己的 Provisioner（F128 从 exec-transport 移来）与 exec-client。
   machines: "adapter",
   peers: "adapter",
+  // 插件存储（docs/specs/rust-cli/plugin-store.md）：市场、安装与插件设置的写侧与读侧的清单，与 Node CLI 共用文件与锁；只被 cli 依赖。
+  "plugin-store": "adapter",
+  // 发行版的模型请求处理（docs/specs/rust-cli/model.md §5.4）：官方版本的请求安全校验实现 model 的 RequestGuard，只被 cli 依赖；
+  // 导出到 ZCode-rs 时 src 换成占位（export.md §12）。
+  "request-security-edition": "adapter",
   platform: "platform",
   // 终端界面（docs/specs/rust-cli/tui.md）：唯一的交互界面（2026-10-31 起；Puffin 的 Rust 移植删掉，设计见 docs/puffin-tui.md）。
   tui: "frontend",
@@ -59,6 +68,8 @@ export const LAYERS = {
   // 协议适配层（docs/specs/rust-cli/app-protocol.md §3.2）：协议框架只被前端与入口依赖；每种协议一个前端 crate。
   "protocol-core": "frontend-shared",
   "protocol-zcode": "frontend",
+  // ZCode Protocol v5 的前端（docs/specs/rust-cli/protocol-v5.md，F141）：与 protocol-zcode 同层、互不依赖。
+  "protocol-v5": "frontend",
   cli: "entry",
   // `zcode executor` 的组装（remote-exec.md §15.4）。
   "executor-host": "entry",
@@ -69,8 +80,9 @@ export const LAYER_RULES = {
   foundation: { layers: ["foundation"], crates: [] },
   kernel: { layers: ["kernel"], crates: ["base", "prompts"] },
   // machines：部署器的 trait、进度与错误在它那里（F128，用户决定 Q7），SSH 的部署器（ssh-connect）实现它。node-records：Node
-  // 记录格式的纯函数（F128，审查 X5），存储适配器共用。ALLOWED 是精确表，只有 ssh-connect、node-store 用到这两条。
-  adapter: { layers: ["foundation"], crates: ["kernel-api", "machines", "node-records"] },
+  // 记录格式与编排（F128，审查 X5），存储适配器共用。ALLOWED 是精确表，只有 ssh-connect、node-store、pg-store 用到这两条。
+  // model：request-security-edition 实现 model 定义的 RequestGuard（同 ssh-connect 实现 machines 的部署器）。
+  adapter: { layers: ["foundation"], crates: ["kernel-api", "machines", "model", "node-records"] },
   platform: { layers: ["foundation"], crates: ["kernel-api"] },
   // frontend-shared：协议适配层的共用框架（docs/specs/rust-cli/app-protocol.md §3）。只依赖 base 与 kernel-api，只被前端与入口
   // 依赖；不认识任何一种协议。
@@ -97,22 +109,32 @@ export const ALLOWED = {
   // base：文件权限位、`/proc/<pid>/stat` 的字段与单位（F122，constants.md §2）。
   proc: ["base"],
   net: ["base"],
+  // base：阻塞的系统调用经 `blocking`（macOS、Windows，platform.md §13.3）。
+  keyring: ["base"],
   // base：`include_lf!`（F56）与产品目录名 `.zcode`（loop.md 的位置，README §4.1，F55）。
   prompts: ["base"],
   "kernel-api": ["base"],
   // base：握手里不透明的凭据用 RedactedString（remote-exec.md §18.4）。
   "exec-wire": ["base"],
   // base：stderr 转发任务经 owned 启动；proc：stdio 传输的子进程（remote-exec.md §18.6）。
-  "exec-transport": ["base", "proc"],
+  // net：WebSocket 传输（F142，remote-exec.md §29.3）。
+  "exec-transport": ["base", "net", "proc"],
   // 会话层：任务经 base 的 TaskScope；凭据是 base 的 RedactedString（remote-exec.md §18.5）。
   "exec-client": ["base", "exec-transport", "exec-wire"],
-  // node-records：记录的形状与冷读取的纯函数（F128）；这里是 SQLite、事务与文件。
+  // node-records：记录的形状、冷读取与编排（F128）；这里是 SQLite、事务与文件。
   "node-store": ["base", "fs", "kernel-api", "node-records", "paths"],
-  // 只有数据：JS 语义的 JSON 与字符串、MIME（base），内核的消息与事实（kernel-api）。
+  // 会话 PG 驱动与池只在适配器中，不引入内核依赖闭包（pg-store.md §12）。
+  "pg-store": ["base", "kernel-api", "node-records"],
+  // 只有数据与经 Rows 的编排：JS 语义的 JSON 与字符串、MIME（base），内核的消息与事实（kernel-api）。
   "node-records": ["base", "kernel-api"],
   model: ["base", "kernel-api", "net"],
+  // 准备请求经 net 的出口；端点与错误类型取 kernel-api，端口取 model；文本工具、锁与哈希取 base（model.md §5.4）。
+  "request-security-edition": ["base", "kernel-api", "model", "net"],
   "env-local": ["base", "fs", "kernel-api", "net", "proc"],
   peers: ["base", "fs", "kernel-api", "net"],
+  // 插件存储（plugin-store.md §2）：存储根下的文件与锁经 fs，位置由 paths 给；市场清单与 zip 的下载经 net 的出口；系统 git 经
+  // proc；工作区键的路径规范化（`PathStyle`）取 kernel-api。不依赖 platform：写 config.json 由 cli 在持存储锁时调 platform。
+  "plugin-store": ["base", "fs", "kernel-api", "net", "paths", "proc"],
   // MachineEnv 的 8 个端口经 exec-client 发请求（remote-exec.md §18）。§15.4 的表多写了 base：没有用到，不列。
   // F96（§23.6）：远端调用失败时给模型的说明在 prompts（模型看的文字）。
   "env-remote": ["exec-client", "exec-wire", "kernel-api", "prompts"],
@@ -122,11 +144,15 @@ export const ALLOWED = {
   // 远端目录与可执行文件的名字、任务取 base。不认识 exec-wire：要的版本与协议由组装根给。machines：部署器的 trait、进度与
   // 错误（F128，审查 X3：部署是“怎么就位”，不在只搬帧的 exec-transport）。
   "ssh-connect": ["base", "exec-transport", "fs", "machines", "proc"],
+  // 拨号经 exec-transport 的 ws；拉起沙盒的 `/up` 是一次 HTTP 请求（net）。
+  "relay-connect": ["base", "exec-transport", "net"],
   // 状态机与驱动（remote-exec.md §19.10）：任务经 base 的 TaskScope；exec-wire 只在测试里（假执行器的帧）。机器清单
   // machines.json（R3，§20.3.1）：文件经 fs，位置由 paths 给。
   machines: ["base", "exec-client", "exec-transport", "exec-wire", "fs", "paths"],
   // base：`include_lf!`（F56）与产品目录与文件的名字（README §4.1，F55）。
   policy: ["base", "kernel-api"],
+  // base：锁的取用、JS 的 JSON 文本与模型名；prompts：安全监视器的提示（auto-classifier.md §15.4）。
+  classifier: ["base", "kernel-api", "prompts"],
   hooks: ["base", "kernel-api", "prompts"],
   context: ["base", "kernel-api", "memory", "prompts"],
   memory: ["kernel-api"],
@@ -142,6 +168,7 @@ export const ALLOWED = {
   runtime: [
     "agents",
     "base",
+    "classifier",
     "compact",
     "context",
     "ext",
@@ -164,6 +191,10 @@ export const ALLOWED = {
   // App 协议：账号凭据的注入来源（G8，`HeaderSource`）在 kernel-api（F129，审查 E7：以前为它依赖整个 platform）；P1 没有
   // App 形态的提示段，不依赖 prompts（§13 第 4 项）。
   "protocol-zcode": ["base", "kernel-api", "protocol-core"],
+  // v5：连接与分帧经协议框架；epoch 的随机部分与任务经 base。kernel-api（重做线 FEED，protocol-v5.md §1、§14）：会话列表的
+  // 事实、种子与变化流（StoreQueries、SessionFacts、WorkspaceRef）是内核的前端无关类型，v5 只把它们投影成帧与查询结果；
+  // 测试依赖开它的 testing 特性（MemoryStore）。不依赖 runtime：内核由入口组装，存储查询由入口交进来。
+  "protocol-v5": ["base", "kernel-api", "protocol-core"],
   cli: "*",
   // 入口：组装 exec-server 与注入的 env-local；测试依赖里有合同测试用到的 env-local、env-remote、exec-client。
   "executor-host": "*",
@@ -184,6 +215,7 @@ export const BLAST_RADIUS = {
   ],
   "exec-transport": [
     "cli",
+    "relay-connect",
     "env-remote",
     "exec-client",
     "exec-server",
@@ -200,6 +232,7 @@ export const BLAST_RADIUS = {
   "ssh-connect": ["cli"],
   // ssh-connect：部署器的 trait 与错误（F128）。
   machines: ["cli", "ssh-connect"],
+  "relay-connect": ["cli"],
 };
 
 /// 上面任何一个闭包里都不能有这些层的 crate：内核、前端与平台层不认识远端（远端对它们只是另一台机器的 MachineEnv）。
@@ -219,8 +252,19 @@ export const CLI_LOCAL_FILES = {
   "crates/cli/src/assemble/mod.rs":
     "建本机的 env-local：controller 的主 env（本进程里时）与 Fetch，执行器的执行侧（同一个 `local_env`，F129）",
   "crates/cli/src/assemble/shell.rs": "建进程内的 env-local：本机 shell 的事实",
-  "crates/cli/src/assemble/setup.rs": "`zcode hooks trust`：只对本机项目的本地子命令",
+  "crates/cli/src/assemble/setup.rs":
+    "`zcode hooks trust`、`zcode plugin`：只对本机项目的本地子命令",
+  "crates/cli/src/plugin_admin/listing.rs":
+    "本机才有的功能：插件管理（plugin-store.md §13.2）读本机插件根里的 manifest、数一数 skill",
+  "crates/cli/src/plugin_admin/writes.rs":
+    "本机才有的功能：插件管理（plugin-store.md §8、§10）读本机内置插件的 manifest、写配置值前读这一层的配置文件",
+  "crates/cli/src/plugin_admin/facts.rs":
+    "本机才有的功能：插件管理页的读（plugin-store.md §12.1）读本机插件根里的 manifest、组件目录与这一层的配置文件",
+  "crates/cli/src/assemble/keys.rs":
+    "只给测试：debug 构建的假系统凭据库文件（`_ZCODE_ASSUME_KEYRING_FILE`，platform.md §13.8）",
   "crates/cli/src/frontends/clipboard.rs": "前端：用户那台机器上拖入、粘贴的图片读成字节",
+  "crates/cli/src/frontends/serve/turn.rs":
+    "前端：`serve` 的每个用户在本进程数据目录下的 home（执行侧就是本进程，multi-tenant.md §4）",
   "crates/cli/src/frontends/editor.rs":
     "前端：外部编辑器的临时文件；`/memory` 改经主 env 在 M2（deployment.md §19）",
   "crates/cli/src/process/log_writer.rs": "日志汇（deployment.md §10 F）",
@@ -277,12 +321,12 @@ export const IO_CATEGORIES = [
   // F128（审查 X9）：本机的系统时钟从 node-store 移到 base。
   { name: "clock", label: "时间", prefixes: ["std::time::"], entries: ["base", "fs"] },
   { name: "ids", label: "ID", prefixes: ["uuid::"], entries: ["node-store"] },
-  // 随机（F58）：`RandomState` 的种子经 base 的 `random`；加密强度的随机（ring）只在 platform。
+  // 随机（F58）：`RandomState` 的种子经 base 的 `random`；加密强度的随机（ring）在 platform 与 request-security-edition。
   {
     name: "random",
     label: "随机",
     prefixes: ["std::hash::RandomState::", "ring::rand::"],
-    entries: ["base", "platform"],
+    entries: ["base", "platform", "request-security-edition"],
   },
 ];
 
@@ -304,7 +348,13 @@ export const THIRD_PARTY_OWNERS = {
   rustls: ["net"],
   // 内置的 Mozilla 根证书（docs/specs/rust-cli/config.md §2.4，F44）：信任锚只在出口构造客户端时用。
   "webpki-root-certs": ["net"],
+  // WebSocket 的帧（README §3.2.1）：握手经出口的 HTTP 客户端，升级后的连接交给它读写。
+  "tokio-tungstenite": ["net"],
   rusqlite: ["node-store"],
+  sqlx: ["pg-store"],
+  "sea-orm": ["pg-store"],
+  "sea-orm-sync": ["node-store"],
+  "sea-query-rusqlite": ["node-store"],
   uuid: ["node-store"],
   ignore: ["env-local"],
   "grep-matcher": ["env-local"],
@@ -315,7 +365,14 @@ export const THIRD_PARTY_OWNERS = {
   libc: ["paths", "fs", "proc", "cli"],
   // tui：Windows 控制台——stdin 是不是控制台（mintty 的判断）与背景色探测读控制台输入（工作线 F71），同 Unix 的 rustix。
   "windows-sys": ["fs", "proc", "cli", "tui"],
-  ring: ["platform"],
+  // 系统凭据库（platform.md §13.3，README §3.2.1）：与 Node 的 `@napi-rs/keyring` 同源的 keyring-core 与三个平台的 store
+  // （macOS 钥匙串的通用密码、Windows 凭据管理器的通用凭据、Linux 的 Secret Service，经 zbus）。
+  "keyring-core": ["keyring"],
+  "apple-native-keyring-store": ["keyring"],
+  "windows-native-keyring-store": ["keyring"],
+  "zbus-secret-service-keyring-store": ["keyring"],
+  // request-security-edition：官方版本的请求安全校验的密码学原语与随机串（model.md §5.4）。
+  ring: ["platform", "request-security-edition"],
   // 终端界面：原始模式、备用屏、尺寸、按键与鼠标。
   crossterm: ["tui", "tui-kit"],
   // 终端界面：OSC 10/11 探测的带超时读（kit 的探测在 tui-kit）。
@@ -327,11 +384,27 @@ export const THIRD_PARTY_OWNERS = {
   "rust-cli-vendor-rg": ["cli"],
   "rust-cli-vendor-bfs": ["cli"],
   "rust-cli-vendor-ugrep": ["cli"],
+  // 执行器的 npm 平台包（docs/specs/rust-cli/remote-exec.md §26.4，README §3.2.1）：cli 只用读法（读进内存）；库的 unpack 会写文件，
+  // 所以登记成 IO 类，别的 crate 不能拿它绕过 fs 解包。
+  tar: ["cli"],
+  // 插件的 zip 来源与 GitHub Archive（plugin-store.md §9.4，README §3.2.1）：只用读法（逐项读进内存），写文件经 fs；库的解包会写
+  // 文件，所以登记成 IO 类，别的 crate 不能拿它绕过 fs 解包（cli 只在测试里用它现生成 zip）。
+  zip: ["plugin-store"],
+};
+
+/// 自己起 tokio 任务的第三方库（README §3.1 第 4 条的例外，表 = 实际；普通依赖）：只有列出的 crate 能依赖它。
+/// 它们的任务不经 base 的 TaskScope（作用域关闭时不中止、panic 不上报），寿命要由依赖它的 crate 自己管住；
+/// 本工程自己的代码照旧只经 TaskScope 起任务。
+/// rmcp：MCP 官方 Rust SDK 的会话层（docs/specs/rust-cli/ext.md §3.11），服务循环与每条消息的处理直接 `tokio::spawn`；
+/// 连接的寿命由 `RunningService` 的 DropGuard 管，ext 持有它。
+export const OWN_TASK_LIBRARIES = {
+  rmcp: ["ext"],
 };
 
 /// 只能出现在测试依赖里的库。
 /// rcgen：真实进程与 net 的单测现生成 CA 与服务器证书（docs/specs/rust-cli/config.md §5，F21）。
-export const TEST_ONLY = ["tempfile", "rcgen"];
+/// security-framework：keyring 的手动核对程序（examples/keyring_probe.rs）在 macOS 上关掉钥匙串的用户交互（platform.md §13.10）。
+export const TEST_ONLY = ["tempfile", "rcgen", "security-framework"];
 
 /// 纯计算的库：谁都能用；列出的每个都要有人用（死项报错）。
 export const PURE = [
@@ -344,10 +417,26 @@ export const PURE = [
   "flate2",
   "futures-util",
   "httpdate",
+  // net `ws_server`：WS 升级请求的请求行与请求头（README §3.2.1，LIB-A）。
+  "httparse",
   // kernel-api `env_path::nfc`：Unicode NFC（工具路径参数，tools-files.md §3.2，F14）。
   "icu_normalizer",
+  // tools `attachment_image`：用户附上的图片照 Node 缩放与转码（session-lifecycle.md §10.41，ATTACH-2）。
+  "image",
+  // platform `mcp_oauth`：OAuth 2.0 的 PKCE、授权地址、换令牌与刷新（关掉缺省特性，没有 HTTP 客户端；请求经 net 的出口，
+  // docs/specs/rust-cli/ext.md §3.12.12，README §3.2.1，MCP-OAUTH）。
+  "oauth2",
+  // base `js::uri`（encodeURIComponent / decodeURIComponent）与 kernel-api、ext 自己的字符集（README §3.2.1，LIB-A）。
+  "percent-encoding",
   "regex",
   "regress",
+  // tui-kit：回答里的 mermaid 代码块画成文字图、TeX 公式排成 Unicode（第三方源码，非 workspace 成员，
+  // docs/specs/rust-cli/tui-kit.md §3.5、README §3.2.1）。只做字符串计算，没有 IO。
+  "rust-cli-vendor-mermaid",
+  "rust-cli-vendor-texmath",
+  // base `frontmatter`：Markdown frontmatter 的 YAML（README §3.2.1）；重复的键取后一个要用 saphyr 的 loader 选项，解析器在 saphyr-parser。
+  "saphyr",
+  "saphyr-parser",
   "serde",
   "serde_json",
   "sha2",
@@ -563,6 +652,9 @@ export const VOLATILE_UNCHECKED = [
     `^scripts/rust-cli/(?:${["or", "acle"].join("")}|prompts|bench|export|repo-only|app-protocol)/`,
   ),
   /^scripts\/rust-cli\/bench\.mjs$/,
+  // 发行版的实现（docs/specs/rust-cli/export.md §12）：只在本仓库，导出时 src 整目录换成占位。它的协议固定值（派生用的盐、
+  // 网关的拒绝码）写法像环境变量名而不是；不能按文件登记例外（导出树里没有这些文件，例外会成死项）。主机名照样取 base 的 hosts。
+  /^crates\/request-security-edition\/src\//,
 ];
 
 /// 例外（按文件，每项写类别与理由）：`{ files, rules, reason }`，`rules` 是 VOLATILE_LITERALS 的 `name`。按 crate 分组
@@ -640,6 +732,12 @@ const ENV_NAME_EXCEPTIONS = [
     reason: "系统的网络错误码（EAI_AGAIN，与 ETIMEDOUT 等同表），不是环境变量",
   },
   {
+    files: ["crates/cli/src/frontends/app/declared.rs"],
+    rules: ["env var name"],
+    reason:
+      "App 的 Host 给的 Gen UI 输出根目录（ZCODE_GEN_UI_OUTPUT_ROOT，context.md §15.5）：base 是 foundation 层，不许知道 Host 的变量（host-env 词汇，app-protocol.md §9.2），只有入口层这一处读",
+  },
+  {
     files: ["crates/cli/src/commands/desktop_app/system.rs"],
     rules: ["env var name"],
     reason:
@@ -681,6 +779,29 @@ export const PLANNED_CRATES = {
   "protocol-acp": { layer: "frontend", allowed: ["base", "kernel-api", "protocol-core"] },
 };
 
+/// 内核不认识部署形态（boundaries/deployment.mjs，architecture.md §3）：这些层的产品代码里不出现说“在哪里跑”的词。
+export const DEPLOYMENT_NEUTRAL_LAYERS = ["kernel"];
+
+/// 部署形态的词：标识符里出现、或字符串字面量里作为一个词出现都算。
+export const DEPLOYMENT_TERMS = [
+  { id: "cloud", re: /cloud/i },
+  { id: "tenant", re: /tenant/i },
+];
+
+/// 词汇的例外：按文件登记，写理由；登记了却没有命中的是死项。
+export const DEPLOYMENT_TERM_EXCEPTIONS = [
+  {
+    file: "crates/policy/src/web_preapproved.rs",
+    reason: "WebFetch 预批准的域名清单里有 cloud.google.com（照参照名单逐字写）",
+  },
+];
+
+/// 端口 trait 上不许有的“种类”方法：问实现“你是不是某一种”、或“你有没有某个能力”。
+export const PORT_KIND_METHODS = [
+  { id: "is-kind", re: /^fn is_\w+\(&self\) -> bool$/ },
+  { id: "optional-port", re: /-> Option<&dyn / },
+];
+
 /// 这些层的 crate 里不能出现任何一种协议的词汇（协议是前端的事）。
 export const PROTOCOL_NEUTRAL_LAYERS = [
   "foundation",
@@ -691,107 +812,8 @@ export const PROTOCOL_NEUTRAL_LAYERS = [
   "ports",
 ];
 
-/// 每种协议：属于它的 crate、它的词汇（`re` 在源码文字上匹配）与方法名（字符串字面量与它完全相同才算）。
-/// `comments`：注释里出现也算（ZCode 与 ACP 是；stream-json 是对齐对象自己的概念，内核注释里说明“-p / stream-json 输入
-/// 时怎样”是照对齐对象，只查代码与字面量）。词汇只能出现在它自己的 crate 与入口（组装根解析子命令）里。
-export const PROTOCOLS = {
-  zcode: {
-    crates: ["protocol-zcode"],
-    comments: true,
-    terms: [
-      { id: "zcode-protocol", re: /zcode[_-]?protocol|ZCode ?Protocol/i },
-      { id: "app-server", re: /app[-_]server|AppServer|appServer/ },
-      // 协议的名字 V4（大写、独立的词）；`Ipv4Addr`、`new_v4`、“uuid v4” 不算。
-      { id: "v4-name", re: /(?<![A-Za-z0-9_])V4(?![A-Za-z0-9_])/ },
-      // 方法名的前缀 `v4/`；URL 里的 `/v4/`（模型端点的路径）不算。
-      { id: "v4-method", re: /(?<![A-Za-z0-9_/.:-])v4\/[A-Za-z]/ },
-      { id: "log-epoch", re: /log[_-]?epoch/i },
-      // 两种投递与它们的选择键。
-      {
-        id: "client-mode",
-        re: /desktop[-_]continuous|web[-_]remote[-_]replayable|client[_-]?mode/i,
-      },
-      { id: "delivery-kind", re: /delivery[_-]?kind|wire[_-]?version/i },
-      // 命令裁决的字段（CAS 与幂等表）：revision 由会话 actor 给出，裁决在前端（app-protocol.md §6）。
-      {
-        id: "command-cas",
-        re: /revision[_-]?at[_-]?decision|base[_-]?revision|base[_-]?log[_-]?epoch|command[_-]?inbox/i,
-      },
-      { id: "topic", re: /sessions-index\/|workspace-config\// },
-      {
-        id: "snapshot-field",
-        re: /pendingInteractions|inputRouting|pendingCommands|workspaceHookAdmission/,
-      },
-      // Host 的身份键（workspaceIdentity 是与 Node 共用的存储字段，不在这里）。
-      { id: "workspace-key", re: /workspace[_-]?key/i },
-      // Host 给 agent 的环境变量与启动参数：由入口读，换成内核的通用参数。
-      // （`ZCODE_AGENT_CA_CERT` 是代理与根证书的通用变量，TUI 也认，不在这里。）
-      {
-        id: "host-env",
-        re: /ZCODE_WORKSPACE_IDENTITY|GEN_UI_OUTPUT_ROOT|ZCODE_AGENT_SERVER_[A-Z_]+|ZCODE_AGENT_(?:IMPL|RUST_BIN)\b/,
-      },
-      { id: "surface-flag", re: /--surface\b/ },
-      { id: "electron", re: /ELECTRON_RUN_AS_NODE|utilityProcess|Electron/ },
-    ],
-    methods: ZCODE_METHODS.methods,
-    // Host 与 agent 之间的方法（旧方法、V4、反向请求、通知）。
-    methodId: "host-method",
-  },
-  acp: {
-    crates: ["protocol-acp"],
-    comments: true,
-    terms: [
-      {
-        id: "acp-name",
-        re: /(?<![A-Za-z0-9_])ACP(?![A-Za-z0-9_])|agent[-_ ]?client[-_ ]?protocol/i,
-      },
-      {
-        id: "acp-field",
-        re: /agentCapabilities|clientCapabilities|sessionUpdate|agent_message_chunk|agent_thought_chunk|tool_call_update|available_commands_update|current_mode_update/,
-      },
-    ],
-    // `initialize`、`authenticate` 与 MCP 同名，不列。
-    methods: [
-      "session/new",
-      "session/load",
-      "session/prompt",
-      "session/cancel",
-      "session/update",
-      "session/request_permission",
-      "session/set_mode",
-      "session/set_model",
-      "fs/read_text_file",
-      "fs/write_text_file",
-      "terminal/create",
-      "terminal/output",
-      "terminal/release",
-      "terminal/wait_for_exit",
-      "terminal/kill",
-    ],
-  },
-  "stream-json": {
-    crates: ["headless"],
-    comments: false,
-    terms: [{ id: "stream-json", re: /stream[-_]?json/i }],
-    methods: [],
-  },
-};
-
-/// 词汇的例外：只按文件与精确片段（照 export/scan.mjs 的写法），没用到的是死项。
-export const PROTOCOL_TERM_EXCEPTIONS = [
-  // A0 盘点时已有（2026-10-25）：会话 API 的模块说明提到第二阶段的协议前端。只是注释，不改行为；改不改由用户定
-  // （app-protocol.md §9.6）。
-  {
-    file: "crates/kernel-api/src/session_api.rs",
-    fragment: "第二阶段的 ZCode Protocol 前端也一样",
-    why: "已有的模块说明（A0 盘点），待用户决定",
-  },
-  {
-    file: "crates/kernel-api/src/session_api.rs",
-    fragment: "列出的 V4 适配层输入",
-    why: "已有的模块说明（A0 盘点），待用户决定",
-  },
-];
+// 协议前端的词汇与它的例外：表在 policy-protocols.mjs。
+export { PROTOCOLS, PROTOCOL_TERM_EXCEPTIONS } from "./policy-protocols.mjs";
 
 /// 按“当前前端是谁”分支的写法（只看代码；注释与字符串不算）。内核要的是与前端无关的能力位，不是前端的名字。
 export const FRONTEND_BRANCH_PATTERNS = [
@@ -819,29 +841,15 @@ export const FRONTEND_BRANCH_EXCEPTIONS = [
       why: "已有的 Surface（A0 盘点）",
     }),
   ),
+  // CTX-P05（context.md §15.5、§15.10）：`!` 提示与 skill 提及改读会话钉住的前端能力（`SystemPin.shell_escape`、
+  // `FrontendTraits.typed_mentions`），context 里只剩导出这一行；`Surface` 只管 `-p` / TUI 形态的工具与期限。
   {
-    file: "crates/context/src/analysis.rs",
-    fragment: "surface: self.config.surface",
+    file: "crates/context/src/lib.rs",
+    fragment: "ContextConfig, Surface}",
     why: "已有的 Surface（A0 盘点）",
   },
   ...[
-    "OutputStyle, Surface}",
-    "self.config.surface == Surface::Interactive",
-    "surface: self.config.surface",
-  ].map((fragment) => ({
-    file: "crates/context/src/lib.rs",
-    fragment,
-    why: "已有的 Surface（A0 盘点）",
-  })),
-  ...["OutputStyle, Surface}", "pub surface: Surface", "facts.surface == Surface::Interactive"].map(
-    (fragment) => ({
-      file: "crates/context/src/system.rs",
-      fragment,
-      why: "已有的 Surface（A0 盘点）",
-    }),
-  ),
-  ...[
-    "OutputStyle, Surface}",
+    "ContextConfig, Surface}",
     "ContextConfig::new(Surface::Interactive)",
     "matches!(context.surface, Surface::Print)",
   ].map((fragment) => ({
@@ -871,128 +879,22 @@ export const NEUTRAL_FEATURES = {
 // `errors/` 目录，厂商分类器）；第 2 层（`errors/dispose.rs`、transport）、query、session 与前端只认中性分类。检查在
 // boundaries/vendor.mjs。──
 
-/// 厂商与协议的错误词。`owners` 是能出现的位置：以 `/` 结尾的是目录（含其中的测试文件）；`.rs` 文件连同它的测试文件
-/// （同名加 `_` 开头、只在测试里编译的文件，如 `zhipu_tests.rs`）。
-/// 测试文件（isTestFile 与 `_tests_*.rs`、`test_support.rs`、`test_more.rs`，含 crate 的 `tests/` 目录）不查 `values`、`codes`
-/// 与 `protocol`：测试要把厂商的原始正文端到端喂进去。`selector` 连测试文件也查。
-export const VENDOR_ERROR_TERMS = {
-  vendors: [
-    {
-      // 智谱（z.ai、bigmodel.cn，含 ZCode 套餐网关）：码表与结束原因只在它自己的分类器（provider-errors.md §5.3）。
-      id: "zhipu",
-      owners: ["crates/model/src/errors/zhipu.rs"],
-      // 智谱专有的结束原因（字符串字面量与之完全相同才算）：`sensitive` 是内容拦截，`network_error` 是流内的网络失败。
-      values: ["sensitive", "network_error"],
-      // 业务码（字符串字面量与之完全相同才算）。与 errors/zhipu.rs 的 CODES 相同，只去掉 `500`（与 HTTP 状态同名，太常见）；
-      // vendor.test.mjs 比对两边，防止漂移。
-      codes: [
-        "1005",
-        "1006",
-        "1008",
-        "1113",
-        "1120",
-        "1210",
-        "1211",
-        "1213",
-        "1214",
-        "1230",
-        "1234",
-        "1261",
-        "1301",
-        "1302",
-        "1303",
-        "1304",
-        "1305",
-        "1308",
-        "1309",
-        "1310",
-        "1311",
-        "1312",
-        "1313",
-        "1314",
-        "1315",
-        "1316",
-        "1317",
-        "1318",
-        "1319",
-        "1320",
-        "1321",
-        "2007",
-        "2056",
-        "20097",
-        "3001",
-        "3002",
-        "3006",
-        "3007",
-        "3008",
-        "3009",
-        "3010",
-      ],
-      // 代码里的数字字面量（去掉注释与字符串之后的 `1302`、`1302u16`、`1_302`）也算码的 crate：处理模型错误的 crate。
-      // net、env-local 里 WebSocket 的关闭码 1005 / 1006 是另一回事，不在其中。
-      numericCrates: [
-        "model",
-        "query",
-        "session",
-        "compact",
-        "agents",
-        "headless",
-        "tui",
-        "runtime",
-        "kernel-api",
-        "protocol-zcode",
-      ],
-      // 选厂商的写法 `Vendor::Zhipu`（含 `Vendor::{…, Zhipu}`，只看代码）：只在分类器目录与按端点选厂商的 profiles.rs
-      // （provider-errors.md §2.2，方案表是唯一来源）。测试文件也查。
-      selector: {
-        re: /\bVendor\s*::\s*(?:Zhipu\b|\{[^}]*\bZhipu\b)/,
-        owners: ["crates/model/src/errors/", "crates/model/src/profiles.rs"],
-      },
-    },
-  ],
-  // Anthropic / OpenAI 协议的错误类型、错误码与结束原因（字符串字面量与之完全相同才算；`content-filter` 这类带连字符的
-  // 别的写法不算）：只在分类器目录（provider-errors.md §5.1、§5.2、§5.4）。
-  protocol: {
-    owners: ["crates/model/src/errors/"],
-    groups: [
-      // 配额与账单用尽（中性分类 QuotaExhausted）。
-      {
-        id: "quota",
-        values: [
-          "insufficient_quota",
-          "billing_error",
-          "credit_balance_exhausted",
-          "organization_spend_limit_exceeded",
-          "project_spend_limit_exceeded",
-          "organization_usage_limit_exceeded",
-          "exceeded_current_quota_error",
-        ],
-      },
-      // 内容拦截（ContentBlocked；OpenAI 的结束原因）。
-      { id: "content-filter", values: ["content_filter"] },
-      // 过载（Overloaded）。
-      {
-        id: "overloaded",
-        values: ["overloaded_error", "server_is_overloaded", "engine_overloaded_error"],
-      },
-      // 限流（RateLimited）。
-      {
-        id: "rate-limit",
-        values: ["rate_limit_error", "rate_limit_exceeded", "rate_limit_reached_error"],
-      },
-      // 请求过大（TooLarge）。
-      { id: "too-large", values: ["request_too_large"] },
-      // 上下文超长（ContextOverflow；Anthropic 的结束原因与 OpenAI 的错误码）。
-      {
-        id: "context-overflow",
-        values: ["model_context_window_exceeded", "context_length_exceeded"],
-      },
-    ],
-  },
-};
+// 厂商与协议的错误词表在 policy-vocabulary.mjs（合入 PG 与执行中转后本文件超过 800 行，照 F126 的做法挪出去）。
+export { VENDOR_ERROR_TERMS } from "./policy-vocabulary.mjs";
 
 /// 厂商错误词的例外：只按文件与精确片段（同 PROTOCOL_TERM_EXCEPTIONS），没用到的是死项。值 `why` 写理由。
-export const VENDOR_ERROR_TERM_EXCEPTIONS = [];
+export const VENDOR_ERROR_TERM_EXCEPTIONS = [
+  {
+    file: "crates/node-records/src/usage.rs",
+    fragment: '"network_error"',
+    why: "model_usage.error_type 写 Node 的失败原因（usage.md D5）：Node 的 ModelFailureReason 里网络失败也叫这个词，不是智谱的结束原因",
+  },
+  {
+    file: "crates/base/src/plugin.rs",
+    fragment: 'pub const SENSITIVE_KEY: &str = "sensitive"',
+    why: "插件 manifest 的 userConfig 一项的敏感标记（ext.md §4.9，Node 与插件格式的字段名；ext 读、插件存储写配置值都用它，plugin-store.md §10），不是智谱的结束原因",
+  },
+];
 
 // ── 有含义的数字（docs/specs/rust-cli/constants.md §4，工作线 F122）。检查在 boundaries/numbers.mjs。──
 

@@ -12,7 +12,9 @@ use std::sync::Arc;
 use rust_cli_base::secret::RedactedString;
 use rust_cli_kernel_api::message::StopReason;
 use rust_cli_kernel_api::model::{ModelError, ModelEvent, QuerySource};
-use rust_cli_kernel_api::provider::{Credential, ModelCapabilities, ModelEndpoint, WireProtocol};
+use rust_cli_kernel_api::provider::{
+    Credential, EndpointAccess, ModelCapabilities, ModelEndpoint, WireProtocol,
+};
 use rust_cli_model::{FixedEndpoint, ProviderModel, RouteOptions};
 use rust_cli_net::{Egress, NetworkPolicy};
 use serde_json::{Value, json};
@@ -130,6 +132,9 @@ fn chat_endpoint(base_url: String) -> ModelEndpoint {
             ..ModelCapabilities::default()
         },
         renewable: false,
+        binding: None,
+        single_use: false,
+        access: EndpointAccess::default(),
     }
 }
 

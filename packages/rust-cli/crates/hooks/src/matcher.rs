@@ -11,8 +11,17 @@ use rust_cli_kernel_api::permission::syntax::{
 use rust_cli_kernel_api::tool::{LEGACY_TOOL_NAMES as LEGACY, canonical_tool_name};
 use serde_json::Value;
 
-use crate::config::{HookCommand, HookMatcher, HookShell};
+use crate::config::{HookCommand, HookShell};
+use crate::effective::Sourced;
+use rust_cli_kernel_api::hook_runs::HookOrigin;
 use rust_cli_kernel_api::tool_names;
+
+/// 选出来要跑的一个 hook 与它来自哪里（hooks.md §14.2）。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Selected {
+    pub origin: HookOrigin,
+    pub hook: HookCommand,
+}
 
 /// matcher 精确列表允许 `,`、空格与 `-` 的事件。
 const EXTENDED: &[HookEventName] = &[
@@ -164,7 +173,10 @@ fn dedup_key(hook: &HookCommand) -> String {
                 |args| Value::from(args.clone()).to_string(),
             );
             // 键带插件目录：两个插件里同样的命令不互相去重。
-            let root = command.plugin_root.as_deref().unwrap_or_default();
+            let root = command
+                .plugin
+                .as_ref()
+                .map_or("", |plugin| plugin.root.as_str());
             format!(
                 "{root}\0command\0{shell}\0{}\0{args}\0{condition}",
                 command.command
@@ -191,12 +203,12 @@ fn group(hook: &HookCommand) -> usize {
     }
 }
 
-/// 组内去重：保留第一次出现的位置、用最后一次出现的定义（JS `new Map(entries)`）。
-fn dedup(hooks: Vec<HookCommand>) -> Vec<HookCommand> {
-    let mut groups: [Vec<(String, HookCommand)>; 4] = Default::default();
+/// 组内去重：保留第一次出现的位置、用最后一次出现的定义（JS `new Map(entries)`）；来源跟着留下的定义。
+fn dedup(hooks: Vec<Selected>) -> Vec<Selected> {
+    let mut groups: [Vec<(String, Selected)>; 4] = Default::default();
     for hook in hooks {
-        let key = dedup_key(&hook);
-        let bucket = &mut groups[group(&hook)];
+        let key = dedup_key(&hook.hook);
+        let bucket = &mut groups[group(&hook.hook)];
         match bucket.iter_mut().find(|(known, _)| *known == key) {
             Some(slot) => slot.1 = hook,
             None => bucket.push((key, hook)),
@@ -238,34 +250,35 @@ fn condition_matches(condition: &str, tool: &str, input: &Value) -> bool {
 }
 
 /// 一次事件要运行的 hook，按配置的顺序。
-pub(crate) fn select(
-    event: HookEventName,
-    matchers: &[HookMatcher],
-    payload: &Value,
-) -> Vec<HookCommand> {
+pub(crate) fn select(event: HookEventName, matchers: &[Sourced], payload: &Value) -> Vec<Selected> {
     let query = match_query(event, payload);
-    let hooks: Vec<HookCommand> = matchers
+    let hooks: Vec<Selected> = matchers
         .iter()
-        .filter(|matcher| {
+        .filter(|sourced| {
             query
                 .as_deref()
-                .is_none_or(|query| matches(event, matcher.matcher.as_deref(), query))
+                .is_none_or(|query| matches(event, sourced.matcher.matcher.as_deref(), query))
         })
-        .flat_map(|matcher| matcher.hooks.iter().cloned())
+        .flat_map(|sourced| {
+            sourced.matcher.hooks.iter().map(|hook| Selected {
+                origin: sourced.origin.clone(),
+                hook: hook.clone(),
+            })
+        })
         .collect();
     let tool = payload.get("tool_name").and_then(Value::as_str);
     let input = payload.get("tool_input").unwrap_or(&Value::Null);
     dedup(hooks)
         .into_iter()
-        .filter(|hook| match hook.condition() {
+        .filter(|selected| match selected.hook.condition() {
             None => true,
             Some(condition) => match tool.filter(|_| TOOL_EVENTS.contains(&event)) {
                 Some(tool) => condition_matches(condition, tool, input),
                 None => false,
             },
         })
-        .filter(|hook| {
-            !(matches!(hook, HookCommand::Http(_))
+        .filter(|selected| {
+            !(matches!(selected.hook, HookCommand::Http(_))
                 && matches!(event, HookEventName::SessionStart | HookEventName::Setup))
         })
         .collect()

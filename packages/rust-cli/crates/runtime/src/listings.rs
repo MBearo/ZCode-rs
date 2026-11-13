@@ -4,7 +4,9 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use rust_cli_kernel_api::listing::{InvokedSkill, ListingEntry, ListingSource, Listings};
+use rust_cli_kernel_api::listing::{
+    InvokedSkill, ListingEntry, ListingSource, Listings, PluginCapabilities,
+};
 use rust_cli_kernel_api::message::Message;
 use rust_cli_kernel_api::orchestration::{ContextRequest, OrchestrationError};
 
@@ -27,6 +29,7 @@ impl ListingSource for CombinedListings {
             out.deferred_tools.extend(part.deferred_tools);
             out.agents.extend(part.agents);
             out.skills.extend(part.skills);
+            out.dynamic_skills.extend(part.dynamic_skills);
         }
         Ok(out)
     }
@@ -51,6 +54,19 @@ impl ListingSource for CombinedListings {
         let mut out = Vec::new();
         for source in &self.0 {
             out.extend(source.skill_mentions(request, input).await?);
+        }
+        Ok(out)
+    }
+
+    /// 被引用的插件的能力（context.md §15.11）：各来源的接起来（只有插件引用目录给出）。
+    async fn plugin_references(
+        &self,
+        request: &ContextRequest,
+        ids: &[String],
+    ) -> Result<Vec<PluginCapabilities>, OrchestrationError> {
+        let mut out = Vec::new();
+        for source in &self.0 {
+            out.extend(source.plugin_references(request, ids).await?);
         }
         Ok(out)
     }

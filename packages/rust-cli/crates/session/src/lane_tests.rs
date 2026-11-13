@@ -14,8 +14,9 @@ fn steer(id: &str, text: &str) -> CommandEnvelope {
         id: CommandId::new(id),
         command: Command::Submit {
             text: text.to_owned(),
-            attachments: Vec::new(),
+            extras: Default::default(),
             delivery: Delivery::Steer,
+            target: None,
         },
     }
 }
@@ -92,7 +93,7 @@ async fn a_notice_during_a_tool_joins_the_turn_at_the_next_tool_boundary() {
     assert_eq!(absorbed(&view.messages), ["notice:b1"]);
     assert!(notices_in(&view.messages).is_empty());
     assert_eq!(env.acked(), [1]);
-    assert!(view.background.is_empty() && !view.running);
+    assert!(view.background.is_empty() && view.running.is_none());
 }
 
 #[tokio::test]

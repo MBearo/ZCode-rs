@@ -19,6 +19,17 @@ pub struct ListingEntry {
     pub line: String,
 }
 
+/// 嵌套目录里发现的一个 skill 目录（ext.md §2.6.1）：context 据它发 `dynamic_skill`，一个目录只宣布一次。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DynamicSkillDir {
+    /// skill 目录的路径（已宣布的按它认）。
+    pub dir: String,
+    /// 相对 cwd 的路径（`pkg/.zcode/skills`），写进提醒。
+    pub display: String,
+    /// 这个目录里的 skill 合并之后的名字，按列目录的原始顺序。
+    pub names: Vec<String>,
+}
+
 /// 这一步可用的清单。为空表示没有可宣布的内容（对应能力还没接入时也是空）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Listings {
@@ -31,6 +42,9 @@ pub struct Listings {
     /// Skill 工具可用的 skill。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<ListingEntry>,
+    /// 这一步从嵌套目录发现的 skill 目录（`dynamic_skill`，docs/specs/rust-cli/ext.md §2.6.1），按发现的顺序。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dynamic_skills: Vec<DynamicSkillDir>,
 }
 
 #[async_trait]
@@ -76,6 +90,29 @@ pub trait ListingSource: Send + Sync {
     ) -> Result<Vec<String>, OrchestrationError> {
         Ok(Vec::new())
     }
+
+    /// 输入里引用的插件（`plugin_reference`，context.md §15.11；id 由前端层解析）：认识、启用的插件这一刻的能力，按 `ids` 的
+    /// 顺序；不认识、停用的不给。缺省没有。
+    async fn plugin_references(
+        &self,
+        _request: &ContextRequest,
+        _ids: &[String],
+    ) -> Result<Vec<PluginCapabilities>, OrchestrationError> {
+        Ok(Vec::new())
+    }
+}
+
+/// 输入里引用的一个插件这一刻可用的能力（context.md §15.11）：只有标识符，各自排好序。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginCapabilities {
+    /// `<name>@<marketplace>`。
+    pub id: String,
+    /// 来自这个插件的 skill（`<插件名>:<名字>`）。
+    pub skills: Vec<String>,
+    /// 这个插件的 MCP 服务器里连着、这一步有工具的（`plugin:<插件名>:<server>`）。
+    pub mcp_servers: Vec<String>,
+    /// 来自这个插件的 agent 类型（`<插件名>:…`）。
+    pub subagents: Vec<String>,
 }
 
 /// 调用过的一个 skill：名字、来源路径（`<来源>:<名字>`）与调用时展开的正文。

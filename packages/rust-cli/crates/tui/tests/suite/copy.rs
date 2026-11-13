@@ -277,25 +277,24 @@ async fn a_page_copies_its_text_with_its_own_key() {
         setup,
         |mut ui| async move {
             ui.wait_for("Ask before changes").await;
-            ui.submit("/stats all");
-            // 等计数到了（页上是方格图与一句话，tui-panels.md §4.2）再复制。
+            // 设置的 Context 段（2026-11-12 起 `/context` 在设置里，tui-panels.md §4）：等计数到了（方格图与一句话）再复制。
+            ui.submit("/context");
             ui.wait_for("comes with every request").await;
-            ui.key(KeyCode::Char('c'));
+            ui.press(KeyCode::Char('y'), KeyModifiers::CONTROL);
             ui.wait_for("Copied the page").await;
             let page = ui.copied().last().cloned().unwrap_or_default();
-            // 整页的字：面包屑在第一行（首尾的空行与共同的缩进去掉），段在下面。
-            assert!(page.starts_with("Stats  ›  Context"), "{page}");
+            // 这一屏的字：面包屑在第一行（首尾的空行与共同的缩进去掉），段在下面。
+            assert!(page.starts_with("Settings  ›  Context"), "{page}");
             assert!(page.contains("comes with every request"), "{page}");
             assert!(!page.ends_with('\n'), "{page}");
-            // 下一个键收起这一句；页还开着，`c` 不进草稿。
+            // 下一个键收起这一句；设置还开着。
             ui.key(KeyCode::Down);
             let screen = ui
                 .wait("the note to go", |s| !s.contains("Copied the page"))
                 .await;
-            assert!(screen.contains("Stats  ›  Context"), "{screen}");
-            // esc 回到数字的卡（打字再关上它）。
+            assert!(screen.contains("Settings  ›  Context"), "{screen}");
             ui.key(KeyCode::Esc);
-            ui.wait("the page to close", |s| !s.contains("Stats  ›"))
+            ui.wait("the settings to close", |s| !s.contains("Settings  ›"))
                 .await;
             // 设置页：`c` 是搜索的字，⌃y 复制这一屏的页（不含输入框与状态栏）。
             ui.submit("/settings");
@@ -310,5 +309,28 @@ async fn a_page_copies_its_text_with_its_own_key() {
             assert_eq!(sent, vec![page, settings]);
         },
     )
+    .await;
+}
+
+/// 回答里的公式与 Mermaid 图复制成原文（tui-kit.md §3.5「复制」，用户决定 2026-11-12）：只拖过公式的一部分也给整块的
+/// TeX；修改前复制出的是屏幕上的 Unicode 公式。
+#[tokio::test(flavor = "multi_thread")]
+async fn dragging_over_part_of_a_formula_copies_its_tex_source() {
+    let reply = "Here:\n\n$$\nx=\\frac{1}{2}\n$$\n\nDone.";
+    let model = GatedModel::scripted(vec![text_response(&[reply])]);
+    with_ui(model, wide(), |mut ui| async move {
+        ui.submit("hi");
+        let screen = ui
+            .wait("the formula", |s| {
+                s.contains("x=─") && !s.contains("esc stop")
+            })
+            .await;
+        let row = row_of(&screen, "x=─").unwrap();
+        let col = column_of(&screen, row, "x=─");
+        ui.drag((col, row), (col + 1, row));
+        // 修改前复制出的是 `x=`（屏幕上的两格），槽里说 `Copied 2 characters`。
+        ui.wait_for("Copied 3 lines").await;
+        assert_eq!(ui.copied(), vec!["$$\nx=\\frac{1}{2}\n$$".to_owned()]);
+    })
     .await;
 }

@@ -4,12 +4,14 @@
 use crate::app::element::Element;
 use crate::app::layout::Layout;
 use crate::markdown::document::Document;
-use crate::markdown::render::render;
-use crate::render::{Color, StyledLine, attr, width};
+use crate::markdown::render::{self, AnswerRenderCache, MARKDOWN_WORDS, Tail, render};
+use crate::render::{Color, StyledLine, width};
 use crate::theme::Rgb;
 use crate::theme::theme::Theme;
 
 mod cache;
+mod copy;
+mod math;
 mod rich;
 mod streaming;
 
@@ -35,6 +37,21 @@ fn sgr(e: &Element) -> String {
         .map(StyledLine::render)
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// kit 缺省（英文）的字下的 [`render::answer`]（tui 按界面语言传字，tui-kit.md §3.5「Mermaid」）。
+pub(super) fn answer(d: &Document, tail: Option<&Tail>, theme: &Theme) -> Element {
+    render::answer(d, tail, theme, &MARKDOWN_WORDS)
+}
+
+/// 同 [`answer`]，有缓存的 [`render::answer_cached`]。
+pub(super) fn answer_cached(
+    d: &Document,
+    tail: Option<&Tail>,
+    cache: &mut AnswerRenderCache,
+    theme: &Theme,
+) -> Element {
+    render::answer_cached(d, tail, cache, theme, &MARKDOWN_WORDS)
 }
 
 /// plain 主题下渲染一篇完整的文档。
@@ -139,23 +156,19 @@ fn strikethrough_is_sgr_9_with_no_combining_marks() {
     assert!(s.contains(";9"), "{s}");
 }
 
+/// plain：行内代码是青色的字，不写反引号（tui-kit.md §3.5，2026-11-12；以前留着 dim 的反引号）。
 #[test]
-fn plain_inline_code_keeps_its_backticks_dim() {
+fn plain_inline_code_is_cyan_without_backticks() {
     let ls = laid(&md("see `x`"), 60);
     assert_eq!(
         ls.iter().map(StyledLine::plain).collect::<Vec<_>>(),
-        v(&["   see `x`"])
+        v(&["   see x"])
     );
     let spans = &ls[0].spans;
-    let ticks: Vec<_> = spans.iter().filter(|sp| sp.text.contains('`')).collect();
     assert!(
-        !ticks.is_empty() && ticks.iter().all(|sp| sp.style.has_attr(attr::DIM)),
-        "{spans:?}"
-    );
-    assert!(
-        spans.iter().any(|sp| sp.text == "x"
-            && sp.style.fg_color() == Color::Default
-            && !sp.style.has_attr(attr::DIM)),
+        spans
+            .iter()
+            .any(|sp| sp.text == "x" && sp.style.fg_color() == Color::CYAN),
         "{spans:?}"
     );
 }
@@ -163,8 +176,8 @@ fn plain_inline_code_keeps_its_backticks_dim() {
 #[test]
 fn inline_code_stays_whole_when_it_fits_and_breaks_by_character_when_wider() {
     assert_eq!(
-        lines_at(&md("see `pnpm test` now"), 14),
-        v(&["   see", "   `pnpm test`", "   now"])
+        lines_at(&md("see `pnpm test` now"), 12),
+        v(&["   see", "   pnpm test", "   now"])
     );
     let long = lines_at(&md("`aaaa bbbb cccc`"), 10);
     assert!(long.iter().all(|l| l.chars().count() <= 10), "{long:?}");
@@ -172,14 +185,14 @@ fn inline_code_stays_whole_when_it_fits_and_breaks_by_character_when_wider() {
         .iter()
         .map(|l| l.chars().skip(3).collect::<String>())
         .collect();
-    assert_eq!(joined, "`aaaa bbbb cccc`");
+    assert_eq!(joined, "aaaa bbbb cccc");
 }
 
 #[test]
 fn a_code_span_in_a_table_cell_keeps_the_column_wide_enough_to_stay_whole() {
     // 宽 16：两列要分 10 格，单元格得折行；代码那一列至少留出整段代码的宽度。
     let ls = lines_at(&md("| a | b |\n|---|---|\n| `x y` | bbbb bbbb bbbb |"), 16);
-    assert!(ls.iter().any(|l| l.contains("`x y`")), "{}", ls.join("|"));
+    assert!(ls.iter().any(|l| l.contains("x y")), "{}", ls.join("|"));
 }
 
 #[test]
@@ -214,10 +227,10 @@ fn a_table_has_no_vertical_lines() {
 }
 
 #[test]
-fn inline_code_in_a_cell_counts_its_backticks_in_the_column_width() {
+fn inline_code_in_a_cell_is_as_wide_as_its_code() {
     assert_eq!(
         lines(&md("| `ab` | c |\n|---|---|\n| 1 | 2 |")),
-        v(&["   `ab`   c", "   ────────", "   1      2"])
+        v(&["   ab   c", "   ──────", "   1    2"])
     );
 }
 

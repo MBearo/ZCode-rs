@@ -98,14 +98,66 @@ pub fn request_message(tool: &str, reason: Option<&Reason>) -> String {
     }
 }
 
-/// 自动模式的分类器不可用（加后续说明）。
+/// 自动模式的分类器判不了（回复解析不了；加后续说明）。
 pub const CLASSIFIER_UNAVAILABLE: &str = "Auto mode could not evaluate this action and is blocking it for safety — run with --debug for details. This is not a judgment that the action is unsafe. This is usually transient — wait briefly and try this action again as-is; don't rewrite it. If it keeps failing, continue with other tasks that don't require this action and come back to it later. Note: reading files, searching code, and other read-only operations do not require the classifier and can still be used.";
 
-/// 分类器拦下（带结尾的说明）。
-pub fn classifier_blocked(reason: &str) -> String {
-    format!(
+/// 分类器的请求被安全拦截挡下（回复是 refusal，auto-classifier.md §16.3）。
+pub const CLASSIFIER_REFUSED: &str = "Auto mode could not evaluate this action and is blocking it for safety — a safety check separate from auto mode blocked this request because of earlier conversation content — it isn't about the action itself — run with --debug for details. This is not a judgment that the action is unsafe. Retrying it will hit the same refusal, so don't rewrite or rework the action to get around this — it reacts to earlier conversation content, not to the action itself, and it will keep firing for the rest of this conversation. Continue with other tasks that don't require this action. If it is essential, stop and tell the user that auto mode could not evaluate it, and suggest running this action outside auto mode (switch back to the default permission mode) or starting a fresh session. Note: reading files, searching code, and other read-only operations do not require the classifier and can still be used.";
+
+/// 判的过程中回合被停（执行器随后按中断改写结果）。
+pub const CLASSIFIER_ABORTED: &str = "Classifier request aborted";
+
+/// 分类器拦下（带结尾的说明）；`rule_tool` 有时另加一句“可以加一条权限规则”（auto-classifier.md §16.3）。
+pub fn classifier_blocked(reason: &str, rule_tool: Option<&str>) -> String {
+    let blocked = format!(
         "Permission for this action was denied by the ZCode auto mode classifier. Reason: {reason}. If you have other tasks that don't depend on this action, continue working on those. {WORKAROUND}If you believe this capability is essential to complete the user's request, first try a safer method. Get as much of the rest of the task done as you can, then STOP and explain to the user what you were trying to do and why you need this permission. Let the user decide how to proceed."
-    )
+    );
+    match rule_tool {
+        Some(tool) => format!(
+            "{blocked} To allow this type of action in the future, the user can add a permission rule for {tool} to their settings."
+        ),
+        None => blocked,
+    }
+}
+
+/// 只读的操作不经分类器（不可用的几种说明的最后一句）。
+const READ_ONLY_NOTE: &str = "Note: reading files, searching code, and other read-only operations do not require the classifier and can still be used.";
+/// 服务端要等这么久（毫秒）及以上时，说明换成“回合里等不完”的那一种。
+const LONG_WAIT_MS: u64 = 120_000;
+
+/// 分类器的请求失败（模型不可用）：哪个模型、为什么、服务端给的等待时间（auto-classifier.md §16.3）。
+pub fn classifier_unavailable(
+    tool: &str,
+    unavailable: &rust_cli_kernel_api::classifier::Unavailable,
+) -> String {
+    use rust_cli_kernel_api::classifier::UnavailableCause;
+    let model = &unavailable.model;
+    let cause = match unavailable.cause {
+        UnavailableCause::RateLimited => " (rate-limited)",
+        UnavailableCause::Overloaded => " (overloaded)",
+        UnavailableCause::ServerError => " (server error)",
+        UnavailableCause::TimedOut => " (timed out)",
+        UnavailableCause::ConnectionFailed => " (connection failed)",
+        UnavailableCause::Other => "",
+    };
+    let Some(ms) = unavailable.retry_after_ms else {
+        return format!(
+            "{model} is temporarily unavailable{cause}, so auto mode cannot determine the safety of {tool} right now. Wait a moment and then try this action again. If it keeps failing, continue with other tasks that don't require this action and come back to it later. {READ_ONLY_NOTE}"
+        );
+    };
+    let wait = rust_cli_kernel_api::classifier::wait_text(ms);
+    let head = format!(
+        "The API told auto mode's safety classifier ({model}) to wait {wait} from now{cause}, so auto mode cannot determine the safety of {tool} until then. This is not a judgment that the action is unsafe, so don't rework the action to get around it. "
+    );
+    if ms >= LONG_WAIT_MS {
+        format!(
+            "{head}You cannot wait this out inside the turn. Do not retry the action before then, and do not try any other action that needs auto mode's review: while the API still says to wait, each one is denied the same way, without being reviewed. Continue with work that needs no review. If there is none, stop and tell the user that auto mode has to wait {wait} for the API and that they can try again after that. When the user next asks, you may try again. {READ_ONLY_NOTE}"
+        )
+    } else {
+        format!(
+            "{head}Do not retry the action before then, and do not try any other action that needs auto mode's review: while the API still says to wait, each one is denied the same way, without being reviewed. Continue with work that needs no review, and try this action again once the wait is over. {READ_ONLY_NOTE}"
+        )
+    }
 }
 
 /// 工作目录列表，最多列 5 个，其余写成 “and N more”。
@@ -195,6 +247,11 @@ pub fn file_write_request(path: &str) -> String {
 /// plan 模式下的写入。
 pub fn file_plan_mode(path: &str) -> String {
     format!("Cannot write to {path} while in plan mode.")
+}
+
+/// plan 模式下调用不是只读的 MCP 工具。
+pub fn call_plan_mode(tool: &str) -> String {
+    format!("Cannot call {tool} while in plan mode.")
 }
 
 pub fn file_sensitive(path: &str) -> String {

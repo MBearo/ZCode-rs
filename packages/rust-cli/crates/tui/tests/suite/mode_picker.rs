@@ -142,10 +142,9 @@ async fn the_picker_lists_the_three_app_modes_with_their_descriptions() {
         ui.wait_for("Unsupported mode: edit. Available modes: build, guarded, yolo.")
             .await;
         ui.submit("/mode guarded");
-        let screen = ui
-            .wait_for("Autonomous: it asks only before commands that can destroy work.")
-            .await;
-        assert!(screen.contains("Autonomous ⇧⇥"), "{screen}");
+        // 状态栏换成新的模式；输入框上方不说模式的一句（2026-11-12 起，tui-display.md §4.3）。
+        let screen = ui.wait_for("Autonomous ⇧⇥").await;
+        assert!(!screen.contains("it asks only before"), "{screen}");
     })
     .await;
     // 中文：App 的中文名称与说明。
@@ -175,7 +174,12 @@ async fn the_picker_lists_the_three_app_modes_with_their_descriptions() {
         assert!(current.contains("当前"), "{screen}");
         ui.key(KeyCode::Down);
         ui.key(KeyCode::Enter);
-        ui.wait_for("自主：只在可能毁掉工作的命令前问。").await;
+        // 状态栏换成自主模式；输入框上方不说模式的一句（2026-11-12 起）。
+        let screen = ui.wait_for("自主模式 ⇧⇥").await;
+        assert!(
+            !screen.contains("自主：只在可能毁掉工作的命令前问。"),
+            "{screen}"
+        );
     })
     .await;
 }

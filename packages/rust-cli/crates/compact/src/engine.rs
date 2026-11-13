@@ -10,7 +10,7 @@ use rust_cli_kernel_api::message::{
 };
 use rust_cli_kernel_api::model::QuerySource;
 use rust_cli_kernel_api::orchestration::{
-    CompactProgress, CompactRequest, CompactResult, ContextRequest, QueryRequest,
+    CompactMeter, CompactProgress, CompactRequest, CompactResult, ContextRequest, QueryRequest,
 };
 use rust_cli_kernel_api::permission::PermissionMode;
 use rust_cli_kernel_api::tool_search;
@@ -73,15 +73,16 @@ fn preservable(history: &[Message], groups: &[Vec<&Message>]) -> usize {
         .count()
 }
 
-/// 压缩的进度（spec §4.1）：第一次摘要请求之前说开始；说过开始之后失败（不是中止）时说失败。没发摘要请求就放弃的
-/// （分组不够、不许全部摘要）两样都不说。
-struct Announce<'a> {
+/// 调用方要知道的（spec §4.1；usage.md §2.1.2）：进度——第一次摘要请求之前说开始，说过开始之后失败（不是中止）时说失败，
+/// 没发摘要请求就放弃的（分组不够、不许全部摘要）两样都不说；计量——每次摘要请求的 `ModelCall`。
+struct Caller<'a> {
     progress: Option<&'a dyn CompactProgress>,
+    meter: &'a dyn CompactMeter,
     trigger: rust_cli_kernel_api::message::CompactTrigger,
     started: AtomicBool,
 }
 
-impl Announce<'_> {
+impl Caller<'_> {
     async fn start(&self) {
         if let Some(progress) = self.progress
             && !self.started.swap(true, Ordering::Relaxed)
@@ -106,13 +107,14 @@ pub(crate) struct Engine<'a> {
 
 impl Engine<'_> {
     /// `fallback`：摘要部分没有 assistant 时许不许“全部摘要”（spec §3.1）。`progress`：第一次摘要请求之前说开始，
-    /// 之后失败（不是中止）时说失败（spec §4.1）；调用方已经说过开始时为 None。
+    /// 之后失败（不是中止）时说失败（spec §4.1）；调用方已经说过开始时为 None。`meter`：每次摘要请求的计量（usage.md §2.1.2）。
     pub(crate) async fn run(
         &self,
         request: &CompactRequest,
         fallback: bool,
         cancel: &CancellationToken,
         progress: Option<&dyn CompactProgress>,
+        meter: &dyn CompactMeter,
     ) -> Result<CompactResult, Failure> {
         let active = history::active(&request.messages);
         let refs: Vec<&Message> = active.iter().map(AsRef::as_ref).collect();
@@ -135,8 +137,9 @@ impl Engine<'_> {
         if groups.len() < groups::MIN_GROUPS {
             return Err(Failure::NotEnough);
         }
-        let announce = Announce {
+        let caller = Caller {
             progress,
+            meter,
             trigger: request.trigger,
             started: AtomicBool::new(false),
         };
@@ -149,7 +152,7 @@ impl Engine<'_> {
                     instructions.as_deref(),
                     fallback,
                     cancel,
-                    &announce,
+                    &caller,
                 )
                 .await?;
             self.finalize(request, pre_tokens, raw, split, cancel).await
@@ -161,7 +164,7 @@ impl Engine<'_> {
                 Ok(result)
             }
             Err(failure) => {
-                announce.fail(&failure).await;
+                caller.fail(&failure).await;
                 Err(failure)
             }
         }
@@ -173,6 +176,7 @@ impl Engine<'_> {
         split: &Split<'_>,
         instructions: Option<&str>,
         cancel: &CancellationToken,
+        meter: &dyn CompactMeter,
     ) -> Attempt {
         let meta = |text: &str, source: &str| {
             Message::User(UserMessage {
@@ -202,7 +206,13 @@ impl Engine<'_> {
         }));
         let query = QueryRequest {
             agent: request.agent.clone(),
+            // 修 bug（21-request-auth.md §14）：以前子代理里的摘要请求没有顶层会话，经宿主取凭据时找不到会话
+            root: request.root.clone(),
             max_turns: Some(1),
+            // 摘要请求与主线程同一份工具表与上下文（会话偏好关掉的 ToolSearch、记忆，app-prefs.md §4.2）；system 按会话这一刻
+            // 钉住的输入（摘要请求的输出端不持有会话，context.md §15.3）
+            preferences: request.preferences,
+            prompt: request.prompt.clone(),
             ..QueryRequest::new(
                 request.session.clone(),
                 self.ports.ids.run(),
@@ -213,7 +223,7 @@ impl Engine<'_> {
                 rust_cli_kernel_api::model::QuerySource::Compact,
             )
         };
-        request::run(self.ports.runner.as_ref(), query, cancel).await
+        request::run(self.ports.runner.as_ref(), query, cancel, meter).await
     }
 
     /// 保留尾段的阶梯（spec §3.1）：返回摘要原文与这次的切分。
@@ -226,7 +236,7 @@ impl Engine<'_> {
         instructions: Option<&str>,
         fallback: bool,
         cancel: &CancellationToken,
-        announce: &Announce<'_>,
+        caller: &Caller<'_>,
     ) -> Result<(String, Split<'m>), Failure> {
         let total = groups.len();
         let preservable = preservable(&request.messages, groups);
@@ -291,9 +301,12 @@ impl Engine<'_> {
                 }
             };
             // 缺陷修复（spec §4.1）：以前自动压缩的开始事件由主循环在摘要完成之后才发，摘要请求期间前端只看到 `Working`。
-            announce.start().await;
+            caller.start().await;
             attempts += 1;
-            match self.attempt(request, &split, instructions, cancel).await {
+            match self
+                .attempt(request, &split, instructions, cancel, caller.meter)
+                .await
+            {
                 Attempt::Summary { text, .. } => return Ok((text, split)),
                 Attempt::Aborted => return Err(Failure::Aborted),
                 Attempt::Failed { detail } => return Err(Failure::Error(detail)),
@@ -329,15 +342,22 @@ impl Engine<'_> {
         if request.agent.is_some() {
             return Vec::new();
         }
+        // 主线程的工具清单按这个会话的视图（会话级的 MCP 工具，工作线 F145）。
         let context = ContextRequest {
             tool_names: self
                 .ports
                 .tools
+                .clone()
+                .view(&request.session)
                 .tools()
                 .into_iter()
                 .filter(|tool| tool.is_enabled())
                 .map(|tool| tool.name().to_owned())
                 .collect(),
+            additional_directories: request.additional_directories.clone(),
+            preferences: request.preferences,
+            // 压缩附件里的前端上下文按会话的前端能力（context.md §15.6）
+            prompt: request.prompt.clone(),
             ..ContextRequest::new(
                 request.session.clone(),
                 request.workspace.clone(),
@@ -389,7 +409,7 @@ impl Engine<'_> {
             _ => None,
         };
         let restore = Restore {
-            tools: self.ports.tools.as_ref(),
+            tools: &self.ports.tools,
             machine: self.ports.machines.primary_machine(),
             controller: self.ports.machines.controller(),
             artifacts: self.ports.artifacts.clone(),

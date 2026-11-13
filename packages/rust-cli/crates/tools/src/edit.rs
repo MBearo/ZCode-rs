@@ -4,6 +4,7 @@
 //! 编辑，结果里注明文件另有改动。匹配允许弯引号与 `\uXXXX` 两种写法（[`crate::edit_match`]）。
 
 use async_trait::async_trait;
+use rust_cli_kernel_api::classifier::ClassifierInput;
 use rust_cli_kernel_api::env::{EnvError, EnvPath, FileVersion, ReadFile, WritePrecondition};
 use rust_cli_kernel_api::env_files::PutFile;
 use rust_cli_kernel_api::machine_param::MachineParam;
@@ -129,6 +130,10 @@ impl EditTool {
 
 #[async_trait]
 impl Tool for EditTool {
+    fn classifier_input(&self, input: &Value) -> ClassifierInput {
+        crate::classifier_input::edit(input)
+    }
+
     fn name(&self) -> &str {
         NAME
     }

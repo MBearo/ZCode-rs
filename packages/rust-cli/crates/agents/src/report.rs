@@ -112,15 +112,38 @@ pub(crate) fn launched(agent: &str) -> String {
     render(texts::launched(), &[("id", agent)])
 }
 
+/// 谁停了子代理（agents.md §5 的停止者表）：在停止命令进来的地方定下，随停止句柄带到终态，通知只读终态。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum StoppedBy {
+    /// 模型调 TaskStop。
+    Model,
+    /// 用户的停止（`/tasks`、App 的停止）；没有指明停止者时也是它。模型不能再续跑它（agents.md §6）。
+    #[default]
+    User,
+    /// 前台子代理随父工具调用被取消（父回合被停）：不是用户停了这个子代理，模型可以续跑（agents.md §5、§6）。
+    CallCancelled,
+}
+
+impl StoppedBy {
+    /// `<summary>` 里描述之后的部分。模型一方写产品名 `ZCode`（与 Cron 文字相同，agents.md §5）。父调用的取消同用户的那一句
+    /// （对照实现的缺省停止者；前台没有通知，不出现在文字里）。
+    fn summary(self) -> &'static str {
+        match self {
+            Self::Model => "was stopped by ZCode",
+            Self::User | Self::CallCancelled => "was stopped by user",
+        }
+    }
+}
+
 /// 后台子代理的终态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Ending {
     Completed,
     Failed,
-    /// 被 TaskStop 停止（后台子代理只有这一个中止来源；`killedBy: "parent"`）。
-    Killed,
-    /// 停放时被 TaskStop 停止（`killedBy` 缺省为 `"user"`，通知带最后的报告与用量）。
-    KilledParked,
+    /// 在跑时被停（通知不带用量）。
+    Killed(StoppedBy),
+    /// 停放时被停（通知带最后的报告与用量）。
+    KilledParked(StoppedBy),
 }
 
 impl Ending {
@@ -128,11 +151,22 @@ impl Ending {
         match self {
             Self::Completed => BackgroundStatus::Completed,
             Self::Failed => BackgroundStatus::Failed,
-            Self::Killed | Self::KilledParked => BackgroundStatus::Killed,
+            Self::Killed(_) | Self::KilledParked(_) => BackgroundStatus::Killed,
         }
     }
 
-    /// `<summary>` 里描述之后的部分。停止者写产品名 `ZCode`（与 Cron 文字相同，agents.md §5）。
+    /// 用户停的（`/tasks`、App 的停止）：SendMessage 不续跑它（agents.md §6）。
+    pub(crate) fn stopped_by_user(self) -> bool {
+        matches!(
+            self,
+            Self::Killed(StoppedBy::User) | Self::KilledParked(StoppedBy::User)
+        )
+    }
+
+    /// `<summary>` 里描述之后的部分。
+    ///
+    /// 修 bug（R-RESUME-NOTICE，agents.md §5）：以前停止者由终态的种类推断——在跑的一律写 TaskStop 的 `by ZCode`、停放的一律写
+    /// `by user`，用户在界面上停在跑的子代理也写成 `by ZCode`。现在两种终态都带停止者，这里只照它写。
     fn summary(self, error: Option<&str>) -> String {
         match self {
             Self::Completed => "finished".to_owned(),
@@ -142,8 +176,7 @@ impl Ending {
                     .filter(|error| !error.is_empty())
                     .unwrap_or("Unknown error")
             ),
-            Self::Killed => "was stopped by ZCode".to_owned(),
-            Self::KilledParked => "was stopped by user".to_owned(),
+            Self::Killed(by) | Self::KilledParked(by) => by.summary().to_owned(),
         }
     }
 }
@@ -180,7 +213,7 @@ pub(crate) fn envelope(
         ));
     }
     // 用量：完成时有；停放时被停止也有，运行中失败或被停止时没有。
-    if matches!(ending, Ending::Completed | Ending::KilledParked) {
+    if matches!(ending, Ending::Completed | Ending::KilledParked(_)) {
         let tokens = report.tokens.to_string();
         let tool_uses = report.tool_uses.to_string();
         let duration = report.duration_ms.to_string();

@@ -3,6 +3,7 @@
 //! 面板的画法在 kit 的 `skill_panel`，状态与按键在 `composer_skills.rs`、`skill_view.rs`。
 use std::collections::BTreeMap;
 
+use rust_cli_base::text::is_subsequence;
 use rust_cli_kernel_api::user_command::UserCommand;
 use rust_cli_tui_kit::app::widgets::fit::java_space;
 use rust_cli_tui_kit::app::widgets::mention_wire;
@@ -107,16 +108,6 @@ pub fn token(text: &str, cursor: usize) -> Option<(usize, String)> {
     }
 }
 
-fn subsequence(q: &str, within: &str) -> bool {
-    let mut qs = q.chars().peekable();
-    for c in within.chars() {
-        if qs.peek() == Some(&c) {
-            qs.next();
-        }
-    }
-    qs.peek().is_none()
-}
-
 /// `q` 找到的技能，好的在前（不分大小写）：名字以它开头；名字的一段，或各段的首字母，以它开头；名字含它；名字按次序含它的
 /// 字母；说明含它。同一档里按目录的次序（Puffin `matches`）。
 pub fn matches<'a>(skills: &'a [MentionSkill], q: &str) -> Vec<&'a MentionSkill> {
@@ -137,7 +128,7 @@ pub fn matches<'a>(skills: &'a [MentionSkill], q: &str) -> Vec<&'a MentionSkill>
             1
         } else if n.contains(&q) {
             2
-        } else if subsequence(&q, &n) {
+        } else if is_subsequence(&q, &n) {
             3
         } else if k.description.to_lowercase().contains(&q) {
             4

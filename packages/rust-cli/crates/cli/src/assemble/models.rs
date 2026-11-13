@@ -18,23 +18,28 @@ use rust_cli_base::TaskScope;
 use rust_cli_base::names::DOT_DIR;
 use rust_cli_base::secret::RedactedString;
 use rust_cli_kernel_api::clock::Clock;
-use rust_cli_kernel_api::default_model::{DefaultModel, unselected as unselected_default};
-use rust_cli_kernel_api::model::{ModelPort, ModelSelection};
+use rust_cli_kernel_api::default_model::{
+    DefaultModel, SettleDefault, unselected as unselected_default,
+};
+use rust_cli_kernel_api::external_accounts::ExternalAccounts;
+use rust_cli_kernel_api::model::{ModelError, ModelPort, ModelSelection};
 use rust_cli_kernel_api::model_name::{self, LookupError};
 use rust_cli_kernel_api::provider::{
-    ModelCatalog, ModelDirectory, ModelEndpoints, ModelLimits, TokenLimits, WireProtocol,
+    ModelCapabilities, ModelCatalog, ModelDirectory, ModelEndpoints, ModelLimits, TokenLimits,
+    WireProtocol,
 };
 use rust_cli_model::{
-    AnthropicEndpoint, CapabilityRules, FixedEndpoint, ProviderModel, RouteOptions,
-    UnconfiguredModel,
+    AnthropicEndpoint, EndpointRules, FixedEndpoint, ProviderModel, RouteOptions, UnconfiguredModel,
 };
 use rust_cli_net::Egress;
 use rust_cli_paths::StoragePath;
 use rust_cli_platform::{Platform, SiteRules};
+use serde_json::Value;
 
 use crate::assemble::options::Assumptions;
 
 /// 显式覆盖用的环境变量（启动时捕获，controller 的事实）。只给测试的声明不在这里（`facts::TestHooks`，F129）。
+#[derive(Clone, Default)]
 pub(crate) struct Override {
     pub base_url: Option<String>,
     pub api_key: Option<RedactedString>,
@@ -51,53 +56,69 @@ pub(crate) fn rule_base_url(base_url: &str) -> String {
     rust_cli_model::anthropic_v1_base_url(base_url)
 }
 
-/// 显式覆盖的能力与压缩上限（修复线 F23、F61，model.md §6、§11，compact.md §2）：内置配置的通用规则，同一份规则与
-/// 规则地址，按选择里的模型算（`/model` 可以换）。`assume`：两个测试声明（`_ZCODE_ASSUME_FIRST_PARTY_BASE_URL`、
+/// 显式覆盖的规则（修复线 F23、F61，MODEL-OPTIONS 的 MO-3；model.md §6、§9、§11，compact.md §2）：内置配置的通用规则，同一份
+/// 规则与规则地址，按选择里的模型算（`/model` 可以换）。`assume`：两个测试声明（`_ZCODE_ASSUME_FIRST_PARTY_BASE_URL`、
 /// `_ZCODE_ASSUME_TOOL_SEARCH`）。
-fn explicit_rules(
-    rules: SiteRules,
-    base_url: &str,
-    assume: &Assumptions,
-) -> (CapabilityRules, Arc<dyn ModelLimits>) {
+fn explicit_rules(rules: SiteRules, base_url: &str, assume: &Assumptions) -> Arc<ExplicitRules> {
     let url = if assume.first_party {
         OFFICIAL_RULE_URL.to_owned()
     } else {
         rule_base_url(base_url)
     };
-    let limits = Arc::new(ExplicitLimits {
-        rules: Arc::new(rules),
+    Arc::new(ExplicitRules {
+        rules,
         url,
-        rule_model: assume.rule_model.clone(),
-    });
-    let shared = limits.clone();
-    let tool_search = assume.tool_search;
-    let capabilities: CapabilityRules = Arc::new(move |model: &str| {
-        let mut capabilities = shared.rules.capabilities(
-            WireProtocol::AnthropicMessages,
-            &shared.url,
-            shared.rule_model.as_deref().unwrap_or(model),
-        );
-        capabilities.supports_tool_search |= tool_search;
-        capabilities
-    });
-    (capabilities, limits)
+        tool_search: assume.tool_search,
+    })
 }
 
-/// 显式覆盖的压缩上限（修复线 F61）：规则的 `contextWindow` 与 `optionSpecs.maxOutputTokens.max`。
+/// 显式覆盖的能力、档位、补丁与压缩上限（规则的 `contextWindow` 与 `optionSpecs.maxOutputTokens.max`）。
 ///
-/// 修 bug：以前显式覆盖没有模型目录，压缩与 `/context` 按卡片或默认窗口 200,000，配置 1M 的 glm-5.3 在约 167k 就压缩。
-struct ExplicitLimits {
-    rules: Arc<SiteRules>,
+/// 修 bug（F61）：以前显式覆盖没有模型目录，压缩与 `/context` 按卡片或默认窗口 200,000，配置 1M 的 glm-5.3 在约 167k 就压缩。
+/// 修改（MO-3，model-options.md §12.3）：以前没有补丁，没有卡片的模型（GLM 等）一个推理字段都不发。
+struct ExplicitRules {
+    rules: SiteRules,
     url: String,
-    /// 只给测试用的 `_ZCODE_ASSUME_RULE_MODEL`（工作线 F121）：按这个模型 ID 查规则。
-    rule_model: Option<String>,
+    tool_search: bool,
 }
 
-impl ModelLimits for ExplicitLimits {
+impl EndpointRules for ExplicitRules {
+    fn capabilities(&self, model: &str) -> ModelCapabilities {
+        let mut capabilities =
+            self.rules
+                .capabilities(WireProtocol::AnthropicMessages, &self.url, model);
+        capabilities.supports_tool_search |= self.tool_search;
+        capabilities
+    }
+
+    fn reasoning_levels(&self, model: &str) -> Option<Vec<String>> {
+        let options = self
+            .rules
+            .option_maps(WireProtocol::AnthropicMessages, &self.url, model);
+        Some(options.levels().to_vec()).filter(|levels| !levels.is_empty())
+    }
+
+    /// 卡片路（模型有自己的卡片）没有补丁：请求体与对齐基准相同（model-options.md §4.2、§12.3）。配置路按规则求补丁，同平台层。
+    fn patches(
+        &self,
+        selection: &ModelSelection,
+        output_limit: Option<u64>,
+    ) -> Result<Vec<Value>, ModelError> {
+        if rust_cli_prompts::models::card(&selection.model).is_some() {
+            return Ok(Vec::new());
+        }
+        self.rules.patches(
+            WireProtocol::AnthropicMessages,
+            &self.url,
+            (selection, output_limit),
+        )
+    }
+}
+
+impl ModelLimits for ExplicitRules {
     fn limits(&self, selection: &ModelSelection) -> Option<TokenLimits> {
-        let model = self.rule_model.as_deref().unwrap_or(&selection.model);
         self.rules
-            .limits(WireProtocol::AnthropicMessages, &self.url, model)
+            .limits(WireProtocol::AnthropicMessages, &self.url, &selection.model)
     }
 }
 
@@ -191,6 +212,19 @@ pub(crate) fn with_effort(
     selection
 }
 
+/// 显式覆盖的 `--effort`（MO-3，model-options.md §12.3）：按规则的档位对档；规则答不出时原样（同以前）。
+fn with_explicit_effort(
+    mut selection: ModelSelection,
+    effort: Option<&str>,
+    rules: &ExplicitRules,
+) -> ModelSelection {
+    if let Some(level) = effort {
+        let offered = rules.reasoning_levels(&selection.model);
+        crate::commands::effort::apply(&mut selection, level, offered.as_deref());
+    }
+    selection
+}
+
 /// 新会话的缺省选择：现在就有，或要等平台层的模型目录（工作线 F140，performance.md §12.3）。
 pub(crate) enum Chosen {
     Now(ModelSelection),
@@ -200,6 +234,36 @@ pub(crate) enum Chosen {
         flags: memory::Flags,
         choosing: BoxFuture<'static, ModelSelection>,
     },
+    /// App 的 v5 模式（platform.md §12.2）：外部账号层由 Host 推来，一定晚于组装，之后还会变（启动后才登录、买了套餐）。等第一份按目录选，
+    /// 之后格子每换一代按那一刻的目录重新选、换上（[`Following::follow`]，platform.md §12.2）。
+    Following(Following),
+}
+
+/// 跟着外部账号层定缺省模型：唯一来源是格子（O1），任务是这个值的唯一写者；等的是格子的换代（watch），不计时。
+pub(crate) struct Following {
+    flags: memory::Flags,
+    platform: Arc<Platform>,
+    accounts: ExternalAccounts,
+}
+
+impl Following {
+    /// 进程结束为止（格子在本进程里一直活着）。每次按格子的现值选：连续几次换代只选最后一次；选的时候格子又换了代，下一圈立即再选。
+    /// 宿主不下发账号层（`decline`）时选一次就结束（不会再变）。选不出不写晚到原因（22 §2.3 第 1 条）：请求按那一刻的目录取端点。
+    async fn follow(self, settle: SettleDefault) {
+        self.accounts.arrived().await;
+        let mut seen = self.accounts.current().map(|facts| facts.version);
+        loop {
+            let (flag, effort) = (self.flags.0.as_deref(), self.flags.1);
+            let selection = choose(&self.platform, flag, effort)
+                .await
+                .unwrap_or_else(|_| unselected(self.flags.0.clone()));
+            settle.settle(selection);
+            let Some(version) = seen else {
+                return;
+            };
+            seen = Some(self.accounts.changed_after(version).await);
+        }
+    }
 }
 
 /// 组装的结果：端点来源（选不出模型时是给用户的原因）、新会话的默认选择与压缩的上限查询（修复线 F61：两种模式都有，
@@ -256,6 +320,7 @@ pub(crate) async fn assemble(
     explicit: &Override,
     assume: &Assumptions,
     (flag, effort): (Option<String>, Option<&'static str>),
+    accounts: Option<ExternalAccounts>,
 ) -> Assembled {
     let unselected_now = |reason: String, limits: Arc<dyn ModelLimits>| Assembled {
         endpoints: Err(reason),
@@ -267,8 +332,8 @@ pub(crate) async fn assemble(
     if let Some(endpoint) = anthropic_endpoint(explicit.base_url.clone(), explicit.api_key.clone())
     {
         // 规则先算：没选出模型时 `/model` 还能换（tui.md §6），压缩的上限照样按规则。
-        let (capabilities, limits) =
-            explicit_rules(platform.site_rules().await, &endpoint.base_url, assume);
+        let rules = explicit_rules(platform.site_rules().await, &endpoint.base_url, assume);
+        let limits: Arc<dyn ModelLimits> = rules.clone();
         let configured = match (&flag, &explicit.model) {
             (None, None) => platform.configured_default_model().await,
             _ => None,
@@ -277,12 +342,12 @@ pub(crate) async fn assemble(
             Ok(model) => model,
             Err(reason) => return unselected_now(reason, limits),
         };
-        let selection = with_effort(
+        let selection = with_explicit_effort(
             ModelSelection::new("anthropic".to_owned(), model),
             effort,
-            None,
+            &rules,
         );
-        let fixed = FixedEndpoint::new(endpoint).with_capabilities(capabilities);
+        let fixed = FixedEndpoint::new(endpoint).with_rules(rules);
         return Assembled {
             endpoints: Ok(Arc::new(fixed)),
             selection: Chosen::Now(selection),
@@ -295,6 +360,23 @@ pub(crate) async fn assemble(
     let limits: Arc<dyn ModelLimits> = platform.clone();
     let late: Arc<OnceLock<String>> = Arc::default();
     let flags = (flag.clone(), effort);
+    // App 的 v5 模式（platform.md §12.2）：账号层由 Host 推来（Host 在握手 ready 时投第一份），缺省模型跟着它定。
+    // 缺陷修复（22 §2.3 第 1 条）：选不出时不写晚到原因——外部账号层还会变，选不出不是永久的原因。
+    // 修 bug（ACCOUNT-OVERLAY 报的）：以前只按第一份定一次，启动后才登录的用户，任务工具的开关与旁路请求的兜底模型一直按空模型算，
+    // 直到 App 重启；现在格子每换一代重新选。
+    if let Some(accounts) = accounts {
+        return Assembled {
+            endpoints: Ok(platform.clone()),
+            selection: Chosen::Following(Following {
+                flags,
+                platform,
+                accounts,
+            }),
+            limits,
+            assume_first_party: false,
+            late,
+        };
+    }
     let choosing = {
         let (platform, late) = (platform.clone(), late.clone());
         async move {
@@ -367,6 +449,19 @@ pub(crate) async fn default_model(
     let (flags, choosing) = match chosen {
         Chosen::Now(selection) => return (settled(selection, false).into(), scope),
         Chosen::Later { flags, choosing } => (flags, choosing),
+        // App 的 v5 模式（platform.md §12.2）：跟随的任务定下第一份（`wait` 时等它），之后格子换代时换上
+        Chosen::Following(following) => {
+            let flags = following.flags.clone();
+            let (settle, default) = DefaultModel::pending();
+            let _task = scope
+                .spawner()
+                .spawn("default-model", following.follow(settle));
+            if wait {
+                let selection = settled(default.settled().await, false);
+                memory::remember(&memory, &flags, &selection).await;
+            }
+            return (default, scope);
+        }
     };
     if wait {
         let selection = settled(choosing.await, false);

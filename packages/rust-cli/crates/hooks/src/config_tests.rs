@@ -22,7 +22,7 @@ fn commands(effective: &Effective, event: HookEventName) -> Vec<String> {
         .get(&event)
         .into_iter()
         .flatten()
-        .flat_map(|matcher| matcher.hooks.iter().map(HookCommand::display))
+        .flat_map(|sourced| sourced.matcher.hooks.iter().map(HookCommand::display))
         .collect()
 }
 
@@ -54,8 +54,9 @@ fn parses_every_hook_type_and_field() {
             timeout: Some(5.0),
             condition: Some("Bash(git *)".to_owned()),
             background: true,
-            plugin_root: None,
+            plugin: None,
             deny_on_error: false,
+            status_message: None,
         })
     );
     assert_eq!(hooks[0].display(), "node a.js");

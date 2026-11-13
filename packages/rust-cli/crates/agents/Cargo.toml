@@ -20,6 +20,7 @@ parity = []
 [dependencies]
 async-trait.workspace = true
 futures-util.workspace = true
+icu_normalizer.workspace = true
 rust-cli-base.workspace = true
 rust-cli-kernel-api.workspace = true
 rust-cli-prompts.workspace = true

@@ -30,17 +30,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use rust_cli_kernel_api::clock::Ids;
-use rust_cli_kernel_api::compaction::{ContextNotice, ContextOccupancy, PostCompactContext};
+use rust_cli_kernel_api::compaction::{
+    ContextNotice, ContextOccupancy, PostCompactContext, Unmetered,
+};
 use rust_cli_kernel_api::env::Operations;
 use rust_cli_kernel_api::env_registry::EnvironmentRegistry;
 use rust_cli_kernel_api::history;
 use rust_cli_kernel_api::message::{CompactTrigger, Message};
 use rust_cli_kernel_api::model::ModelSelection;
 use rust_cli_kernel_api::orchestration::{
-    AutoCompactOutcome, CompactProgress, CompactRequest, CompactResult, CompactTracking, Compactor,
-    HookRunner, OrchestrationError, QueryRunner, ToolRegistry,
+    AutoCompactOutcome, CompactMeter, CompactProgress, CompactRequest, CompactResult,
+    CompactTracking, Compactor, HookRunner, OrchestrationError, QueryRunner, ToolRegistry,
 };
-use rust_cli_kernel_api::provider::ModelLimits;
+use rust_cli_kernel_api::provider::{ModelLimits, TokenLimits};
 use rust_cli_kernel_api::store::ArtifactStore;
 use rust_cli_kernel_api::tool::ReadFileStates;
 use tokio_util::sync::CancellationToken;
@@ -143,11 +145,14 @@ impl CompactConfig {
     /// 修 bug（F61）：以前有“有目录 / 没目录”两条路——只有异步的 `auto_compact` 读目录，三个同步方法传“没有目录”，
     /// 显式覆盖连目录也没有，没有卡片的模型（例如配置 1M 的 glm-5.3）按 200,000 压缩、显示。
     pub fn facts(&self, selection: &ModelSelection) -> ModelFacts {
-        let limits = self
-            .limits
+        ModelFacts::resolve(selection, self.token_limits(selection))
+    }
+
+    /// 模型上限查询的结果（没有查询、答不出时为 None）。
+    fn token_limits(&self, selection: &ModelSelection) -> Option<TokenLimits> {
+        self.limits
             .as_ref()
-            .and_then(|limits| limits.limits(selection));
-        ModelFacts::resolve(selection, limits)
+            .and_then(|limits| limits.limits(selection))
     }
 }
 
@@ -179,13 +184,14 @@ impl Compaction {
         fallback: bool,
         cancel: &CancellationToken,
         progress: Option<&dyn CompactProgress>,
+        meter: &dyn CompactMeter,
     ) -> Result<CompactResult, Failure> {
         Engine { ports: &self.ports }
-            .run(request, fallback, cancel, progress)
+            .run(request, fallback, cancel, progress, meter)
             .await
     }
 
-    /// 自动压缩的判定、熔断与压缩；`progress` 见 [`Engine::run`]。
+    /// 自动压缩的判定、熔断与压缩；`progress` 见 [`Engine::run`]，它也计量；没有时不计量。
     async fn auto(
         &self,
         mut request: CompactRequest,
@@ -215,7 +221,11 @@ impl Compaction {
         // 阈值触发只在达到阻塞线时许“全部摘要”（compact.md §3.1）。
         let blocked =
             window::level(tokens, &facts, &self.config.thresholds()) == window::Level::Blocked;
-        match self.run(&request, blocked, cancel, progress).await {
+        let meter: &dyn CompactMeter = match progress {
+            Some(progress) => progress,
+            None => &Unmetered,
+        };
+        match self.run(&request, blocked, cancel, progress, meter).await {
             Ok(result) => {
                 *tracking = CompactTracking {
                     compacted: true,
@@ -252,7 +262,7 @@ impl Compactor for Compaction {
 
     /// footer 的 ctx（tui-display.md §2.6，修复线 F27）：`(token, 有效窗口)`，与 [`Self::context_notice`] 同一套 token、
     /// 窗口（[`CompactConfig::facts`]）与覆盖。F14 起这里没有实现（提示改成 `context_notice`），F27 起会话 actor 又发这一对值。
-    /// `compact_at` 是生效的自动压缩位置（compact.md §2.3），界面不自己算。
+    /// `compact_at` 是生效的自动压缩位置（compact.md §2.3），界面不自己算。`window` 是模型的标称窗口（前端的上下文环的上限，§2.1）。
     fn context_usage(
         &self,
         history: &[Message],
@@ -264,6 +274,7 @@ impl Compactor for Compaction {
             used_tokens: Self::tokens(history),
             max_tokens: window::effective(&facts, &thresholds),
             compact_at: window::compact_at(&facts, &thresholds, self.config.auto),
+            window: window::nominal(selection, self.config.token_limits(selection)),
         })
     }
 
@@ -321,10 +332,11 @@ impl Compactor for Compaction {
             .then(|| blocking::text(failure))
     }
 
-    async fn compact(
+    async fn compact_metered(
         &self,
         request: CompactRequest,
         cancel: CancellationToken,
+        meter: &dyn CompactMeter,
     ) -> Result<CompactResult, OrchestrationError> {
         if request.trigger != CompactTrigger::Manual && !self.config.auto {
             return Err(OrchestrationError::Unsupported {
@@ -332,7 +344,7 @@ impl Compactor for Compaction {
             });
         }
         // 手动与反应式压缩许“全部摘要”（没有媒体超限错误时）。
-        self.run(&request, true, &cancel, None)
+        self.run(&request, true, &cancel, None, meter)
             .await
             .map_err(|f| failed(&f))
     }
@@ -347,10 +359,11 @@ impl Compactor for Disabled {
         false
     }
 
-    async fn compact(
+    async fn compact_metered(
         &self,
         _request: CompactRequest,
         _cancel: CancellationToken,
+        _meter: &dyn CompactMeter,
     ) -> Result<CompactResult, OrchestrationError> {
         Err(OrchestrationError::Unsupported {
             what: "compaction inside a compaction request".to_owned(),

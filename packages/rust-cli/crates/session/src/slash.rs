@@ -11,6 +11,7 @@ use rust_cli_kernel_api::ids::{RunId, ToolUseId};
 use rust_cli_kernel_api::message::{
     AttachmentMessage, ContentBlock, Message, UserMessage, UserOrigin,
 };
+use rust_cli_kernel_api::run_tools::RunTools;
 use rust_cli_kernel_api::tool::ToolUseContext;
 use rust_cli_kernel_api::user_command::{ExpandedKind, Expansion, UserCommands};
 
@@ -26,7 +27,7 @@ pub(crate) struct Inputs {
 
 impl Actor {
     /// 展开时 `!` 命令用的工具上下文：操作来源是用户（`Origin::User`），取消令牌是本回合的中止信号；询问与会话操作都经
-    /// 这个回合的输出端。
+    /// 这个回合的输出端。工具是主线程注册表在这个会话的视图、没有禁用名单（这些调用不是模型发起的，tools-more.md §3.5）。
     pub(crate) fn command_context(
         &self,
         run: &RunId,
@@ -39,8 +40,15 @@ impl Actor {
             run: run.clone(),
             tool_use: ToolUseId::new(operation.as_str()),
             agent: None,
+            root: None,
             workspace: self.meta.workspace.clone(),
             mode: self.mode(),
+            additional_directories: self.additional_directories.clone(),
+            session_rules: self.session_rules.clone(),
+            tools: Arc::new(RunTools::new(
+                self.deps.tools.clone().view(&self.meta.id),
+                &[],
+            )),
             cancel: abort.token().clone(),
             machine: self.deps.machines.primary_machine(),
             controller: self.deps.machines.controller(),
@@ -54,6 +62,8 @@ impl Actor {
                     session: Some(self.meta.id.clone()),
                 },
             ),
+            // 用户的命令不是模型这一步发的调用：没有对话摘录（auto-classifier.md §15.5）
+            transcript: None,
         }
     }
 }

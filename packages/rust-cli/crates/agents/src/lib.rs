@@ -11,6 +11,7 @@
 
 mod agent_tool;
 mod child;
+mod classifier_input;
 mod context;
 mod custom;
 mod definitions;
@@ -82,6 +83,9 @@ pub struct AgentsPorts {
     pub peers: Arc<dyn rust_cli_kernel_api::peers::PeerMessaging>,
     /// 操作上下文的工厂（同会话 actor 的 `SessionDeps::operations`）：子代理里停掉 monitor 的操作上下文。
     pub operations: rust_cli_kernel_api::env::Operations,
+    /// 主循环的模型端口：子代理的 `effort` 按子代理的模型可选的档位对档（`ModelPort::reasoning_levels`，
+    /// docs/specs/rust-cli/model-options.md §12.2）。
+    pub model: Arc<dyn rust_cli_kernel_api::model::ModelPort>,
 }
 
 /// Task v2 四个工具开不开（[`task_tools_enabled`]）。
@@ -115,8 +119,20 @@ pub struct AgentsConfig {
     pub keep_alive: bool,
     /// 后台子代理能询问用户（交互界面；`-p` 与 stream-json 不询问，agents.md §4.1.1）。
     pub background_prompts: bool,
-    /// fork 子代理（修复线 L-A，agents.md §8.1）：交互会话打开，`-p` 关。打开时 Agent 用 fork 写法、全部在后台。
+    /// fork 子代理（修复线 L-A，agents.md §8.1）：交互会话打开，`-p` 与 App 关。打开时 Agent 用 fork 写法、全部在后台。
     pub fork: bool,
+    /// 模型没给 `run_in_background` 时子代理在后台还是前台（agents.md §8.2）；fork 打开时不起作用。
+    pub launch: SubagentLaunch,
+}
+
+/// 子代理缺省的启动方式（重做线 SUBAGENT-MODE，agents.md §8.2）：入口按 `ZCODE_SUBAGENT_BACKGROUND` 定一次。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SubagentLaunch {
+    /// 缺省后台：模型传 `run_in_background: false` 才在前台（对照实现的非交互形态）。
+    #[default]
+    Background,
+    /// 缺省前台：模型传 `run_in_background: true` 才在后台；Agent 换成缺省前台的写法（agents.md §8.2.4）。
+    Foreground,
 }
 
 impl AgentsPorts {
@@ -140,6 +156,7 @@ pub(crate) struct Core {
     pub(crate) keep_alive: bool,
     pub(crate) background_prompts: bool,
     pub(crate) fork: bool,
+    pub(crate) launch: SubagentLaunch,
     /// 主线程的完整注册表（基础工具 + 本 crate 的工具）；子代理从它过滤。弱引用：注册表里的工具持有 Core，
     /// 两者在 [`Agents::new`] 里用 `Arc::new_cyclic` 一次建好，没有“先建后接”的空档。
     registry: Weak<AgentRegistry>,
@@ -218,6 +235,15 @@ impl ToolRegistry for AgentRegistry {
     fn keeps_order(&self) -> bool {
         self.base.keeps_order()
     }
+
+    /// 基础注册表的视图加上本 crate 的同一组工具（工作线 F145）。
+    fn view(self: Arc<Self>, root: &SessionId) -> Arc<dyn ToolRegistry> {
+        Arc::new(Self {
+            base: self.base.clone().view(root),
+            own: self.own.clone(),
+            core: self.core.clone(),
+        })
+    }
 }
 
 pub struct Agents {
@@ -229,17 +255,19 @@ impl Agents {
     pub fn new(ports: AgentsPorts, base: Arc<dyn ToolRegistry>, config: AgentsConfig) -> Self {
         let live = Arc::new(Live::new(ports.clock.clone()));
         let registry = Arc::new_cyclic(|registry: &Weak<AgentRegistry>| {
+            let hub = Hub::default();
             let core = Arc::new(Core {
                 catalog: ports.catalog.clone(),
-                board: TaskBoard::new(ports.tasks.clone(), &ports.spawner),
+                board: TaskBoard::new(ports.tasks.clone(), hub.clone(), &ports.spawner),
                 ports,
                 runs: Arc::default(),
                 live,
-                hub: Hub::default(),
+                hub,
                 monitors: monitors::MonitorBoard::default(),
                 keep_alive: config.keep_alive,
                 background_prompts: config.background_prompts,
                 fork: config.fork,
+                launch: config.launch,
                 registry: registry.clone(),
             });
             let mut own: Vec<Arc<dyn Tool>> = vec![Arc::new(AgentTool { core: core.clone() })];
@@ -275,23 +303,23 @@ impl Agents {
 
     /// 任务提醒读的任务清单（agents.md §7.4）：子会话读顶层会话的清单。
     pub fn task_reader(&self) -> Arc<dyn rust_cli_kernel_api::agents::TaskReader> {
-        Arc::new(TaskLists(self.core.clone()))
+        Arc::new(TaskLists(Arc::downgrade(&self.core)))
     }
 }
 
-struct TaskLists(Arc<Core>);
+/// 缺陷修复（丢掉的内核不释放，docs/issues/rust-cli-kernel-release/01-dropped-kernel-not-freed.md）：读者交给上下文组装器
+/// （`PromptAssembler::bind_tasks`），而内部状态的 `AgentsPorts.context` 就是这个组装器；以前这里强持有内部状态，成环，
+/// 丢掉 `LocalKernel` 后整张图留在内存里。现在只存弱引用：内部状态由注册表里的工具与内核持有，内核活着时总能升级。
+struct TaskLists(Weak<Core>);
 
 #[async_trait]
 impl rust_cli_kernel_api::agents::TaskReader for TaskLists {
     async fn tasks(&self, session: &SessionId) -> Vec<rust_cli_kernel_api::agents::TaskRecord> {
-        let list = self.0.live.root_of(session);
-        let mut tasks = match self.0.board.read(&list).await {
-            Ok(list) => list.tasks,
-            Err(error) => {
-                tracing::warn!(%error, "the task list could not be read for the reminder");
-                Vec::new()
-            }
+        let Some(core) = self.0.upgrade() else {
+            tracing::error!("the task list was read after its kernel was released");
+            return Vec::new();
         };
+        let mut tasks = core.board.tasks(&core.live.root_of(session)).await;
         // 按数字 ID 升序（ID 是递增的十进制数）。
         tasks.sort_by_key(|task| task.id.parse::<u64>().unwrap_or(u64::MAX));
         tasks
@@ -308,6 +336,11 @@ impl AgentSignals for Signals {
 
     async fn ack(&self, session: &SessionId, seq: u64) {
         self.0.hub.ack(session, seq);
+    }
+
+    /// 会话自己的清单（agents.md §7.2，K-S9）：不换成顶层会话，子会话读到空；与写入经同一个 owner 串行。
+    async fn task_list(&self, session: &SessionId) -> Vec<rust_cli_kernel_api::agents::TaskRecord> {
+        self.0.board.tasks(session).await
     }
 
     async fn background(&self, session: &SessionId) -> Vec<AgentId> {
@@ -355,7 +388,7 @@ impl AgentSignals for Signals {
             .collect()
     }
 
-    /// 用户停止（`/tasks`）：主线程的可见范围，与 TaskStop 工具同一个函数。
+    /// 用户停止（`/tasks`、App 的停止）：主线程的可见范围，与 TaskStop 工具同一个函数；停止者是用户（agents.md §5）。
     async fn stop_task(
         &self,
         session: &SessionId,
@@ -371,6 +404,7 @@ impl AgentSignals for Signals {
             agent: None,
             machine: &machine,
             operation: &operation,
+            by: crate::report::StoppedBy::User,
         };
         tool.stop(task, &caller)
             .await
@@ -421,3 +455,7 @@ mod tests;
 #[cfg(test)]
 #[path = "machines_tests.rs"]
 mod machines_tests;
+
+#[cfg(test)]
+#[path = "launch_tests.rs"]
+mod launch_tests;

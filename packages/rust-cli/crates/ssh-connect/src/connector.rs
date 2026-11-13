@@ -8,11 +8,12 @@
 use async_trait::async_trait;
 use bytes::Bytes;
 use rust_cli_base::proto::exit;
+use rust_cli_base::shell::single_quote;
 use rust_cli_exec_transport::stdio::{ChildCommand, StdioConnector};
 use rust_cli_exec_transport::{Connector, FrameSink, FrameSource, Link, LinkError};
 use rust_cli_machines::Provisioned;
 
-use crate::target::{SshTarget, quote};
+use crate::target::SshTarget;
 
 pub struct SshConnector {
     target: SshTarget,
@@ -22,8 +23,8 @@ pub struct SshConnector {
 impl SshConnector {
     /// `provisioned`：部署给的启动命令（远端的路径与参数）。
     pub fn new(target: SshTarget, provisioned: &Provisioned) -> Result<Self, LinkError> {
-        let remote = std::iter::once(quote(&provisioned.program))
-            .chain(provisioned.args.iter().map(|arg| quote(arg)))
+        let remote = std::iter::once(single_quote(&provisioned.program))
+            .chain(provisioned.args.iter().map(|arg| single_quote(arg)))
             .collect::<Vec<_>>()
             .join(" ");
         let args = target.args(&remote).map_err(LinkError::Connect)?;

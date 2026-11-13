@@ -110,7 +110,7 @@ impl OAuthClient {
         let url = format!(
             "{}/oauth/cli/poll/{}",
             self.base_url,
-            crate::account::encode_uri_component(flow_id)
+            rust_cli_base::js::uri::encode_uri_component(flow_id)
         );
         let data = self.envelope(HttpRequest::get(url), poll_token).await?;
         match data["status"].as_str() {

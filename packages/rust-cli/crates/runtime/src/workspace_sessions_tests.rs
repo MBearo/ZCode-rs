@@ -33,6 +33,7 @@ fn kernel(store: Arc<MemoryStore>, model: Arc<ScriptedModel>) -> LocalKernel {
             search_tools: false,
             task_tools: None,
             limits: Default::default(),
+            additional_directories: Vec::new(),
         },
     )
 }
@@ -51,6 +52,9 @@ fn create() -> CreateSession {
         selection: selection(),
         mode: PermissionMode::Default,
         plan: false,
+        persistence: rust_cli_kernel_api::session_api::Persistence::Immediate,
+        additional_directories: Vec::new(),
+        preferences: Default::default(),
     }
 }
 
@@ -80,8 +84,9 @@ async fn open_sessions_carry_their_state_and_stored_ones_are_inactive() {
             id: CommandId::new("c1"),
             command: Command::Submit {
                 text: "finish it".to_owned(),
-                attachments: Vec::new(),
+                extras: Default::default(),
                 delivery: Delivery::Queue,
+                target: None,
             },
         })
         .await;

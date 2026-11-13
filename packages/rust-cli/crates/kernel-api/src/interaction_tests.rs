@@ -10,6 +10,7 @@ fn question() -> InteractionRequest {
     InteractionRequest::Question {
         tool_use: ToolUseId::new("tu1"),
         questions: json!([]),
+        asked_by: None,
     }
 }
 
@@ -48,11 +49,14 @@ fn the_decision_and_the_remembered_rules_come_from_the_answer() {
         content: Some("npm test".to_owned()),
     };
     let allow = Answer::from(PermissionAnswer::Allow {
-        remember: vec![rule.clone()],
+        remember: crate::permission_updates::PermissionUpdate::always_allow(vec![rule.clone()]),
     });
     assert_eq!(
         (allow.decision(), allow.remembered()),
-        ("allow", &[rule][..])
+        (
+            "allow",
+            &crate::permission_updates::PermissionUpdate::always_allow(vec![rule])[..]
+        )
     );
     let keep = Answer::from(PlanApprovalAnswer::KeepPlanning { feedback: None });
     assert_eq!(

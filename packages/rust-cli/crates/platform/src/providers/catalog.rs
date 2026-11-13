@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use rust_cli_base::secret::RedactedString;
 use rust_cli_kernel_api::model::{ModelError, ModelSelection};
 use rust_cli_kernel_api::provider::{
-    CatalogConnection, CatalogModel, ModelCapabilities, TokenLimits, WireProtocol,
+    CatalogConnection, CatalogModel, EndpointAccess, ModelCapabilities, TokenLimits, WireProtocol,
 };
 use serde_json::Value;
 
@@ -40,10 +40,10 @@ pub(crate) struct Template {
     pub base_url: String,
     pub headers: Vec<(String, RedactedString)>,
     pub access: Access,
-    pub levels: Vec<String>,
-    pub reasoning_map: String,
-    pub max_map: String,
-    pub max_output_tokens: u64,
+    /// Provider 配置的 `access.type` 与 `access.mode` 原样（进端点，给入口注入的请求处理判定，model.md §5.4）。
+    pub endpoint_access: EndpointAccess,
+    /// 档位与两个 option map（生效配置的 `optionSpecs`）。
+    pub options: OptionMaps,
     /// 生效配置的能力（修复线 F23，platform.md §3.3）：目录项与端点都从这一份写。
     pub capabilities: ModelCapabilities,
     pub hidden: bool,
@@ -55,13 +55,41 @@ pub(crate) struct Template {
     pub key_url: Option<String>,
 }
 
-impl Template {
+/// 一个模型的档位与两个 option map（生效配置的 `optionSpecs`，platform.md §3.3）。平台层的模板与显式覆盖的内置规则共用这一份
+/// 求值（docs/specs/rust-cli/model-options.md §12.3）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct OptionMaps {
+    /// `optionSpecs.reasoningLevel.values`，按配置顺序。
+    pub(crate) levels: Vec<String>,
+    reasoning_map: String,
+    max_map: String,
+    /// `optionSpecs.maxOutputTokens.max`（没给时 0）。
+    pub(crate) max_output_tokens: u64,
+}
+
+impl OptionMaps {
+    /// `specs` 是生效配置的 `optionSpecs`。
+    pub(crate) fn of(specs: &Value) -> Self {
+        Self {
+            levels: ids(&specs["reasoningLevel"]["values"]),
+            reasoning_map: text(&specs["reasoningLevel"], "map").to_owned(),
+            max_map: text(&specs["maxOutputTokens"], "map").to_owned(),
+            max_output_tokens: specs["maxOutputTokens"]["max"].as_u64().unwrap_or(0),
+        }
+    }
+
+    /// 可选的档位。
+    pub fn levels(&self) -> &[String] {
+        &self.levels
+    }
+
     /// 选择的档位（没指定时用最后一个）对应的请求补丁。`max_output` 是入口读到的 `ZCODE_MAX_OUTPUT_TOKENS`
     /// （cli-args.md §9.1，修复线 F42）与请求交来的上限（`RequestOptions.provider_max_output_tokens`，工作线 F95）的
-    /// 较小值：`maxOutputTokens.map` 用它与配置的 max 的较小值（模型目录的上限是模型能力的上限，两者取小）；都没有时用
-    /// 配置的 max（Node 主循环的基线）。
+    /// 较小值（[`output_cap`]）：`maxOutputTokens.map` 用它与配置的 max 的较小值（模型目录的上限是模型能力的上限，两者取小）；
+    /// 都没有时用配置的 max（Node 主循环的基线）。`owner` 是报错里的 provider 与模型。
     pub fn patches(
         &self,
+        (provider, model): (&str, &str),
         reasoning: Option<&str>,
         max_output: Option<u64>,
     ) -> Result<Vec<Value>, ModelError> {
@@ -70,8 +98,7 @@ impl Template {
             Some(level) => {
                 return Err(ModelError::InvalidRequest {
                     message: format!(
-                        "reasoning level {level} is not offered by {}/{}",
-                        self.provider, self.model
+                        "reasoning level {level} is not offered by {provider}/{model}"
                     ),
                 });
             }
@@ -80,17 +107,11 @@ impl Template {
         let invalid = |error: anyhow::Error| ModelError::InvalidRequest {
             message: format!("provider option map failed: {error:#}"),
         };
-        // GLM 的推理字段由卡片的形状写（工作线 F121，model.md §11.1）：Anthropic 协议上不合并 reasoningLevel 的补丁，否则
-        // `thinking` 会被改回配置的写法。输出上限的补丁照常（上限按目录）。
-        // 修 bug（F121 的测试查出）：以前不看协议，OpenAI 两种协议的 GLM 也去掉了这个补丁；那两种协议不写卡片的字段
-        // （model.md §10），推理只靠这个补丁，去掉后档位不起作用。
-        let reasoning = if self.protocol == WireProtocol::AnthropicMessages
-            && rust_cli_base::models::is_glm(&self.model)
-        {
-            Value::Object(serde_json::Map::new())
-        } else {
-            evaluate(&self.reasoning_map, "reasoningLevel", &Value::from(level)).map_err(invalid)?
-        };
+        // 推理字段只照配置（MODEL-OPTIONS 的 MO-1，model-options.md §4.2）：每个模型、每种协议都合并 reasoningLevel 的补丁。
+        // 修 bug：F121 时 Anthropic 协议的 GLM 不合并它（推理字段由借来的 opus 卡片写），选「关闭」不关、选 `enabled` 发
+        // `effort: medium`，自建网关上一个推理字段都不发（model-options.md §3.3 D1、D2）。
+        let reasoning = evaluate(&self.reasoning_map, "reasoningLevel", &Value::from(level))
+            .map_err(invalid)?;
         let max_output_tokens = max_output.map_or(self.max_output_tokens, |cap| {
             cap.min(self.max_output_tokens)
         });
@@ -102,6 +123,24 @@ impl Template {
         .map_err(invalid)?;
         Ok(vec![reasoning, max])
     }
+}
+
+/// 交给 `maxOutputTokens.map` 的上限：入口的 `ZCODE_MAX_OUTPUT_TOKENS` 与请求交来的上限的较小值，都没有时 None（用配置的 max）。
+/// 平台层的端点与显式覆盖的内置规则共用。
+pub(crate) fn output_cap(env: Option<u64>, request: Option<u64>) -> Option<u64> {
+    [env, request].into_iter().flatten().min()
+}
+
+impl Template {
+    /// 选择的档位对应的请求补丁（[`OptionMaps::patches`]）。
+    pub fn patches(
+        &self,
+        reasoning: Option<&str>,
+        max_output: Option<u64>,
+    ) -> Result<Vec<Value>, ModelError> {
+        self.options
+            .patches((&self.provider, &self.model), reasoning, max_output)
+    }
 
     pub fn catalog_entry(&self) -> CatalogModel {
         CatalogModel {
@@ -109,9 +148,9 @@ impl Template {
             provider_name: self.provider_name.clone(),
             model: self.model.clone(),
             protocol: self.protocol,
-            reasoning_levels: self.levels.clone(),
+            reasoning_levels: self.options.levels.clone(),
             context_window: self.capabilities.context_window,
-            max_output_tokens: self.max_output_tokens,
+            max_output_tokens: self.options.max_output_tokens,
             capabilities: self.capabilities,
             connection: self.connection.clone(),
         }
@@ -139,7 +178,8 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
-    /// 选择对应的模板：provider 与模型相同；选择带团队项目时它也要相同，没带时取第一个（platform.md §9.4）。
+    /// 选择对应的模板：provider 与模型相同；选择带团队项目时，平铺的团队模板要团队项目也相同，没带时取第一个（platform.md §9.4）。
+    /// 不带团队项目的模板（外部账号层下团队不平铺，§12.2）不看选择里的团队项目：团队由宿主的当前连接定。
     pub fn find(&self, selection: &ModelSelection) -> Option<&Template> {
         let mut candidates = self.templates.iter().filter(|template| {
             template.provider == selection.provider && template.model == selection.model
@@ -149,7 +189,7 @@ impl Snapshot {
                 template
                     .connection
                     .as_ref()
-                    .is_some_and(|connection| connection.id == *wanted)
+                    .is_none_or(|connection| connection.id == *wanted)
             }),
             None => candidates.next(),
         }
@@ -163,7 +203,7 @@ impl Snapshot {
         })?;
         Some(TokenLimits {
             context_window: template.capabilities.context_window,
-            max_output_tokens: Some(template.max_output_tokens),
+            max_output_tokens: Some(template.options.max_output_tokens),
         })
     }
 
@@ -180,17 +220,16 @@ impl Snapshot {
 /// （`model_complete`）；缺的布尔按假、窗口按 0（与原来逐项读取相同）。`supports_tool_search` 不是配置字段：工作线 F89
 /// 起总为假（docs/specs/rust-cli/tools-more.md §3.2.2：所有端点都用本地 ToolSearch，暂时不用原生）。
 ///
-/// GLM 按 opus 的卡片形状发请求（工作线 F121，用户决定 2026-10-30，model.md §11.1）：对话中间的 system 是形状的一部分，
-/// 所以 GLM 的 `supports_mid_conversation_system` 总为真（内置配置给的是假，配置不改）；别的能力照配置。
-pub(crate) fn capabilities(model: &str, effective: &Value) -> ModelCapabilities {
+/// 修改（MODEL-OPTIONS 的 MO-1，model-options.md §4.3、待确认 2）：对话中间的 system 照配置，GLM 不再例外。F121 时 GLM
+/// 总为真（它借 opus 的卡片形状），自建网关上与 Node 不同（Node 降成提醒）。
+pub(crate) fn capabilities(effective: &Value) -> ModelCapabilities {
     let properties = &effective["properties"];
     let input = &properties["inputFormat"];
     ModelCapabilities {
         context_window: properties["contextWindow"].as_u64().unwrap_or(0),
         supports_tool_call: properties["supportsToolCall"] == true,
         supports_native_web_search: properties["supportsNativeWebSearch"] == true,
-        supports_mid_conversation_system: properties["supportsMidConversationSystem"] == true
-            || rust_cli_base::models::is_glm(model),
+        supports_mid_conversation_system: properties["supportsMidConversationSystem"] == true,
         supports_json_schema_output: properties["supportsJsonSchemaOutput"] == true,
         requires_mfjs_tool_schema: properties["requiresMfjsToolSchema"] == true,
         supports_image: input["supportsImage"] == true,
@@ -232,10 +271,8 @@ pub(crate) fn snapshot(
                 provider: provider.provider_id.clone(),
                 model: model.model_id.clone(),
                 enabled: model.effective_config["enabled"] == true,
-                context_window: Some(
-                    capabilities(&model.model_id, &model.effective_config).context_window,
-                )
-                .filter(|w| *w > 0),
+                context_window: Some(capabilities(&model.effective_config).context_window)
+                    .filter(|w| *w > 0),
             })
         })
         .collect();
@@ -247,6 +284,10 @@ pub(crate) fn snapshot(
         };
         let Some(access) = access(config) else {
             continue;
+        };
+        let endpoint_access = EndpointAccess {
+            kind: text(&config["access"], "type").to_owned(),
+            mode: text(&config["access"], "mode").to_owned(),
         };
         // header 值必须是字符串；有一个不是就跳过这个 provider（与 Node 的 schema 校验相同的结果）。
         let headers: Option<Vec<(String, RedactedString)>> = config["api"]["headers"]
@@ -277,11 +318,9 @@ pub(crate) fn snapshot(
                 base_url: base_url.to_owned(),
                 headers: headers.clone(),
                 access: access.clone(),
-                levels: ids(&specs["reasoningLevel"]["values"]),
-                reasoning_map: text(&specs["reasoningLevel"], "map").to_owned(),
-                max_map: text(&specs["maxOutputTokens"], "map").to_owned(),
-                max_output_tokens: specs["maxOutputTokens"]["max"].as_u64().unwrap_or(0),
-                capabilities: capabilities(&model.model_id, effective),
+                endpoint_access: endpoint_access.clone(),
+                options: OptionMaps::of(specs),
+                capabilities: capabilities(effective),
                 hidden: provider.hidden,
                 provider_name: provider
                     .provider_name
@@ -335,12 +374,13 @@ fn default_selection(templates: &[Template], configured: &Value) -> Option<Model
         let level = configured["options"]["reasoningLevel"].as_str()?;
         (configured["providerId"] == template.provider.as_str()
             && configured["modelId"] == template.model.as_str()
-            && template.levels.iter().any(|known| known == level))
+            && template.options.levels.iter().any(|known| known == level))
         .then(|| (template, level.to_owned()))
     });
     let (template, reasoning) = match selectable {
         Some(found) => found,
-        None => visible().find_map(|template| Some((template, template.levels.last()?.clone())))?,
+        None => visible()
+            .find_map(|template| Some((template, template.options.levels.last()?.clone())))?,
     };
     Some(ModelSelection {
         reasoning: Some(reasoning),

@@ -28,6 +28,7 @@ async fn evaluate_hook(model: &ScriptedModel, hook: &PromptHook, stop_event: boo
                 session: SessionId::new("sess_hook"),
                 run: Some(turn),
                 agent: Some(agent),
+                root: None,
             },
             model: Some(model),
             default_model: Some(&default),
@@ -150,6 +151,7 @@ async fn bad_responses_and_unsupported_cases() {
                 session: SessionId::new("sess_hook"),
                 run: None,
                 agent: None,
+                root: None,
             },
             model: None,
             default_model: None,
@@ -197,6 +199,7 @@ async fn stop(model: &ScriptedModel, transcript: Vec<ApiMessage>) -> StopVerdict
                 session: SessionId::new("sess_hook"),
                 run: None,
                 agent: None,
+                root: None,
             },
             model: Some(model),
             default_model: Some(&default),
@@ -317,6 +320,7 @@ async fn a_repeated_condition_is_truncated_in_the_feedback() {
                 session: SessionId::new("sess_hook"),
                 run: None,
                 agent: None,
+                root: None,
             },
             model: Some(&model),
             default_model: Some(&default),
@@ -345,4 +349,19 @@ async fn a_repeated_condition_is_truncated_in_the_feedback() {
             "x".repeat(500)
         )
     );
+}
+
+/// MO-2（model-options.md §4.4、§12.2，D5）：配置的 prompt hook 的评估请求在配置路（没有自己的卡片）上取 provider 的第一档，
+/// 补丁按它求值；答不出档位时照缺省模型的档位。修改：以前都用缺省模型（会话）的档位。
+#[tokio::test]
+async fn the_evaluation_request_takes_the_first_level_on_the_config_path() {
+    let offered = Some(vec!["low".to_owned(), "high".to_owned()]);
+    for (levels, expected) in [(offered, Some("low")), (None, None)] {
+        let model = ScriptedModel::new(vec![text_response(&["{\"ok\": true}"])]).levels(levels);
+        evaluate_hook(&model, &hook("Is $ARGUMENTS safe?", false), false).await;
+        assert_eq!(
+            model.requests().remove(0).selection.reasoning.as_deref(),
+            expected
+        );
+    }
 }

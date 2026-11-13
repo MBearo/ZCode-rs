@@ -272,6 +272,8 @@ pub struct Transcript {
     /// 会话的工作区（快照的 `meta.workspace` 与 `WorkspaceChanged`）；没有会话时是新会话的草稿。前端的工作区只有
     /// 这一个来源（R1-3）。
     workspace: WorkspaceRef,
+    /// 会话的附加工作目录（快照与 `DirectoryAdded`，session-dirs.md §5.4）；没有会话时是新会话的草稿（`/add-dir` 加的）。
+    additional_directories: Vec<rust_cli_kernel_api::env::EnvPath>,
     title: String,
     /// 内核给出的“上下文快满”提示（`ContextNotice` 事件与快照，compact.md §2.1）。
     context: ContextNotice,
@@ -299,6 +301,8 @@ pub struct Transcript {
     retried: Option<(u32, rust_cli_kernel_api::model::ModelError)>,
     /// 这个回合的第一条你的消息（失败的块 ⏎ 再发它）。
     turn_user: Option<String>,
+    /// 最近开始的回合的 ID（`TurnStarted`）：回合的页脚按它挑动词，与结束那一行同一个种子（tui-kit.md §4.0「尾巴」）。
+    turn_id: Option<rust_cli_kernel_api::ids::TurnId>,
     /// 子代理：派生它的 Agent 调用 → 它的子会话（Agent 工具结果的 display，fold.rs 的 `ToolDone`）。
     subagents: BTreeMap<String, SessionId>,
     /// runner 为每个子会话查来的数字（Puffin `subagents`）。按子会话记：任务卡的 Subagents 的行（含子代理派生的子代理，
@@ -339,6 +343,7 @@ impl Transcript {
             selection,
             execution: execution.into(),
             workspace,
+            additional_directories: Vec::new(),
             title: String::new(),
             context: ContextNotice::Hidden,
             occupancy: None,
@@ -354,6 +359,7 @@ impl Transcript {
             segments: 0,
             retried: None,
             turn_user: None,
+            turn_id: None,
             subagents: BTreeMap::new(),
             figures: BTreeMap::new(),
             reported: std::collections::BTreeSet::new(),
@@ -472,6 +478,26 @@ impl Transcript {
         self.workspace = workspace;
     }
 
+    /// 会话的附加工作目录；没有会话时是新会话的草稿。新会话（第一次发送、`/clear` 之后）带上它（session-dirs.md §5.4）。
+    pub fn additional_directories(&self) -> &[rust_cli_kernel_api::env::EnvPath] {
+        &self.additional_directories
+    }
+
+    /// 没有会话时 `/add-dir` 加进新会话的草稿；有会话时以 `DirectoryAdded` 为准，调用方不用它。
+    pub fn add_draft_directory(&mut self, directory: rust_cli_kernel_api::env::EnvPath) {
+        self.additional_directories.push(directory);
+    }
+
+    /// 离开会话时（`/clear`）新会话的草稿带上离开的会话的附加工作目录（session-dirs.md §5.4）。
+    #[must_use]
+    pub fn with_draft_directories(
+        mut self,
+        directories: Vec<rust_cli_kernel_api::env::EnvPath>,
+    ) -> Self {
+        self.additional_directories = directories;
+        self
+    }
+
     /// 没有会话时 `/rename 名字` 换新会话的名字草稿（titles.md §4）；有会话时以 `TitleChanged` 为准，调用方不用它。
     pub fn set_draft_title(&mut self, title: String) {
         self.title = title;
@@ -495,11 +521,15 @@ impl Transcript {
     }
 
     /// 栈与尾巴画的排着的消息：内核的队列，后面是还没认领的输入，按内核将要排上它们的样子（tui.md §5.1.2）。回合在跑时
-    /// 按各自的投递；空闲时内核用它开回合，画在尾巴里（`Steer` 的位置，Puffin `!after` 的 outgoing）；空闲时的 `!` 命令不在
-    /// 这里，它的块已经画在末尾（[`Self::hold_shell`]）。
+    /// 按各自的投递；没有回合在跑时它们都会在会话空下来时自己开回合，画在尾巴里（`Steer` 的位置，Puffin `!after` 的
+    /// outgoing）；空闲时的 `!` 命令不在这里，它的块已经画在末尾（[`Self::hold_shell`]）。
+    ///
+    /// 修 bug（2026-11-12，用户报告第一轮的消息闪进队列）：以前只有还没认领的输入按这条规则，内核队列里的照投递画。会话有
+    /// SessionStart hook 时，hook 跑完之前的第一条输入在内核队列里（投递 `Queue`），于是先上栈、槽写 `next turn`，回合开了又
+    /// 跳进对话。TUI 收不到队列扣住（只有 v5 前端扣，session-lifecycle.md §10.6），没有回合在跑时队列里的项一定马上开回合。
     pub fn outgoing(&self) -> Vec<QueuedInput> {
         let running = self.running();
-        let sent = self.in_flight.items().filter_map(|item| {
+        let shown = |item: &QueuedInput| {
             if running {
                 return Some(item.clone());
             }
@@ -508,8 +538,12 @@ impl Transcript {
                 delivery: Delivery::Steer,
                 ..item.clone()
             })
-        });
-        self.queue.iter().cloned().chain(sent).collect()
+        };
+        self.queue
+            .iter()
+            .chain(self.in_flight.items())
+            .filter_map(shown)
+            .collect()
     }
 
     /// 还没写进对话的 `!` 命令（[`Self::hold_shell`]）。
@@ -610,6 +644,11 @@ impl Transcript {
     pub fn running(&self) -> bool {
         self.last_turn()
             .is_some_and(|(state, _)| state == TurnState::Running)
+    }
+
+    /// 最近开始的回合的 ID（回合的页脚挑动词的种子）。
+    pub fn turn_id(&self) -> Option<&rust_cli_kernel_api::ids::TurnId> {
+        self.turn_id.as_ref()
     }
 
     /// 运行中回合的开始时间。

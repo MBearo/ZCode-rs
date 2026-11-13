@@ -1,5 +1,110 @@
 {
   "ports": {
+    "SessionStore": {
+      "bounds": ":Send + Sync",
+      "methods": [
+        {
+          "name": "create",
+          "signature": "async fn create(&self,meta:SessionMeta,batch:FactBatch,) -> Result<CommitReceipt,StoreError>",
+          "default": false
+        },
+        {
+          "name": "commit",
+          "signature": "async fn commit(&self,session:&SessionId,batch:FactBatch,) -> Result<CommitReceipt,StoreError>",
+          "default": false
+        },
+        {
+          "name": "load",
+          "signature": "async fn load(&self,session:&SessionId) -> Result<LoadedSession,StoreError>",
+          "default": false
+        },
+        {
+          "name": "list",
+          "signature": "async fn list(&self,filter:SessionFilter) -> Result<Vec<SessionSummary>,StoreError>",
+          "default": false
+        },
+        {
+          "name": "entries",
+          "signature": "async fn entries(&self,session:&SessionId,kind:&str,) -> Result<Vec<(String,Value)>,StoreError>",
+          "default": false
+        },
+        {
+          "name": "fork",
+          "signature": "async fn fork(&self,fork:SessionFork) -> Result<ForkReceipt,StoreError>",
+          "default": false
+        },
+        {
+          "name": "side_chat",
+          "signature": "async fn side_chat(&self,fork:SideChatFork) -> Result<ForkReceipt,StoreError>",
+          "default": false
+        },
+        {
+          "name": "query_sessions",
+          "signature": "async fn query_sessions(&self,query:SessionQuery) -> Result<SessionPage,StoreError>",
+          "default": false
+        },
+        {
+          "name": "rename",
+          "signature": "async fn rename(&self,session:&SessionId,title:&str) -> Result<(),StoreError>",
+          "default": false
+        },
+        {
+          "name": "delete",
+          "signature": "async fn delete(&self,session:&SessionId) -> Result<(),StoreError>",
+          "default": false
+        }
+      ]
+    },
+    "ArtifactStore": {
+      "bounds": ":Send + Sync",
+      "methods": [
+        {
+          "name": "put",
+          "signature": "async fn put(&self,session:&SessionId,purpose:ArtifactPurpose,media_type:String,bytes:Vec<u8>,) -> Result<ArtifactRef,StoreError>",
+          "default": false
+        },
+        {
+          "name": "get",
+          "signature": "async fn get(&self,artifact:&ArtifactRef) -> Result<Vec<u8>,StoreError>",
+          "default": false
+        },
+        {
+          "name": "find",
+          "signature": "async fn find(&self,_session:&SessionId,_id:&ArtifactId,) -> Result<Option<ArtifactRef>,StoreError>",
+          "default": true
+        }
+      ]
+    },
+    "InputJournal": {
+      "bounds": ":Send + Sync",
+      "methods": [
+        {
+          "name": "admit",
+          "signature": "async fn admit(&self,session:&SessionId,envelope:&CommandEnvelope,) -> Result<InputAdmission,StoreError>",
+          "default": false
+        },
+        {
+          "name": "pending",
+          "signature": "async fn pending(&self,session:&SessionId) -> Result<Vec<JournalInput>,StoreError>",
+          "default": false
+        },
+        {
+          "name": "input",
+          "signature": "async fn input(&self,session:&SessionId,command:&CommandId,) -> Result<Option<JournalInput>,StoreError>",
+          "default": false
+        },
+        {
+          "name": "cancel",
+          "signature": "async fn cancel(&self,session:&SessionId,commands:&[CommandId]) -> Result<(),StoreError>",
+          "default": false
+        },
+        {
+          "name": "promotion",
+          "signature": "fn promotion(&self,commands:Vec<CommandId>,message:&MessageId) -> Vec<Fact>",
+          "default": false
+        }
+      ]
+    },
     "EnvInfo": {
       "bounds": ":Send + Sync",
       "methods": [
@@ -41,6 +146,11 @@
         {
           "name": "read_text",
           "signature": "async fn read_text(&self,_workspace:&WorkspaceRef,_request:ReadText,) -> Result<TextRead,EnvError>",
+          "default": true
+        },
+        {
+          "name": "read_tail",
+          "signature": "async fn read_tail(&self,_workspace:&WorkspaceRef,_request:ReadTail,) -> Result<FileTail,EnvError>",
           "default": true
         },
         {
@@ -1111,6 +1221,17 @@
           }
         ]
       },
+      "FileTail": {
+        "kind": "struct",
+        "fields": [
+          {
+            "item": "bytes:Blob"
+          },
+          {
+            "item": "total_bytes:u64"
+          }
+        ]
+      },
       "ReadText": {
         "kind": "struct",
         "fields": [
@@ -1619,6 +1740,9 @@
         "variants": [
           {
             "item": "Message{message:Value,}"
+          },
+          {
+            "item": "ReplyLost{id:Value,reason:String,}"
           },
           {
             "item": "Closed{#[serde(default,skip_serializing_if = \"Option::is_none\")]reason:Option<String>,#[serde(default)]session_expired:bool,}"
@@ -2233,6 +2357,9 @@
           },
           {
             "item": "Dirs"
+          },
+          {
+            "item": "McpReplyLost"
           }
         ]
       },
@@ -2394,6 +2521,9 @@
           },
           {
             "item": "ReadText"
+          },
+          {
+            "item": "ReadTail"
           },
           {
             "item": "PutFile"
@@ -2569,6 +2699,12 @@
               "rename = \"files.read_text\""
             ],
             "item": "ReadText(TextRead)"
+          },
+          {
+            "attributes": [
+              "rename = \"files.read_tail\""
+            ],
+            "item": "ReadTail(FileTail)"
           },
           {
             "attributes": [
@@ -2810,6 +2946,12 @@
           },
           {
             "attributes": [
+              "rename = \"files.read_tail\""
+            ],
+            "item": "ReadTail{workspace:Workspace,path:String,max_bytes:u64,}"
+          },
+          {
+            "attributes": [
               "rename = \"files.put_file\""
             ],
             "item": "PutFile{workspace:Workspace,context:OperationContext,request:PutFile,}"
@@ -2974,7 +3116,7 @@
             "attributes": [
               "rename = \"git.diff\""
             ],
-            "item": "GitDiff{workspace:Workspace,cwd:String}"
+            "item": "GitDiff{workspace:Workspace,cwd:String,#[serde(default,skip_serializing_if = \"std::ops::Not::not\")]numstat_only:bool,}"
           },
           {
             "attributes": [

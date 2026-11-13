@@ -104,8 +104,9 @@ async fn the_builtin_comes_after_file_skills() {
     let env = Arc::new(env);
     let catalog = SkillCatalog::new(env.clone(), env);
     let lines: Vec<String> = catalog
-        .listing(&workspace(), &[], "")
+        .listing((&workspace(), &[]), &[], "")
         .await
+        .entries
         .into_iter()
         .map(|entry| entry.line)
         .collect();
@@ -127,7 +128,10 @@ async fn the_builtin_comes_after_file_skills() {
     );
     let shadow = Arc::new(shadow);
     let catalog = SkillCatalog::new(shadow.clone(), shadow);
-    let skill = catalog.find(&workspace(), "loop").await.unwrap();
+    let skill = catalog
+        .find((&workspace(), &[]), &[], "loop")
+        .await
+        .unwrap();
     assert_eq!(skill.description, "Mine");
 }
 
@@ -178,7 +182,10 @@ async fn the_prompt_commands_render_their_bodies() {
     let env = Arc::new(MemoryEnvironment::new(facts()));
     let catalog = SkillCatalog::new(env.clone(), env.clone());
     let context = tool_context(env.clone(), PermissionMode::Default);
-    let init = catalog.find(&workspace(), "init").await.unwrap();
+    let init = catalog
+        .find((&workspace(), &[]), &[], "init")
+        .await
+        .unwrap();
     let body = super::super::body::render(&catalog, None, &init, "", &context)
         .await
         .unwrap();
@@ -187,7 +194,10 @@ async fn the_prompt_commands_render_their_bodies() {
         "{body}"
     );
     assert!(!body.contains("Base directory for this skill"), "{body}");
-    let review = catalog.find(&workspace(), "security-review").await.unwrap();
+    let review = catalog
+        .find((&workspace(), &[]), &[], "security-review")
+        .await
+        .unwrap();
     let body = super::super::body::render(&catalog, None, &review, "", &context)
         .await
         .unwrap();
@@ -202,7 +212,10 @@ async fn the_prompt_commands_render_their_bodies() {
     let env = Arc::new(MemoryEnvironment::new(git));
     let catalog = SkillCatalog::new(env.clone(), env.clone());
     let context = tool_context(env, PermissionMode::Default);
-    let review = catalog.find(&workspace(), "security-review").await.unwrap();
+    let review = catalog
+        .find((&workspace(), &[]), &[], "security-review")
+        .await
+        .unwrap();
     assert!(
         review
             .allowed_tools

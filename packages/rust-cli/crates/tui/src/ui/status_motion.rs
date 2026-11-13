@@ -12,7 +12,7 @@ use rust_cli_kernel_api::permission::PermissionMode;
 use rust_cli_tui_kit::app::widgets::fade::TICKS;
 use rust_cli_tui_kit::app::widgets::live_speed::LiveSpeed;
 use rust_cli_tui_kit::app::widgets::playhead::TICK_MS;
-use rust_cli_tui_kit::app::widgets::stats::{self, METER_CELLS};
+use rust_cli_tui_kit::app::widgets::stats;
 use rust_cli_tui_kit::render::Span;
 
 use super::app::App;
@@ -43,8 +43,6 @@ pub struct StatusMotion {
     context_at: i64,
     /// `/model` 刚选的（模型，档位）：状态栏的标签变成它时淡入（Puffin `picked`）。
     pub picked: Option<(String, String)>,
-    /// 刚批准了计划：随之关掉计划模式时不说 `Plan mode is off.`（Puffin `plan_approved`，回答请求的地方记下）。
-    pub plan_approved: bool,
     /// 恢复的会话到了：标签从下一个 tick 淡入（Puffin `resumed_into` 的 `label_at`，sessions_list.rs）。
     pub label_fresh: bool,
     live: LiveSpeed,
@@ -60,7 +58,6 @@ impl Default for StatusMotion {
             label_at: LONG_AGO,
             context_at: LONG_AGO,
             picked: None,
-            plan_approved: false,
             label_fresh: false,
             live: LiveSpeed::default(),
         }
@@ -108,22 +105,16 @@ impl StatusMotion {
     }
 }
 
-/// 上下文的数说的（Puffin `stats::said` 的 `context`，不含只在 `/stats` 里的组成）。
+/// 上下文的数说的：状态栏写的百分数（kit `stats::context_percent`），变了时从那一刻淡入。2026-11-12 起状态栏只有这个数，
+/// 以前还比表的格数与 `用掉/窗口`。
 fn context_said(app: &App) -> String {
     app.view.context_usage().map_or(String::new(), |u| {
-        let w = stats::Window {
+        stats::context_percent(&stats::Window {
             used: u.used_tokens,
             max: u.max_tokens,
             compact_at: u.compact_at,
             breakdown: Vec::new(),
-        };
-        format!(
-            "{}|{}|{}|{}",
-            stats::percent(&w),
-            stats::filled(&w, METER_CELLS),
-            rust_cli_tui_kit::app::widgets::fit::count(w.used as f64),
-            rust_cli_tui_kit::app::widgets::fit::count(w.max as f64),
-        )
+        })
     })
 }
 
@@ -168,24 +159,13 @@ pub fn note(app: &mut App, now: Instant, now_ms: u64) {
         return;
     };
     let same = was.session == says.session;
-    // 模式变化（Puffin `asked`）：状态栏打出新的模式，输入框上方说它的意思；批准计划关掉计划模式时不说。
-    let line = if !same || was.mode == says.mode {
-        None
-    } else {
+    // 模式变化（Puffin `asked`）：状态栏打出新的模式，从底色淡入，这就是切换的反馈。
+    //
+    // 修改原因（用户要求 2026-11-12：“这句话完全是废话，不用显示”，tui-display.md §4.3）：以前输入框上方还说一句模式的意思
+    // （`完全访问：跑命令、改文件都不问。`、`Plan mode is off.`），与状态栏重复。
+    if same && was.mode != says.mode {
         m.mode_at = clock;
-        let ((bm, bp), (am, ap)) = (was.mode, says.mode);
-        if am != bm {
-            Some(super::i18n::mode_says(app.lang, am))
-        } else if ap && !bp {
-            Some(super::i18n::mode_says(app.lang, PermissionMode::Plan))
-        } else if !ap && bp && !m.plan_approved {
-            Some(super::i18n::plan_off_says(app.lang))
-        } else {
-            None
-        }
-    };
-    // 计划模式关掉之后不再记着批准过（下一次关掉照常说）。
-    m.plan_approved = m.plan_approved && (!was.mode.1 || says.mode.1);
+    }
     // 目标的这一段（Puffin `goal_changed`）：同一个会话里目标出现或换了状态。
     if same && says.goal.is_some() && says.goal != was.goal {
         m.goal_at = clock;
@@ -201,8 +181,5 @@ pub fn note(app: &mut App, now: Instant, now_ms: u64) {
     // 上下文的数说的变了（Puffin `figured` 的 `context`）。
     if !says.context.is_empty() && says.context != was.context {
         m.context_at = clock;
-    }
-    if let Some(line) = line {
-        app.info(line);
     }
 }

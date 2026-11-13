@@ -47,6 +47,9 @@ pub(crate) fn entry(id: &str, background: bool, status: SubagentStatus) -> Subag
         activity: None,
         parked: false,
         machine: Default::default(),
+        tool_use: None,
+        started_at_ms: 0,
+        ended_at_ms: None,
     }
 }
 
@@ -116,7 +119,7 @@ fn report(app: &mut App, agent: &str) {
 
 /// 只有计数的标题行（没有名字）。
 fn summary(app: &App, width: usize, at: Instant) -> Vec<StyledLine> {
-    app.title_row(width, at, None, true)
+    app.title_row(width, at, true)
         .map(|row| row.line)
         .into_iter()
         .collect()
@@ -297,105 +300,24 @@ fn two_agents_and_a_shell() -> App {
     app
 }
 
-fn name(text: &str, stays: bool, style: Style) -> Title {
-    Title {
-        text: text.to_owned(),
-        style,
-        stays,
-    }
-}
-
-/// 一行里的名字：右对齐到第 `宽度 − 1` 列；左边给它留地方时依次换短写、去掉 `↓/` 与 ` all tasks`，它自己再截，不足 10 列时走开。
+/// 会话名 2026-11-12 起在状态栏第 2 行（status_place.rs）：计数占整行，放不下时依次换短写、去掉 `↓/` 与 ` all tasks`；没有
+/// 任务或开着页时没有这一行。
 #[test]
-fn the_name_sits_at_the_right_and_gives_way_last() {
+fn the_counts_have_the_row_to_themselves() {
     let mut app = two_agents_and_a_shell();
     let now = Instant::now();
     app.note_dock();
     app.note_line(now);
     let later = now + Duration::from_secs(1);
-    let fg3 = app.ink.theme.fg3;
-    let at = |app: &App, width| {
-        app.title_row(
-            width,
-            later,
-            Some(name("Fix the footer spacing", false, fg3)),
-            true,
-        )
-        .unwrap()
-        .line
-        .plain()
-    };
-    let wide = at(&app, 100);
+    let at = |app: &App, width| app.title_row(width, later, true).unwrap().line.plain();
     assert_eq!(
-        wide,
-        format!(
-            "{:<77}Fix the footer spacing",
-            " ○ 2 subagents running · 1 shell running   ↓/^T all tasks"
-        )
+        at(&app, 100),
+        " ○ 2 subagents running · 1 shell running   ↓/^T all tasks"
     );
-    assert_eq!(string_width(&wide), 99);
-    // 还留得出 16 列：计数全写，名字截到剩下的列。
-    let cut = at(&app, 80);
-    assert!(
-        cut.starts_with(" ○ 2 subagents running · 1 shell running   ↓/^T all tasks   "),
-        "{cut}"
-    );
-    assert!(cut.ends_with('…'), "{cut}");
-    assert_eq!(string_width(&cut), 79);
-    // 留不出：计数短写，再去掉 `↓/` 与 ` all tasks`。
-    assert!(at(&app, 70).starts_with(" ○ 2 subagents running · 1 shell   ↓/^T all tasks   "));
-    assert!(at(&app, 50).starts_with(" ○ 2 subagents · 1 shell   ^T   "));
-    // 不足 10 列：名字走开，计数恢复它放得下的写法。
     assert_eq!(at(&app, 42), " ○ 2 subagents · 1 shell   ↓/^T all tasks");
     assert_eq!(at(&app, 38), " ○ 2 subagents · 1 shell   ^T");
-    // 没有任务：只有名字。
-    let idle = self::app(Lang::En);
-    let row = idle
-        .title_row(30, later, Some(name("Fix lint", false, fg3)), true)
-        .unwrap()
-        .line;
-    assert_eq!(row.plain(), format!("{}Fix lint", " ".repeat(21)));
-    // 开着页：计数不写，名字留着。
-    let page = app
-        .title_row(30, later, Some(name("Fix lint", false, fg3)), false)
-        .unwrap()
-        .line;
-    assert_eq!(page.plain().trim(), "Fix lint");
-    assert_eq!(app.title_row(30, later, None, false), None);
-}
-
-/// 子代理的描述不走开：放不下时计数先走，左边只剩记号与 `^T`。
-#[test]
-fn a_subagent_label_keeps_its_place_and_the_counts_leave() {
-    let mut app = two_agents_and_a_shell();
-    let now = Instant::now();
-    app.note_dock();
-    app.note_line(now);
-    let later = now + Duration::from_secs(1);
-    let ink = app.ink.theme.agent;
-    let row = app
-        .title_row(
-            30,
-            later,
-            Some(name("F58 differing duplicates", true, Style::fg(ink))),
-            true,
-        )
-        .unwrap()
-        .line;
-    assert!(row.plain().starts_with(" ○   ^T   "), "{}", row.plain());
-    assert!(row.plain().ends_with('…'), "{}", row.plain());
-    assert_eq!(string_width(&row.plain()), 29);
-    // 普通的名字放不下时自己走开，计数留着。
-    let row = app
-        .title_row(
-            36,
-            later,
-            Some(name("F58 differing duplicates", false, app.ink.theme.fg3)),
-            true,
-        )
-        .unwrap()
-        .line;
-    assert_eq!(row.plain(), " ○ 2 subagents · 1 shell   ^T");
+    assert_eq!(app.title_row(30, later, false), None);
+    assert_eq!(self::app(Lang::En).title_row(30, later, true), None);
 }
 
 /// 草稿不空或有请求时 ^T 不起作用：`↓/^T all tasks` 换成 quiet，位置不变。
@@ -597,7 +519,8 @@ fn the_title_row_stays_so_the_transcript_does_not_move() {
     let (idle, rows) = above_board(&mut app, 80);
     assert_eq!(rows.len(), 2, "{rows:?}");
     assert_eq!(rows[0].trim(), "", "{rows:?}");
-    assert!(rows[1].ends_with("Fix lint"), "{rows:?}");
+    // 会话名在状态栏第 2 行（status_place.rs）：这一行没有计数时空着，照样留着。
+    assert_eq!(rows[1].trim(), "", "{rows:?}");
     // 名字没有了也留着这一行。
     let mut untitled = self::app(Lang::En);
     with_body(&mut untitled);
@@ -613,7 +536,7 @@ fn the_title_row_stays_so_the_transcript_does_not_move() {
         rows[1].starts_with(" ○ 1 shell running   ↓/^T all tasks"),
         "{rows:?}"
     );
-    assert!(rows[1].ends_with("Fix lint"), "{rows:?}");
+    assert!(!rows[1].contains("Fix lint"), "{rows:?}");
     // 层开着：标题行不画（仍算在没有层的一摞里），名字也不写。
     app.overlay = Some(crate::ui::app::Overlay::Shortcuts);
     let (layered, rows) = above_board(&mut app, 80);

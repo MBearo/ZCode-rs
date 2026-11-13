@@ -2,7 +2,7 @@
 use std::sync::Arc;
 
 use rust_cli_kernel_api::env::{EnvPath, WorkspaceRef};
-use rust_cli_kernel_api::ids::{EnvironmentId, MessageId, OwnerEpoch, SessionId};
+use rust_cli_kernel_api::ids::{EnvironmentId, MessageId, SessionId};
 use rust_cli_kernel_api::metering::{CallStatus, ModelCall};
 use rust_cli_kernel_api::model::QuerySource;
 use rust_cli_kernel_api::session_api::{CreateSession, Kernel};
@@ -32,6 +32,7 @@ fn kernel(store: Arc<MemoryStore>) -> LocalKernel {
             search_tools: false,
             task_tools: None,
             limits: Default::default(),
+            additional_directories: Vec::new(),
         },
     )
 }
@@ -63,6 +64,9 @@ async fn api_duration_comes_from_the_stored_calls() {
             selection: selection(),
             mode: PermissionMode::Default,
             plan: false,
+            persistence: rust_cli_kernel_api::session_api::Persistence::Immediate,
+            additional_directories: Vec::new(),
+            preferences: Default::default(),
         })
         .await
         .unwrap();
@@ -75,7 +79,6 @@ async fn api_duration_comes_from_the_stored_calls() {
         .commit(
             &session,
             FactBatch {
-                owner_epoch: OwnerEpoch::LOCAL,
                 command: None,
                 facts,
                 turn: None,
@@ -133,6 +136,9 @@ async fn request_stats_come_from_the_stored_calls() {
             selection: selection(),
             mode: PermissionMode::Default,
             plan: false,
+            persistence: rust_cli_kernel_api::session_api::Persistence::Immediate,
+            additional_directories: Vec::new(),
+            preferences: Default::default(),
         })
         .await
         .unwrap();
@@ -162,7 +168,6 @@ async fn request_stats_come_from_the_stored_calls() {
         .commit(
             &session,
             FactBatch {
-                owner_epoch: OwnerEpoch::LOCAL,
                 command: None,
                 facts,
                 turn: None,
@@ -194,18 +199,21 @@ async fn a_child_session_counts_its_subagent_requests() {
     let kernel = kernel(store.clone());
     let child = SessionId::new("sess_subagent_agent_1");
     store
-        .create(SessionMeta {
-            id: child.clone(),
-            kind: SessionKind::Subagent,
-            parent: Some(SessionId::new("sess_parent")),
-            workspace: WorkspaceRef {
-                environment: EnvironmentId::new("local"),
-                root: EnvPath::new("/work"),
+        .create(
+            SessionMeta {
+                id: child.clone(),
+                kind: SessionKind::Subagent,
+                parent: Some(SessionId::new("sess_parent")),
+                workspace: WorkspaceRef {
+                    environment: EnvironmentId::new("local"),
+                    root: EnvPath::new("/work"),
+                },
+                title: "Find callers".to_owned(),
+                trace: TraceId::new("trace"),
+                created_at_ms: 1,
             },
-            title: "Find callers".to_owned(),
-            trace: TraceId::new("trace"),
-            created_at_ms: 1,
-        })
+            rust_cli_kernel_api::testing::no_facts(),
+        )
         .await
         .unwrap();
     let with = |fact: Fact, source: QuerySource, read: u64| match fact {
@@ -235,7 +243,6 @@ async fn a_child_session_counts_its_subagent_requests() {
         .commit(
             &child,
             FactBatch {
-                owner_epoch: OwnerEpoch::LOCAL,
                 command: None,
                 facts,
                 turn: None,

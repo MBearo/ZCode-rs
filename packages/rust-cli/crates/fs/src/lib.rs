@@ -26,11 +26,13 @@ mod lock;
 mod lock_pid;
 mod lock_single;
 mod stamp;
+mod tree;
 pub use exclusive::{ExclusiveLock, lock_exclusive, try_lock_exclusive};
 pub use lock::{FILE_LOCK_TIMEOUT_CODE, FileLock, LockOptions, acquire_file_lock, with_file_lock};
 pub use lock_pid::{PidLockOptions, with_pid_lock};
 pub use lock_single::{SingleLockOptions, with_single_file_lock};
 pub use stamp::{ChangeGate, FileStamp};
+pub use tree::{TreeEntry, TreeEntryKind, copy_tree, rename, walk, write_file};
 
 /// 进程是否存活（Node `process.kill(pid, 0)` 的语义：能发信号或无权限都算存活）。锁文件里记的 PID 用它
 /// 判断（目录锁的回收、定时任务调度锁，tools-more.md §16.4）。
@@ -332,6 +334,35 @@ pub async fn restrict_to_owner(path: &Path) -> io::Result<()> {
     }
 }
 
+/// 一个路径（跟随符号链接，Node `fs.stat`）的类型与权限位。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileFacts {
+    /// 是普通文件。
+    pub is_file: bool,
+    /// Unix 的权限位（`mode & 0o777`）；Windows 没有，为 `None`。
+    pub mode: Option<u32>,
+}
+
+/// 路径的类型与权限位；不存在时为 `None`（受管凭据密钥文件要是普通文件、只有本用户能读写，platform.md §13.2）。
+pub async fn file_facts(path: &Path) -> io::Result<Option<FileFacts>> {
+    let metadata = match tokio::fs::metadata(path).await {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        Some(metadata.permissions().mode() & rust_cli_base::proto::mode::PERMISSION_BITS)
+    };
+    #[cfg(not(unix))]
+    let mode = None;
+    Ok(Some(FileFacts {
+        is_file: metadata.is_file(),
+        mode,
+    }))
+}
+
 /// 文件的字节数；不存在时为 `None`（运行日志续写同一天的文件，docs/specs/rust-cli/logging.md §1）。
 pub async fn file_len(path: &Path) -> io::Result<Option<u64>> {
     match tokio::fs::metadata(path).await {
@@ -394,4 +425,70 @@ pub async fn subdirectories(path: &Path) -> io::Result<Vec<String>> {
     }
     names.sort();
     Ok(names)
+}
+
+/// 一棵目录树里的一个文件：相对 `root`（[`tree_files`] 的参数）的路径段、字节数（符号链接为 0）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeFile {
+    pub path: std::path::PathBuf,
+    pub bytes: u64,
+}
+
+/// `path` 下的全部文件（同 Node 会话数据的清单，docs/specs/rust-cli/node-store.md §5.3）：lstat 遍历，不跟随符号链接，链接本身算一个
+/// 0 字节的文件；`path` 是文件或链接时就是它自己；不存在时为空。按路径排序。
+pub async fn tree_files(path: &Path) -> io::Result<Vec<TreeFile>> {
+    let mut found = Vec::new();
+    let mut pending = vec![path.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        let metadata = match tokio::fs::symlink_metadata(&current).await {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if metadata.is_dir() {
+            let mut entries = tokio::fs::read_dir(&current).await?;
+            while let Some(entry) = entries.next_entry().await? {
+                pending.push(entry.path());
+            }
+            continue;
+        }
+        let bytes = if metadata.file_type().is_symlink() {
+            0
+        } else {
+            metadata.len()
+        };
+        found.push(TreeFile {
+            path: current,
+            bytes,
+        });
+    }
+    found.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(found)
+}
+
+/// 删掉 `path`：目录整个删（里面的符号链接只删链接），文件或链接只删它自己；不存在时成功（会话数据的永久删除，node-store.md §5.3）。
+pub async fn remove_tree(path: &Path) -> io::Result<()> {
+    let metadata = match tokio::fs::symlink_metadata(path).await {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let removed = if metadata.is_dir() {
+        tokio::fs::remove_dir_all(path).await
+    } else {
+        tokio::fs::remove_file(path).await
+    };
+    match removed {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+/// 路径本身（不跟随）是不是符号链接；不存在时为假（会话数据的类别目录被换成链接时不经它删，node-store.md §5.3）。
+pub async fn is_symlink(path: &Path) -> io::Result<bool> {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(metadata) => Ok(metadata.file_type().is_symlink()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }

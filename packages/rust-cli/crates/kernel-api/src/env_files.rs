@@ -116,6 +116,23 @@ pub struct TextSlice {
     pub version: FileVersion,
 }
 
+/// 读文件末尾的字节（[`crate::machine::Files::read_tail`]，docs/specs/rust-cli/session-lifecycle.md §10.44）：后台命令的输出
+/// 文件可能很大，只取最后的一段，不整份读。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadTail {
+    pub path: EnvPath,
+    /// 至多读这么多字节。
+    pub max_bytes: u64,
+}
+
+/// 文件最后至多 `max_bytes` 字节（原样，不解码）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileTail {
+    pub bytes: Vec<u8>,
+    /// 读的那一刻文件的大小。
+    pub total_bytes: u64,
+}
+
 /// 条件写整份文件：检查前置条件与替换在执行侧一次完成（spec §6 规则 1）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PutFile {

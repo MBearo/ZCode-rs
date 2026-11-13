@@ -7,13 +7,15 @@ use rust_cli_kernel_api::env::{EnvPath, WorkspaceRef};
 use rust_cli_kernel_api::ids::{
     CommandId, EnvironmentId, Generation, InteractionId, SessionId, TraceId,
 };
-use rust_cli_kernel_api::model::{ModelError, ModelEvent, ModelPort, ModelRequest};
+use rust_cli_kernel_api::message::{ContentBlock, Message};
+use rust_cli_kernel_api::model::{BlockDelta, ModelError, ModelEvent, ModelPort, ModelRequest};
 use rust_cli_kernel_api::permission::PermissionMode;
 use rust_cli_kernel_api::session_api::{Command, Delivery, KernelEvent, StartSource, TurnOutcome};
-use rust_cli_kernel_api::store::{Fact, SessionKind, SessionMeta, SessionStore};
+use rust_cli_kernel_api::store::{Fact, SessionKind, SessionMeta, SessionStore, entry_kinds};
 use rust_cli_kernel_api::testing::{
     FailingExecutor, FixedClock, FixedContext, MemoryArtifacts, MemoryStore, NeverCompact, NoHooks,
     NoTools, ScriptedModel, SequentialIds, UnusedEnvironment, selection, text_response,
+    tool_use_chunks,
 };
 use rust_cli_query::{QueryLoop, QueryParts};
 use tokio::sync::Notify;
@@ -49,8 +51,9 @@ fn submit(id: &str, text: &str) -> CommandEnvelope {
         id: CommandId::new(id),
         command: Command::Submit {
             text: text.to_owned(),
-            attachments: Vec::new(),
+            extras: Default::default(),
             delivery: Delivery::Queue,
+            target: None,
         },
     }
 }
@@ -103,17 +106,75 @@ async fn a_submitted_text_runs_a_turn_and_commits_both_messages() {
         })
     ));
     let facts = fixture.store.facts(&SessionId::new("sess_1"));
-    // 两条消息，加上这次请求与回合的计量（usage.md §2）。
-    assert_eq!(facts.len(), 4);
+    // 两条消息，输入同一批的回合记录（session-lifecycle.md §10.1），加上这次请求与回合的计量（usage.md §2）；回合结束时
+    // 回合记录带着结局再写一次，与回合的计量同一批（§10.17）。
+    assert_eq!(facts.len(), 6);
     assert!(matches!(facts[0], Fact::MessageAppended { .. }));
-    assert!(matches!(facts[1], Fact::MessageAppended { .. }));
-    assert!(matches!(facts[2], Fact::ModelCalled { .. }));
-    assert!(matches!(facts[3], Fact::TurnEnded { .. }));
+    assert!(matches!(&facts[1], Fact::Entry { kind, .. } if kind == entry_kinds::TURN));
+    assert!(matches!(facts[2], Fact::MessageAppended { .. }));
+    assert!(matches!(facts[3], Fact::ModelCalled { .. }));
+    assert!(matches!(facts[4], Fact::TurnEnded { .. }));
+    assert!(matches!(&facts[5], Fact::Entry { kind, .. } if kind == entry_kinds::TURN));
     assert_eq!(fixture.session.view().await.unwrap().messages.len(), 2);
+    // 同一条命令重发：不再执行，回原来的回执（session-lifecycle.md §10.3；同 id 不同内容是冲突，ledger_tests.rs）。
     assert_eq!(
-        fixture.session.send(submit("c1", "again")).await,
-        Ack::Duplicate
+        fixture.session.send(submit("c1", "hello")).await,
+        Ack::Duplicate {
+            original: Box::new(Ack::Accepted {
+                result: rust_cli_kernel_api::session_api::CommandResult::Done
+            })
+        }
     );
+}
+
+/// 工作线 F147（docs/specs/rust-cli/headless.md §3.7）：模型的块开始转成 `StreamBlockStart`（tool_use 带 ID 与名字），
+/// 在这个块的增量与 assistant 消息完成之前。
+#[tokio::test]
+async fn a_block_start_reaches_the_frontends_before_its_deltas() {
+    let fixture = fixture(
+        Arc::new(ScriptedModel::new(vec![
+            tool_use_chunks("toolu_1", "Read", &["{}"]),
+            text_response(&["ok"]),
+        ])),
+        true,
+    )
+    .await;
+    let mut events = fixture.session.subscribe(Some(0));
+    fixture.session.send(submit("c1", "go")).await;
+    let seen = until_finished(&mut events, 1).await;
+    let start = seen.iter().position(|event| {
+        matches!(
+            event,
+            KernelEvent::StreamBlockStart {
+                response: 0,
+                index: 0,
+                block: ContentBlock::ToolUse { id, name, .. },
+                ..
+            } if id.as_str() == "toolu_1" && name == "Read"
+        )
+    });
+    let delta = seen.iter().position(|event| {
+        matches!(
+            event,
+            KernelEvent::StreamDelta {
+                response: 0,
+                delta: BlockDelta::InputJson(_),
+                ..
+            }
+        )
+    });
+    let done = seen.iter().position(|event| {
+        matches!(
+            event,
+            KernelEvent::MessageDone {
+                message: Message::Assistant(_)
+            }
+        )
+    });
+    let (Some(start), Some(delta), Some(done)) = (start, delta, done) else {
+        panic!("missing events: {seen:?}");
+    };
+    assert!(start < delta && delta < done, "{seen:?}");
 }
 
 #[tokio::test]
@@ -130,7 +191,7 @@ async fn input_while_running_is_queued_and_interrupt_cancels_the_turn() {
     assert_eq!(fixture.session.view().await.unwrap().queue.len(), 1);
     let interrupt = CommandEnvelope {
         id: CommandId::new("c3"),
-        command: Command::Interrupt,
+        command: Command::Interrupt { target: None },
     };
     assert!(matches!(
         fixture.session.send(interrupt).await,
@@ -162,6 +223,13 @@ pub(super) struct AskingTool;
 
 #[async_trait::async_trait]
 impl rust_cli_kernel_api::tool::Tool for AskingTool {
+    fn classifier_input(
+        &self,
+        _input: &serde_json::Value,
+    ) -> rust_cli_kernel_api::classifier::ClassifierInput {
+        rust_cli_kernel_api::classifier::ClassifierInput::Skip
+    }
+
     fn name(&self) -> &str {
         "AskUserQuestion"
     }
@@ -186,6 +254,7 @@ impl rust_cli_kernel_api::tool::Tool for AskingTool {
                 rust_cli_kernel_api::orchestration::InteractionRequest::Question {
                     tool_use: context.tool_use.clone(),
                     questions: input,
+                    asked_by: None,
                 },
             )
             .await
@@ -213,7 +282,10 @@ async fn asking_session_with(
     hooks: Arc<dyn rust_cli_kernel_api::hooks::HookRunner>,
 ) -> (Arc<MemoryStore>, Arc<ScriptedModel>, Session) {
     let store = Arc::new(MemoryStore::default());
-    store.create(meta()).await.unwrap();
+    store
+        .create(meta(), rust_cli_kernel_api::testing::no_facts())
+        .await
+        .unwrap();
     let ids = Arc::new(SequentialIds::default());
     let model = Arc::new(ScriptedModel::new(vec![
         rust_cli_kernel_api::testing::tool_use_response(
@@ -240,10 +312,13 @@ async fn asking_session_with(
         operations: rust_cli_kernel_api::env::Operations::new(Generation::new("g1"), ids.clone()),
         non_interactive: false,
         limits: rust_cli_query::RequestLimits::default(),
+        prefixes: None,
     }));
     let env = Arc::new(UnusedEnvironment);
     let session = Session::spawn(
         SessionDeps {
+            journal: Arc::new(rust_cli_kernel_api::input_journal::NoJournal),
+            policy: rust_cli_kernel_api::session_policy::SessionPolicy::default(),
             agents: Arc::new(rust_cli_kernel_api::agents::NoAgentSignals),
             cron: Arc::new(rust_cli_kernel_api::cron::NoCron),
             store: store.clone(),
@@ -251,6 +326,7 @@ async fn asking_session_with(
             runner,
             compactor: Arc::new(NeverCompact),
             machines: rust_cli_kernel_api::testing::environments(env),
+            tools: Arc::new(rust_cli_kernel_api::testing::NoTools),
             max_turns: None,
             hooks,
             commands: Arc::new(rust_cli_kernel_api::user_command::NoUserCommands),
@@ -266,17 +342,33 @@ async fn asking_session_with(
             directory_rules: Arc::new(rust_cli_kernel_api::orchestration::NoDirectoryRules),
             peers: crate::PeerDeps::off(),
             detached: None,
+            hold_queue: false,
+            forks: Arc::default(),
+            frontend_prompt: None,
         },
         SessionState {
+            pending_inputs: Vec::new(),
             meta: meta(),
             messages: Vec::new(),
             earlier: Vec::new(),
             selection: selection(),
             mode: PermissionMode::Default.into(),
             checkpoints: Vec::new(),
+            reverted: Vec::new(),
             start: StartSource::Startup,
             turn: None,
             last_turn_failed: false,
+            turns: Vec::new(),
+            inputs: Vec::new(),
+            sources: Vec::new(),
+            output_heads: Vec::new(),
+            tool_times: Vec::new(),
+            plans: Vec::new(),
+            draft: None,
+            additional_directories: Vec::new(),
+            preferences: Default::default(),
+            session_rules: Vec::new(),
+            prompt: crate::PromptPin::created(Default::default()),
         },
         Opened::Created,
     );
@@ -342,12 +434,22 @@ async fn a_tool_question_is_answered_and_resumes_the_tool() {
             _ => None,
         })
         .collect();
-    // 执行工具前不再提交操作意图（工作线 F119）；询问与回答只在内存，不写 entry（D4，工作线 F130）。
-    assert!(kinds.is_empty(), "{kinds:?}");
+    // 执行工具前不再提交操作意图（工作线 F119）；询问与回答只在内存，不写 entry（D4，工作线 F130）。只有回合记录
+    // （session-lifecycle.md §10.1）：开始时一次，结束时带着结局再写同一条（§10.17）。
+    assert_eq!(kinds, [entry_kinds::TURN, entry_kinds::TURN], "{kinds:?}");
 }
+
+#[path = "turn_end_tests.rs"]
+mod turn_end_tests;
 
 #[path = "steer_tests.rs"]
 mod steer;
+
+#[path = "follow_up_tests.rs"]
+mod follow_up;
+
+#[path = "effect_tests.rs"]
+mod effect;
 
 #[path = "dequeue_tests.rs"]
 mod dequeue;
@@ -366,3 +468,6 @@ mod lane;
 
 #[path = "close_tests.rs"]
 mod close;
+
+#[path = "close_idle_tests.rs"]
+mod close_idle;

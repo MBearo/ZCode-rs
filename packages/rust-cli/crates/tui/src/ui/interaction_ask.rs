@@ -23,6 +23,8 @@ use serde_json::Value;
 
 use crate::view::Transcript;
 
+use super::interaction_form as form;
+
 pub const ALLOW_ONCE: &str = "allowOnce";
 pub const ALLOW_ALWAYS: &str = "allowAlways";
 pub const FULL_ACCESS: &str = "fullAccess";
@@ -60,6 +62,7 @@ pub fn display_name(tool: &str) -> String {
     match tool {
         "AskUserQuestion" | "McpElicitation" => "Question".to_owned(),
         "ExitPlanMode" => "Plan".to_owned(),
+        "McpSampling" => "Sampling".to_owned(),
         other => other.to_owned(),
     }
 }
@@ -313,12 +316,12 @@ fn origin_of(view: &Transcript, asked_by: Option<&String>) -> Option<AskOrigin> 
     })
 }
 
-/// 一个待处理的交互整理成 kit 的请求。`seed`：Bash 的“不再询问”改过的前缀。
+/// 一个待处理的交互整理成 kit 的请求。`seed`：Bash 的“不再询问”改过的前缀；`lang`：MCP 询问的页上本工程自己写的字。
 pub fn ask_of(
     view: &Transcript,
     id: &InteractionId,
     request: &InteractionRequest,
-    seed: Option<&str>,
+    (seed, lang): (Option<&str>, super::i18n::Lang),
 ) -> Ask {
     let tool_of = |id: &str| {
         view.rows()
@@ -343,7 +346,7 @@ pub fn ask_of(
             tool_name: tool.clone(),
             name: display_name(tool),
             summary: summary_of(tool, input),
-            origin: origin_of(view, asked_by.as_ref()),
+            origin: origin_of(view, asked_by.as_ref().map(|by| &by.agent_type)),
             // kit 只认额外机器的名字：主 env 不标（审查 K9 起询问里的机器是 `MachineName`）。
             machine: machine.remote().map(str::to_owned),
             body: AskBody::Permission {
@@ -354,6 +357,7 @@ pub fn ask_of(
         InteractionRequest::Question {
             tool_use,
             questions,
+            ..
         } => {
             let (tool, input) = tool_of(tool_use.as_str())
                 .unwrap_or_else(|| ("AskUserQuestion".to_owned(), Value::Null));
@@ -372,7 +376,7 @@ pub fn ask_of(
                 },
             }
         }
-        InteractionRequest::PlanApproval { tool_use, plan } => Ask {
+        InteractionRequest::PlanApproval { tool_use, plan, .. } => Ask {
             id: id.to_string(),
             item_id: item_of(view, tool_use.as_str()),
             tool_name: "ExitPlanMode".to_owned(),
@@ -381,6 +385,42 @@ pub fn ask_of(
             origin: None,
             machine: None,
             body: AskBody::Plan { plan: plan.clone() },
+        },
+        // MCP 服务器的询问（interaction_form.rs）：表单与网址照提问的页，sampling 照权限询问。
+        InteractionRequest::McpElicitation {
+            tool_use,
+            elicitation,
+            asked_by,
+        } => Ask {
+            id: id.to_string(),
+            item_id: item_of(view, tool_use.as_str()),
+            tool_name: form::ELICITATION.to_owned(),
+            name: display_name(form::ELICITATION),
+            summary: elicitation.server.clone(),
+            origin: origin_of(view, asked_by.as_ref().map(|by| &by.agent_type)),
+            machine: None,
+            body: AskBody::Question {
+                pages: form::pages(lang, elicitation),
+                snoozable: false,
+                deadline_at: 0,
+            },
+        },
+        InteractionRequest::McpSampling {
+            tool_use,
+            sampling,
+            asked_by,
+        } => Ask {
+            id: id.to_string(),
+            item_id: item_of(view, tool_use.as_str()),
+            tool_name: form::SAMPLING.to_owned(),
+            name: display_name(form::SAMPLING),
+            summary: sampling.server.clone(),
+            origin: origin_of(view, asked_by.as_ref().map(|by| &by.agent_type)),
+            machine: None,
+            body: AskBody::Permission {
+                preview: form::sampling_preview(lang, sampling),
+                options: form::sampling_options(),
+            },
         },
     }
 }
@@ -392,15 +432,21 @@ pub fn option_answer(
     free_text: Option<&str>,
     seed: Option<&str>,
 ) -> Option<Answer> {
-    let InteractionRequest::Permission { suggestions, .. } = request else {
-        return None;
+    let suggestions = match request {
+        InteractionRequest::Permission { suggestions, .. } => suggestions,
+        InteractionRequest::McpSampling { .. } => return form::sampling_answer(option),
+        InteractionRequest::Question { .. }
+        | InteractionRequest::PlanApproval { .. }
+        | InteractionRequest::McpElicitation { .. } => return None,
     };
     Some(Answer::Permission(match option {
         ALLOW_ONCE | FULL_ACCESS => PermissionAnswer::Allow {
             remember: Vec::new(),
         },
         ALLOW_ALWAYS => PermissionAnswer::Allow {
-            remember: always_rules(suggestions, seed),
+            remember: rust_cli_kernel_api::permission_updates::PermissionUpdate::always_allow(
+                always_rules(suggestions, seed),
+            ),
         },
         DENY => {
             let feedback = free_text

@@ -33,11 +33,10 @@ pub fn sign_after(theme: &Theme, said: &str, age: i64) -> Vec<Span> {
     sign
 }
 
-/// 手停住了多久（tick），与回合开始以来的毫秒。
+/// 手停住了多久（tick）。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Still {
     pub age: i64,
-    pub turn_ms: f64,
 }
 
 /// 这一帧的笔：主题、呼吸到哪一帧、手停了多久、是否被请求扣住。
@@ -74,11 +73,14 @@ impl Pen {
             .filter(|a| *a >= 0)
     }
 
-    /// agent 等模型的地方：停着的笔尖，手停住 [`lattice::GRACE_TICKS`] 之后是工作行。
+    /// agent 等模型的地方：停着的笔尖，手停住 [`lattice::GRACE_TICKS`] 之后是点阵。
+    ///
+    /// 修改原因（2026-11-13，用户：“不用再说 Working，只留点阵”）：以前点阵后面跟着 `Working`；回合的页脚
+    /// （`✻ Cooking for 2m 5s`）已经说回合在做什么，点阵后的词是重复。
     pub fn waiting(&self) -> Vec<Span> {
         match self.sign_age() {
             None => vec![self.rest(Ink::Answer)],
-            Some(age) => lattice::line(&self.theme, age, self.still.map_or(0.0, |s| s.turn_ms)),
+            Some(age) => lattice::sign(&self.theme, age),
         }
     }
 

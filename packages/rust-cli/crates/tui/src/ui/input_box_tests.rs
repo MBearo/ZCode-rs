@@ -1,5 +1,5 @@
 //! 输入框照 Puffin 画（docs/specs/rust-cli/tui-kit.md §4.2「输入框」、§4.3）：板、`›`、光标格、占位文字、命令名与参数提示、
-//! 粘贴的占位，以及板上面那一行（会话标题、`History k/n`、查看子代理时的描述，tui-panels.md §1.6）。
+//! 粘贴的占位，以及查看子代理时的描述（tui-panels.md §1.6；2026-11-12 起写在状态栏第 2 行，status_place.rs）。
 use rust_cli_kernel_api::ids::AgentId;
 use rust_cli_kernel_api::panels::SubagentStatus;
 use rust_cli_kernel_api::permission::PermissionMode;
@@ -68,11 +68,9 @@ fn board_lines(app: &App, width: usize) -> Vec<StyledLine> {
     Layout::lay(&board(app, input.rows), width)
 }
 
-/// 板上面那一行（没有计数）。
+/// 写标题的那一行：2026-11-12 起是状态栏第 2 行（status_place.rs，tui-display.md §2.6），左边是目录。
 fn caption_line(app: &App, width: usize) -> StyledLine {
-    app.title_row(width, std::time::Instant::now(), title(app), false)
-        .map(|row| row.line)
-        .unwrap_or_default()
+    crate::ui::status_place::row(app, width)
 }
 
 fn plain(line: &StyledLine) -> String {
@@ -162,22 +160,6 @@ fn a_command_name_is_brand_and_its_argument_hint_is_a_ghost() {
 }
 
 /// 板上面那一行：会话标题右对齐、fg3，最后一格在第 `宽度 − 2` 列；浏览输入历史时是 `History k/n`。
-#[test]
-fn the_caption_row_names_the_session_or_the_history_position() {
-    let mut app = app(ColorLevel::TrueColor, DARK, Lang::En);
-    let line = caption_line(&app, 40);
-    // 右沿是 kit 的 `edge`（宽度 − 1，不含），与槽对齐。
-    assert_eq!(line.plain(), format!("{}Fix lint", " ".repeat(31)));
-    assert_eq!(style_of(&line, "Fix lint"), app.ink.theme.fg3);
-    for text in ["first", "second"] {
-        app.composer.area.set_text(text);
-        app.composer.discard();
-    }
-    assert!(app.composer.history_prev());
-    let line = caption_line(&app, 40).plain();
-    assert!(line.ends_with("History 1/2"), "{line}");
-}
-
 /// 查看子代理（tui-panels.md §1.6，tui-kit.md §4.3）：`›` 是子代理色，板上面那一行是子代理色的描述（取代会话标题），
 /// 板的底色带一点子代理色，plain 时板的两条线是子代理色；占位文字写 `@类型` 与只读。回到主会话后恢复。
 #[test]
@@ -195,8 +177,8 @@ fn viewing_a_subagent_paints_the_chevron_and_the_caption() {
     assert_eq!(
         caption.plain(),
         format!(
-            "{}{DESCRIPTION}",
-            " ".repeat(79 - string_width(DESCRIPTION))
+            "   ~/project{}{DESCRIPTION}",
+            " ".repeat(79 - 12 - string_width(DESCRIPTION))
         )
     );
     assert_eq!(style_of(&caption, DESCRIPTION), app.ink.subagent_ink());
@@ -221,8 +203,8 @@ fn viewing_a_subagent_paints_the_chevron_and_the_caption() {
         plain(&board_lines(&app, 120)[1]),
         " ›  Viewing @a-very-long-agent-t… (read-only) · esc to return"
     );
-    // 描述为空：没有标签。
-    assert_eq!(caption_line(&app, 80).plain().trim(), "");
+    // 描述为空：没有标签，只有目录。
+    assert_eq!(caption_line(&app, 80).plain().trim(), "~/project");
     app.viewing = None;
     assert_eq!((caption_line(&app, 80), board_lines(&app, 80)), before);
 }
@@ -239,16 +221,6 @@ fn plain_rules_take_the_subagent_color_even_in_bash_mode() {
     assert_eq!(lines[0].spans[0].style, Style::fg(app.ink.theme.agent));
     assert_eq!(lines[2].spans[0].style, Style::fg(app.ink.theme.agent));
     assert_eq!(style_of(&lines[1], "›").fg_color(), app.ink.theme.agent);
-}
-
-/// 窄终端：板上面那一行截到第 3 列与右沿之间，结尾 `…`。
-#[test]
-fn narrow_terminals_truncate_the_caption() {
-    let mut app = app(ColorLevel::TrueColor, DARK, Lang::En);
-    view(&mut app, "general-purpose", DESCRIPTION);
-    let line = caption_line(&app, 20).plain();
-    assert_eq!(line, "   F58 differing d…");
-    assert_eq!(string_width(&line), 19);
 }
 
 /// 请求的回答在输入框里打时（`Laid::answer`）：草稿空着的输入行写请求的一句、有光标格（tui-kit.md §4.0「板」）。

@@ -22,7 +22,8 @@
 //! Node CLI 的用户级配置与项目 hooks 的信任记录（docs/specs/rust-cli/config.md §1、§4.2）：
 //! - 用户级配置固定在 `<home>/.zcode/cli/config.json`，不跟随 `storage.dir`；
 //! - 信任记录在 `<存储根>/security/workspace-hook-trust-v1.json`，存储根是用户级配置的 `storage.dir`
-//!   （相对路径相对 home，不随 cwd 漂移），没有时 `<home>/.zcode`。
+//!   （相对路径相对 home，不随 cwd 漂移），没有时 `<home>/.zcode`；工作区 MCP 的信任记录在同一个目录的
+//!   `workspace-mcp-trust-v1.json`（docs/specs/rust-cli/ext.md §3.1 与 18-mcp-trust.md §12.3）。
 //!
 //! Node 的插件存储（docs/specs/rust-cli/ext.md §4.1）：`<storage.dir>/cli/plugins`（`installed_plugins.json`、
 //! `cache/`、`marketplaces/`）；`storage.dir` 是合并后的值，相对路径相对调用方给的基准目录。
@@ -79,12 +80,24 @@ const CONFIG_ROOT: &str = "v2";
 const CLI_CONFIG: &str = concat!(cli_dir!(), "/config.json");
 /// 项目 hooks 的信任记录（Node `SECURITY_DIRECTORY` / `TRUST_STORE_FILE`）。
 const HOOK_TRUST_STORE: &str = "security/workspace-hook-trust-v1.json";
+/// 工作区 MCP 的信任记录（Node `workspace-mcp-trust` 的 `STORE_NAME`，与 hooks 的记录同一个目录）。
+const MCP_TRUST_STORE: &str = "security/workspace-mcp-trust-v1.json";
 /// Node `getCliStorageRoot` 的子目录与 `getPluginStorageRoot` 的子目录。
 const CLI_DIR: &str = cli_dir!();
 const PLUGINS_DIR: &str = "plugins";
+/// 插件存储根下的数据目录（Node `getPluginDataDir`，ext.md §4.9）。
+const PLUGIN_DATA_DIR: &str = "data";
+/// 插件的敏感配置值：cli 存储根下、与插件存储根同级（Node `resolvePluginSecretsPath`，ext.md §4.9）。
+const PLUGIN_SECRETS_FILE: &str = "plugin-secrets.json";
 /// 模型轨迹的目录（Node `getModelIoDir`：开发态 `debug`，其余 `rollout`，docs/specs/rust-cli/model-io.md §3.2）。
 const MODEL_IO_DEBUG_DIR: &str = "debug";
 const MODEL_IO_ROLLOUT_DIR: &str = "rollout";
+/// 模型轨迹的文件名 `model-io-<会话>.jsonl`（Node `buildModelIoFileName`；cli 的写者与永久删除共用，model-io.md §3.2）。
+pub const MODEL_IO_FILE_PREFIX: &str = "model-io-";
+pub const MODEL_IO_FILE_SUFFIX: &str = ".jsonl";
+/// 每个会话一个子目录的位置（Node `session-data-files` 的 `SESSION_DIRECTORY_ROOTS`，永久删除的会话文件，node-store.md §5.3）；
+/// 第一个是附件目录。
+const SESSION_DIRECTORY_ROOTS: [&str; 4] = ["artifacts", "exec", "agents", "sessions"];
 
 /// 一台执行环境的 home 下自动记忆目录的各段（Node 的缺省布局 `~/.zcode/projects/<项目>/memory`；deployment.md §8、
 /// §19.1）：主 env 不在本进程时，记忆放在那台机器上，由调用方按那台机器的路径风格接在它的 home 后面。`project` 同
@@ -96,6 +109,12 @@ pub fn home_memory_dir(project: &str) -> [String; 4] {
         sanitize_path(project),
         MEMORY_DIR.to_owned(),
     ]
+}
+
+/// 一台执行环境的 home 下插件数据根的各段（Node 的缺省布局 `~/.zcode/cli/plugins/data`；ext.md §4.9）：主 env 不在本进程时，
+/// 数据目录放在那台机器上，由调用方按那台机器的路径风格接在它的 home 后面。
+pub fn home_plugin_data_dir() -> [&'static str; 4] {
+    [DOT_DIR, CLI_DIR, PLUGINS_DIR, PLUGIN_DATA_DIR]
 }
 
 /// 用户根（`<home>/.zcode`）下的位置；`rest` 为空时是用户根本身（Node `DEFAULT_BASE_DIR`、Host 的 `~/.zcode`）。
@@ -127,6 +146,11 @@ impl StoragePath {
     pub fn join(&self, child: impl AsRef<Path>) -> Self {
         Self(self.0.join(child))
     }
+
+    /// 插件存储根（[`StoragePaths::plugin_storage`]）下的数据根（ext.md §4.9）。
+    pub fn plugin_data(&self) -> Self {
+        self.join(PLUGIN_DATA_DIR)
+    }
 }
 
 /// 解析存储位置所需的配置值（已经过配置分层与环境变量覆盖）。
@@ -136,6 +160,17 @@ pub struct StorageSettings<'a> {
     pub session_db_path: Option<&'a str>,
     /// `storage.dir`。
     pub storage_dir: Option<&'a str>,
+}
+
+/// 一个会话在存储里的文件位置（[`StoragePaths::session_data`]）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionDataPaths {
+    /// 每个会话一个子目录：附件、执行输出、子代理、会话记录（第一个是附件目录）。
+    pub directories: [StoragePath; 4],
+    /// 单个文件：两份模型轨迹与任务清单。
+    pub files: [StoragePath; 3],
+    /// 存储根：清单里的相对路径相对它。
+    pub root: StoragePath,
 }
 
 /// 本机存储位置的集合。
@@ -254,15 +289,34 @@ impl StoragePaths {
         StoragePath(user_path(&self.home, CLI_CONFIG))
     }
 
+    /// 用户级的 MCP 声明回落 `<home>/.agents/mcp.json`（.agents Protocol 的目录；App 在用户级配置没有 MCP 条目时读它，
+    /// docs/specs/rust-cli/ext.md §3.1）：与用户级配置同一个 home，不在用户根下，不随 `storage.dir`。
+    pub fn user_agents_mcp(&self) -> StoragePath {
+        StoragePath(
+            self.home
+                .join(rust_cli_base::names::DOT_AGENTS_DIR)
+                .join(rust_cli_base::names::AGENTS_MCP_FILE),
+        )
+    }
+
     /// 项目 hooks 的信任记录。`storage_dir` 是用户级配置的 `storage.dir`（Node
     /// `resolveWorkspaceHookTrustStorePath` / `resolveTrustedUserPath`：`~/` 展开到 home，相对路径相对
     /// home，空白视为没有）。
     pub fn hook_trust_store(&self, storage_dir: Option<&str>) -> StoragePath {
-        let root = match storage_dir.map(str::trim).filter(|dir| !dir.is_empty()) {
+        StoragePath(self.trust_root(storage_dir).join(HOOK_TRUST_STORE))
+    }
+
+    /// 工作区 MCP 的信任记录：存储根同 [`Self::hook_trust_store`]（Node 取 hooks 记录的目录再接文件名）。
+    pub fn mcp_trust_store(&self, storage_dir: Option<&str>) -> StoragePath {
+        StoragePath(self.trust_root(storage_dir).join(MCP_TRUST_STORE))
+    }
+
+    /// 信任记录的存储根：用户级配置的 `storage.dir`，没有时 `~/.zcode`。
+    fn trust_root(&self, storage_dir: Option<&str>) -> PathBuf {
+        match storage_dir.map(str::trim).filter(|dir| !dir.is_empty()) {
             Some(dir) => self.home.join(expand_home(dir, &self.home)),
             None => user_path(&self.home, ""),
-        };
-        StoragePath(root.join(HOOK_TRUST_STORE))
+        }
     }
 
     /// Node 的插件存储根（`getPluginStorageRoot(getCliStorageRoot(resolvePath(storage.dir)))`）：
@@ -270,6 +324,15 @@ impl StoragePaths {
     /// 路径相对 `base`（Node `resolve` 相对进程 cwd）；末段已是 `cli` 时不再加一层。
     pub fn plugin_storage(&self, storage_dir: Option<&str>, base: &Path) -> StoragePath {
         StoragePath(self.cli_storage_root(storage_dir, base).join(PLUGINS_DIR))
+    }
+
+    /// 插件的敏感配置值文件（Node `resolvePluginSecretsPath`）：cli 存储根下，与插件存储根同级（ext.md §4.9）。参数同
+    /// [`Self::plugin_storage`]。
+    pub fn plugin_secrets(&self, storage_dir: Option<&str>, base: &Path) -> StoragePath {
+        StoragePath(
+            self.cli_storage_root(storage_dir, base)
+                .join(PLUGIN_SECRETS_FILE),
+        )
     }
 
     /// 模型轨迹的目录（工作线 F91，docs/specs/rust-cli/model-io.md §3.2）：Node 的 `getModelIoDir(getCliStorageRoot(
@@ -307,6 +370,23 @@ impl StoragePaths {
     /// 只含字母、数字、`_` 与 `-`。
     pub fn task_list(&self, session: &str) -> StoragePath {
         self.root.join(TASKS_DIR).join(format!("{session}.json"))
+    }
+
+    /// 一个会话在存储里的文件位置（归档会话的永久删除，docs/specs/rust-cli/node-store.md §5.3）：Node 的那一组
+    /// （`cli/{artifacts,exec,agents,sessions}/<会话>/`、`cli/{debug,rollout}/model-io-<会话>.jsonl`），另加本工程写的任务清单
+    /// （[`Self::task_list`]）。`cli` 是附件目录的上一层（同 [`Self::artifacts`]）。`session` 只含字母、数字、`_` 与 `-`。
+    pub fn session_data(&self, session: &str) -> SessionDataPaths {
+        let cli = self.root.join(CLI_DIR);
+        let model_io = format!("{MODEL_IO_FILE_PREFIX}{session}{MODEL_IO_FILE_SUFFIX}");
+        SessionDataPaths {
+            directories: SESSION_DIRECTORY_ROOTS.map(|dir| cli.join(dir).join(session)),
+            files: [
+                cli.join(MODEL_IO_DEBUG_DIR).join(&model_io),
+                cli.join(MODEL_IO_ROLLOUT_DIR).join(&model_io),
+                self.task_list(session),
+            ],
+            root: self.root.clone(),
+        }
     }
 
     /// 运行日志目录 `<storage.dir>/rust-cli/log`（docs/specs/rust-cli/logging.md §1）。

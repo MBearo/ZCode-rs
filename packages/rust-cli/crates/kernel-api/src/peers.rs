@@ -8,6 +8,8 @@
 
 use async_trait::async_trait;
 use futures_util::stream::BoxStream;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use rust_cli_base::js::uri::decode_uri_component;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -27,9 +29,14 @@ pub const DEFAULT_HOLD_TIMEOUT_MS: u64 = 300_000;
 
 /// 地址的前缀。
 const ADDRESS_SCHEME: &str = "uds:";
-/// 百分号编码的一个字节：`%` 加两位十六进制。
-const PERCENT_ESCAPE_LEN: usize = 3;
-const HEX_RADIX: u32 = rust_cli_base::units::HEX_RADIX;
+/// 地址里要编码的 ASCII：字母数字与 `: _ / . \ -` 以外的全部（不是 `encodeURIComponent` 的字符集）。非 ASCII 的字节库总是编码。
+const ADDRESS_PATH: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b':')
+    .remove(b'_')
+    .remove(b'/')
+    .remove(b'.')
+    .remove(b'\\')
+    .remove(b'-');
 
 /// 同伴的地址：`uds:<socket 路径>`。
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -37,21 +44,12 @@ const HEX_RADIX: u32 = rust_cli_base::units::HEX_RADIX;
 pub struct PeerAddress(String);
 
 impl PeerAddress {
-    /// socket 路径 → 地址。路径里 `[A-Za-z0-9:_/.\-]` 以外的字符按 UTF-8 百分号编码。
+    /// socket 路径 → 地址。路径里 [`ADDRESS_PATH`] 的字符与非 ASCII 字符按 UTF-8 百分号编码（大写）。
     pub fn from_socket(path: &str) -> Self {
-        let mut encoded = String::with_capacity(path.len() + ADDRESS_SCHEME.len());
-        encoded.push_str(ADDRESS_SCHEME);
-        for character in path.chars() {
-            if character.is_ascii_alphanumeric() || ":_/.\\-".contains(character) {
-                encoded.push(character);
-            } else {
-                let mut buffer = [0u8; 4];
-                for byte in character.encode_utf8(&mut buffer).bytes() {
-                    encoded.push_str(&format!("%{byte:02X}"));
-                }
-            }
-        }
-        Self(encoded)
+        Self(format!(
+            "{ADDRESS_SCHEME}{}",
+            utf8_percent_encode(path, ADDRESS_PATH)
+        ))
     }
 
     /// 已经是地址形状的文本（`uds:` 开头）；其他形状为 None。
@@ -64,35 +62,18 @@ impl PeerAddress {
         &self.0
     }
 
-    /// socket 路径（百分号解码）。
+    /// socket 路径：`decodeURIComponent`，解不出（坏的 `%`、不是 UTF-8）时整串原样。
+    ///
+    /// 缺陷修复（工作线 LIB-A）：以前坏的 `%` 逐个原样留下、其余照解（`a%20b%zz` 得 `a b%zz`），与参照的“整串原样”不同。
     pub fn socket(&self) -> String {
-        percent_decode(self.0.strip_prefix(ADDRESS_SCHEME).unwrap_or(&self.0))
+        let encoded = self.0.strip_prefix(ADDRESS_SCHEME).unwrap_or(&self.0);
+        decode_uri_component(encoded).unwrap_or_else(|| encoded.to_owned())
     }
 
     /// 12 位 ref 串：`sha256("session:" + socket 路径)` 的 hex 前 12 位。
     pub fn reference(&self) -> String {
         reference_of(&self.socket())
     }
-}
-
-fn percent_decode(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%'
-            && let Some(value) = text
-                .get(index + 1..index + PERCENT_ESCAPE_LEN)
-                .and_then(|hex| u8::from_str_radix(hex, HEX_RADIX).ok())
-        {
-            out.push(value);
-            index += PERCENT_ESCAPE_LEN;
-            continue;
-        }
-        out.push(bytes[index]);
-        index += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
 }
 
 /// socket 路径的 12 位 ref 串。
@@ -599,3 +580,9 @@ impl PeerMessaging for NoPeers {
 #[cfg(test)]
 #[path = "peers_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[cfg(feature = "parity")]
+#[rustfmt::skip]
+#[path = "peers_parity_tests.rs"]
+mod parity_tests;

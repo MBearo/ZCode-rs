@@ -21,6 +21,7 @@ mod services;
 mod session;
 mod settings;
 mod usage;
+mod working_tree;
 
 pub use lifecycle::Startup;
 
@@ -219,8 +220,12 @@ struct Loop<'a> {
     machine_changes: BoxStream<'static, ()>,
     /// 驾驶舱的部分（tui-cockpit.md §1）：监听只在页开着时有。
     cockpit: cockpit::CockpitState,
+    /// 入口在访问钥匙串之前发的信号（tui.md §7.10）；没有服务时永远不出项。
+    keychain: BoxStream<'static, ()>,
     /// 第一帧还没画完：画完时记 `startup.ready` 并清掉（performance.md §12.2）。
     first_frame: Option<Instant>,
+    /// 进行中的远程 MCP 服务器的 Sign in（tui-manage.md §6.5）：服务器名与丢下它的取消消息。同时只有一个。
+    mcp_sign_in: Option<(String, tokio_util::sync::CancellationToken)>,
 }
 
 /// 跑事件循环直到退出；返回退出时的会话与还没跑的 SessionEnd（[`Exit`]）。真实终端与测试（记录画面的 [`Screen`]）走同一个
@@ -263,18 +268,25 @@ pub async fn drive(
     let clock = options.clock.clone();
     app.zone = Arc::new(move |at: f64| clock.utc_offset_minutes(at.max(0.0) as u64));
     app.remote_shell = options.ui.remote_shell;
+    app.links_open = options.services.opener.is_some() && !app.remote_shell;
     if let Some(name) = &options.ui.shell_name {
         app.shell_name = name.clone();
     }
     let detached = kernel.detached_asks();
     let machine_changes = machines::changes(&options.services);
+    let keychain = match &options.services.keychain {
+        Some(notices) => notices.notices(),
+        None => stream::pending().boxed(),
+    };
     // 这个进程所在的 tmux 与 ⇥ 记着的分组（tui-cockpit.md §2.1、§3.3）。
     app.tmux_socket = options
         .services
         .cockpit
         .as_ref()
         .and_then(|c| c.tmux_socket());
-    app.cockpit_by_folder = cockpit::remembered(options.services.stores.as_deref()).await;
+    let prefs = cockpit::remembered(options.services.stores.as_deref()).await;
+    app.cockpit_by_folder = prefs.by_folder;
+    app.cockpit_left_arrow = prefs.left_arrow;
     let mut state = Loop {
         kernel,
         detached,
@@ -299,7 +311,9 @@ pub async fn drive(
         user_cancel: false,
         machine_changes,
         cockpit: Default::default(),
+        keychain,
         first_frame: None,
+        mcp_sign_in: None,
     };
     state.first_frame = Some(state.options.started);
     let (startup, fork) = (state.options.startup.clone(), state.options.fork);
@@ -316,6 +330,8 @@ pub async fn drive(
         state.flush_records();
         // 驾驶舱的监听、窗格与现场（tui-cockpit.md §1）。
         state.cockpit_sync();
+        // 状态栏第 2 行：工作区换了就问它的分支与行数（working_tree.rs）。
+        state.sync_working_tree();
         match state.draw() {
             Ok(()) => state.log_first_frame(),
             Err(_) if !state.stopping => state.stop(),
@@ -366,6 +382,12 @@ pub async fn drive(
             () = state.panels.changed() => state.refresh_tasks(),
             // 登记处或笔记变了（tui-cockpit.md §1）：按同一个查询重读。
             change = state.cockpit.changes.next() => state.cockpit_changed(change),
+            // 入口要访问钥匙串了（platform.md §13.12）：footer 提示一句，系统可能弹框。
+            Some(()) = state.keychain.next() => {
+                let text = crate::ui::notice::keychain(state.app.lang);
+                state.app.notify(text, crate::ui::notice::KEYCHAIN_FOR);
+                state.dirty = true;
+            }
             // 机器的状态、延迟或清单变了（remote-exec.md §21.2）：重取快照。
             change = state.machine_changes.next() => match change {
                 Some(()) => state.refresh_machines(),
@@ -555,6 +577,8 @@ impl Loop<'_> {
             rust_cli_kernel_api::session_api::KernelEvent::TurnFinished { .. }
         ) {
             self.fetch_commands();
+            // 回合里的工具可能改了文件：状态栏第 2 行的行数重问（tui-display.md §2.6）。
+            self.refresh_working_tree();
         }
         let now = Instant::now();
         let tasks = matches!(
@@ -585,7 +609,12 @@ impl Loop<'_> {
         );
         let wall = self.now_ms();
         self.cockpit_event(&event.event, wall);
+        let shelled = self.app.view.shell_running();
         self.app.view.apply(event, wall);
+        // `!` 命令跑完了（它不一定有回合结束）：可能改了文件，状态栏第 2 行的行数重问（tui-display.md §2.6）。
+        if shelled && !self.app.view.shell_running() {
+            self.refresh_working_tree();
+        }
         // 刚到的失败被套餐的上限停下：问它什么时候回来（usage_back.rs）。
         if let Some(action) = self.app.ask_back()
             && let Err(error) = self.act(action)

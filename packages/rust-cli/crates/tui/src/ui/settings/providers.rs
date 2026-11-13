@@ -12,6 +12,7 @@ use rust_cli_tui_kit::app::widgets::settings::{self as kit, Applies, Ink, Opt, P
 use super::page::{Act, Change, Ctx, ItemRow, Page, ProviderEdit, Row, TextRow, View, Write};
 use super::tokens::grouped;
 use crate::services::FamilyModel;
+use crate::ui::i18n::Lang;
 
 /// 写到下一个会话生效的改动（Puffin `next`）。
 pub(super) fn next(change: Change) -> Act {
@@ -38,13 +39,16 @@ const FORMATS: [(&str, &str, &str); 3] = [
 ];
 
 /// 模型的行（Puffin `model_item` 与 `model_status`）：⏎ 进它的页，空格开关它。
-pub(super) fn model_item(provider: &str, m: &FamilyModel, desc: &str) -> Row {
+pub(super) fn model_item(l: Lang, provider: &str, m: &FamilyModel, desc: &str) -> Row {
     let status = if m.enabled {
         m.context_window
-            .map(|n| format!("{} context", kit::tokens_short(n)))
+            .map(|n| match l {
+                Lang::En => format!("{} context", kit::tokens_short(n)),
+                Lang::Zh => format!("{} 上下文", kit::tokens_short(n)),
+            })
             .unwrap_or_default()
     } else {
-        "off".to_owned()
+        l.pick("off", "关").to_owned()
     };
     Row::item(ItemRow {
         key: format!("model:{provider}:{}", m.id),
@@ -67,11 +71,12 @@ pub(super) fn model_item(provider: &str, m: &FamilyModel, desc: &str) -> Row {
 
 /// 你的一个 provider：名字、格式、地址、密钥、开关与它的模型（Puffin `provider`）。
 pub(super) fn provider(id: &str, ctx: &Ctx<'_>) -> View {
+    let l = ctx.lang;
     let Some(p) = ctx
         .models()
         .and_then(|m| m.providers.iter().find(|p| p.id == id))
     else {
-        return View::loading("Provider");
+        return View::loading(l, l.pick("Provider", "服务商"));
     };
     let with = |f: fn(String) -> ProviderEdit| {
         let id = id.to_owned();
@@ -79,7 +84,7 @@ pub(super) fn provider(id: &str, ctx: &Ctx<'_>) -> View {
     };
     let mut base = TextRow::new(
         "baseUrl",
-        "Base URL",
+        l.pick("Base URL", "基础地址"),
         "",
         "",
         Applies::Next,
@@ -88,9 +93,12 @@ pub(super) fn provider(id: &str, ctx: &Ctx<'_>) -> View {
     base.placeholder = "https://api.example.com/v1".to_owned();
     let mut key = TextRow::new(
         "apiKey",
-        "API key",
+        l.pick("API key", "API 密钥"),
         "",
-        "Kept in the same file the desktop app uses.",
+        l.pick(
+            "Kept in the same file the desktop app uses.",
+            "存在桌面应用用的同一个文件里。",
+        ),
         Applies::Next,
         with(ProviderEdit::ApiKey),
     );
@@ -99,7 +107,7 @@ pub(super) fn provider(id: &str, ctx: &Ctx<'_>) -> View {
     let mut rows = vec![
         Row::Text(TextRow::new(
             "name",
-            "Name",
+            name(l),
             p.name.clone(),
             "",
             Applies::Next,
@@ -107,14 +115,19 @@ pub(super) fn provider(id: &str, ctx: &Ctx<'_>) -> View {
         )),
         Row::Choice {
             key: "format".to_owned(),
-            label: "API format".to_owned(),
+            label: l.pick("API format", "API 格式").to_owned(),
             options: FORMATS
                 .iter()
                 .map(|(v, n, d)| Opt::new(*v, *n).desc(*d))
                 .collect(),
             current: String::new(),
             default: String::new(),
-            desc: "The kind of API the service speaks.".to_owned(),
+            desc: l
+                .pick(
+                    "The kind of API the service speaks.",
+                    "这个服务讲哪种 API。",
+                )
+                .to_owned(),
             applies: Applies::Next,
             pick: Arc::new(move |v| edit(&format_id, ProviderEdit::Format(v.to_owned()))),
         },
@@ -122,25 +135,38 @@ pub(super) fn provider(id: &str, ctx: &Ctx<'_>) -> View {
         Row::Text(key),
         Row::Switch {
             key: "enabled".to_owned(),
-            label: "Enabled".to_owned(),
+            label: l.pick("Enabled", "启用").to_owned(),
             on: true,
             desc: String::new(),
             applies: Applies::Next,
             set: Arc::new(move |on| edit(&enabled_id, ProviderEdit::Enabled(on))),
         },
-        Row::Heading("Models".to_owned()),
+        Row::Heading(l.pick("Models", "模型").to_owned()),
     ];
-    rows.extend(
-        p.models
-            .iter()
-            .map(|x| model_item(id, x, "⏎ opens its settings and the connection test.")),
-    );
+    rows.extend(p.models.iter().map(|x| {
+        model_item(
+            l,
+            id,
+            x,
+            l.pick(
+                "⏎ opens its settings and the connection test.",
+                "⏎ 打开它的设置与连接测试。",
+            ),
+        )
+    }));
+    let delete = l.pick("Delete provider", "删除服务商");
+    let deleted = match l {
+        Lang::En => format!("Deleted {}.", p.name),
+        Lang::Zh => format!("已删除 {}。", p.name),
+    };
     rows.push(Row::danger(
         "deleteProvider",
-        "Delete provider",
+        delete,
         Act::Confirm {
-            label: "Delete provider".to_owned(),
-            note: "This can't be undone.".to_owned(),
+            label: delete.to_owned(),
+            note: l
+                .pick("This can't be undone.", "删了就恢复不了。")
+                .to_owned(),
             next: Box::new(Act::Write(
                 Write::new(
                     Change::DeleteProvider {
@@ -148,31 +174,56 @@ pub(super) fn provider(id: &str, ctx: &Ctx<'_>) -> View {
                     },
                     Applies::Next,
                 )
-                .saying(format!("Deleted {}.", p.name))
+                .saying(deleted)
                 .going_back(),
             )),
         },
     ));
     if let Some(Row::Action { desc, .. }) = rows.last_mut() {
-        *desc =
-            "Its models leave /model. Sessions that use one fail on their next request.".to_owned();
+        *desc = l
+            .pick(
+                "Its models leave /model. Sessions that use one fail on their next request.",
+                "它的模型离开 /model。正在用其中一个的会话在下一次请求时失败。",
+            )
+            .to_owned();
     }
     View::new(
         vec![p.name.clone()],
-        "Your provider. ZCode sends requests to the address below with your key.",
+        l.pick(
+            "Your provider. ZCode sends requests to the address below with your key.",
+            "你的服务商。ZCode 带着你的密钥把请求发到下面的地址。",
+        ),
         rows,
     )
 }
 
+fn name(l: Lang) -> &'static str {
+    l.pick("Name", "名字")
+}
+
+fn new_provider_crumb(l: Lang) -> &'static str {
+    l.pick("New provider", "新服务商")
+}
+
+fn custom_provider(l: Lang) -> &'static str {
+    l.pick("Custom provider", "自定义服务商")
+}
+
 /// 新 provider（Puffin `new_provider`）：两边都没有模板，只有自己描述的那一项。
-pub(super) fn new_provider() -> View {
+pub(super) fn new_provider(l: Lang) -> View {
     View::new(
-        vec!["New provider".to_owned()],
-        "Start from a service you know, or describe your own.",
+        vec![new_provider_crumb(l).to_owned()],
+        l.pick(
+            "Start from a service you know, or describe your own.",
+            "从你知道的服务开始，或描述你自己的。",
+        ),
         vec![Row::plus(
             "custom",
-            "Custom provider",
-            "Name, API format, base URL and key, then its models.",
+            custom_provider(l),
+            l.pick(
+                "Name, API format, base URL and key, then its models.",
+                "名字、API 格式、地址与密钥，然后是它的模型。",
+            ),
             Act::Push(Page::ProviderForm),
         )],
     )
@@ -180,9 +231,10 @@ pub(super) fn new_provider() -> View {
 
 /// 给新 provider 起名（Puffin `provider_form`，没有模板时的样子）。
 pub(super) fn provider_form(ctx: &Ctx<'_>) -> View {
+    let l = ctx.lang;
     let mut field = TextRow::new(
         "np.name",
-        "Name",
+        name(l),
         ctx.field("np.name", ""),
         "",
         Applies::Form,
@@ -191,13 +243,24 @@ pub(super) fn provider_form(ctx: &Ctx<'_>) -> View {
             value: v.to_owned(),
         },
     );
-    field.placeholder = "My provider".to_owned();
+    field.placeholder = l.pick("My provider", "我的服务商").to_owned();
     View::new(
-        vec!["New provider".to_owned(), "Custom provider".to_owned()],
-        "Name it; the next page has its address, key and models.",
+        vec![
+            new_provider_crumb(l).to_owned(),
+            custom_provider(l).to_owned(),
+        ],
+        l.pick(
+            "Name it; the next page has its address, key and models.",
+            "给它起名；下一页是它的地址、密钥与模型。",
+        ),
         vec![
             Row::Text(field),
-            Row::action("np.add", "Add provider", "", Act::SubmitProvider),
+            Row::action(
+                "np.add",
+                super::sections::add_provider(l),
+                "",
+                Act::SubmitProvider,
+            ),
         ],
     )
 }
@@ -216,21 +279,28 @@ pub(super) fn model(pid: &str, mid: &str, ctx: &Ctx<'_>) -> View {
                     .map(|f| (f.name.as_str(), f.models.as_slice()))
             })
     });
+    let l = ctx.lang;
     let Some((name, m)) = owner.and_then(|(n, ms)| ms.iter().find(|m| m.id == mid).map(|m| (n, m)))
     else {
-        return View::loading(mid);
+        return View::loading(l, mid);
     };
-    let mut rows = vec![Row::info("Model ID", vec![Part::new(mid, Ink::Fg2)])];
+    let mut rows = vec![Row::info(
+        l.pick("Model ID", "模型 ID"),
+        vec![Part::new(mid, Ink::Fg2)],
+    )];
     if let Some(n) = m.context_window {
         rows.push(Row::info(
-            "Context window",
+            l.pick("Context window", "上下文窗口"),
             vec![Part::new(format!("{} tokens", grouped(n)), Ink::Fg2)],
         ));
     }
     rows.push(Row::action(
         "test",
-        "Test connection",
-        "Sends one short request with your key.",
+        l.pick("Test connection", "测试连接"),
+        l.pick(
+            "Sends one short request with your key.",
+            "用你的密钥发一个很短的请求。",
+        ),
         Act::Test {
             provider: pid.to_owned(),
             model: mid.to_owned(),
@@ -238,7 +308,10 @@ pub(super) fn model(pid: &str, mid: &str, ctx: &Ctx<'_>) -> View {
     ));
     View::new(
         vec![name.to_owned(), mid.to_owned()],
-        "Built-in model. Its limits come with the provider.",
+        l.pick(
+            "Built-in model. Its limits come with the provider.",
+            "内置的模型。它的上限随服务商。",
+        ),
         rows,
     )
 }

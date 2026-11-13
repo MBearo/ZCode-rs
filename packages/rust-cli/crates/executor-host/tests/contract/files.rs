@@ -7,7 +7,7 @@ use rust_cli_kernel_api::env::{
     EnvError, EnvPath, FileVersion, ReadFile, WriteFile, WritePrecondition,
 };
 use rust_cli_kernel_api::env_files::{
-    FileKind, ListDir, PutFile, ReadText, StatFile, StatMany, TextRead,
+    FileKind, ListDir, PutFile, ReadTail, ReadText, StatFile, StatMany, TextRead,
 };
 
 use crate::contract;
@@ -204,7 +204,31 @@ async fn stat_many_answers_each_path_in_order(kind: Kind) {
     assert_eq!(third.kind, FileKind::Directory);
 }
 
+/// 文件末尾的字节（SMALL-4，protocol-v5.md §45.2）：只读最后一段、原样的字节，大小是整份的；不存在是 NotFound，目录是 io 错误。
+async fn read_tail_gives_the_last_bytes_of_a_file(kind: Kind) {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = workspace(dir.path());
+    let env = machine(kind, LocalEnvironment::new(None)).await;
+    std::fs::write(dir.path().join("a.output"), "one\r\ntwo\n").unwrap();
+    let tail = |name: &str| ReadTail {
+        path: env_path(&dir.path().join(name)),
+        max_bytes: 6,
+    };
+    let read = env.files().read_tail(&ws, tail("a.output")).await.unwrap();
+    assert_eq!(read.bytes, b"\r\ntwo\n");
+    assert_eq!(read.total_bytes, 9);
+    assert!(matches!(
+        env.files().read_tail(&ws, tail("missing")).await,
+        Err(EnvError::NotFound { .. })
+    ));
+    assert!(matches!(
+        env.files().read_tail(&ws, tail(".")).await,
+        Err(EnvError::Io { .. })
+    ));
+}
+
 contract!(
+    read_tail_gives_the_last_bytes_of_a_file,
     stat_many_answers_each_path_in_order,
     conditional_writes_check_versions,
     reads_report_directories_missing_files_and_size_limits,

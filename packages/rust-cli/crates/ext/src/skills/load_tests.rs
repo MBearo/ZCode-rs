@@ -71,10 +71,41 @@ fn flags_paths_and_hooks() {
 
 #[test]
 fn tool_lists_split_outside_parentheses() {
-    let list = tool_list(Some(&Value::Text(
-        "Bash(git status:*), Read Edit".to_owned(),
-    )));
-    assert_eq!(list, ["Bash(git status:*)", "Read", "Edit"]);
+    let skill = parse(
+        "---\nallowed-tools: Bash(git status:*), Read Edit\n---\nB\n",
+        "s".to_owned(),
+        "/s",
+        SkillSource::Project,
+    );
+    assert_eq!(skill.allowed_tools, ["Bash(git status:*)", "Read", "Edit"]);
+}
+
+/// 真假、`user-invocable`、`shell`、`paths` 与 `disallowedTools` 的读法（ext.md §2.2 的字段表）。以前只认 `true`、空着的
+/// `user-invocable` 按没写、`shell` 区分大小写、`paths` 只按逗号切、只认 `disallowed-tools`。
+#[test]
+fn fields_read_like_the_reference() {
+    let skill = |raw: &str| parse(raw, "s".to_owned(), "/s", SkillSource::Project);
+    for word in ["yes", "On", "1", " TRUE "] {
+        let raw = format!("---\ndisable-model-invocation: {word:?}\n---\nB\n");
+        assert!(skill(&raw).disable_model_invocation, "{word}");
+    }
+    assert!(!skill("---\ndisable-model-invocation: maybe\n---\nB\n").disable_model_invocation);
+    assert!(skill("---\nuser-invocable: on\n---\nB\n").user_invocable);
+    assert!(!skill("---\nuser-invocable:\n---\nB\n").user_invocable);
+    assert!(!skill("---\nuser-invocable: maybe\n---\nB\n").user_invocable);
+    assert!(skill("---\ndescription: x\n---\nB\n").user_invocable);
+    assert_eq!(
+        skill("---\nshell: PowerShell \n---\nB\n").shell,
+        SkillShell::PowerShell
+    );
+    assert_eq!(skill("---\nshell: zsh\n---\nB\n").shell, SkillShell::Bash);
+    assert_eq!(
+        skill("---\npaths: src/*.{ts,tsx}\n---\nB\n").paths,
+        Some(vec!["src/*.ts".to_owned(), "src/*.tsx".to_owned()])
+    );
+    let denied = skill("---\ndisallowedTools: Bash\n---\nB\n");
+    assert_eq!(denied.disallowed_tools, ["Bash"]);
+    assert!(!denied.is_safe());
 }
 
 fn skill_file(dir: &str, name: &str, description: &str) -> (String, String) {
@@ -117,7 +148,7 @@ async fn sources_are_ordered_and_the_first_name_wins() {
     env = env.with_file(&format!("{CWD}/.zcode/skills/empty/README.md"), "x");
     let env = Arc::new(env);
     let catalog = SkillCatalog::new(env.clone(), env);
-    let skills = catalog.skills(&workspace()).await;
+    let skills = catalog.skills(&workspace(), &[]).await;
     assert_eq!(
         names(&skills),
         [
@@ -148,7 +179,7 @@ async fn project_levels_stop_at_the_git_root() {
         );
     let env = Arc::new(env);
     let catalog = SkillCatalog::new(env.clone(), env);
-    let skills = catalog.skills(&workspace()).await;
+    let skills = catalog.skills(&workspace(), &[]).await;
     assert_eq!(names(&skills), ["near=near", "root=root"]);
 }
 
@@ -171,7 +202,7 @@ async fn a_dot_git_that_is_neither_file_nor_directory_does_not_stop_the_levels()
         );
     let env = Arc::new(env);
     let catalog = SkillCatalog::new(env.clone(), env);
-    let skills = catalog.skills(&workspace()).await;
+    let skills = catalog.skills(&workspace(), &[]).await;
     assert_eq!(names(&skills), ["near=near", "root=root"]);
 }
 
@@ -200,7 +231,7 @@ async fn each_level_reads_zcode_before_agents_and_nearer_levels_first() {
     }
     let env = Arc::new(env);
     let catalog = SkillCatalog::new(env.clone(), env);
-    let skills = catalog.skills(&workspace()).await;
+    let skills = catalog.skills(&workspace(), &[]).await;
     assert_eq!(
         names(&skills),
         [
@@ -218,12 +249,13 @@ async fn plugin_skills_are_prefixed_and_parsed_once_per_version() {
         "/plugins/kit/skills/deploy/SKILL.md",
         "---\ndescription: Deploy\n---\nGo\n",
     ));
-    let catalog = SkillCatalog::new(env.clone(), env.clone());
-    catalog.set_plugin_roots(vec![PluginSkillRoot {
-        plugin: "kit".to_owned(),
-        dir: "/plugins/kit/skills".to_owned(),
-    }]);
-    let first = catalog.skills(&workspace()).await;
+    let kit = crate::plugins::Plugin {
+        skill_dirs: vec!["/plugins/kit/skills".to_owned()],
+        ..crate::test_support::plugin("kit", "/plugins/kit")
+    };
+    let catalog = SkillCatalog::new(env.clone(), env.clone())
+        .with_plugins(crate::test_support::plugin_set(vec![kit]));
+    let first = catalog.skills(&workspace(), &[]).await;
     assert_eq!(names(&first), ["kit:deploy=Deploy"]);
     assert_eq!(
         first[0].source,
@@ -232,13 +264,53 @@ async fn plugin_skills_are_prefixed_and_parsed_once_per_version() {
         }
     );
     let reads = env.reads();
-    let again = catalog.find(&workspace(), "kit:deploy").await;
+    let again = catalog.find((&workspace(), &[]), &[], "kit:deploy").await;
     assert!(again.is_some());
     assert_eq!(env.reads(), reads, "unchanged SKILL.md is not read again");
     env.set_file(
         "/plugins/kit/skills/deploy/SKILL.md",
         "---\ndescription: Deploy v2\n---\nGo\n",
     );
-    let changed = catalog.skills(&workspace()).await;
+    let changed = catalog.skills(&workspace(), &[]).await;
     assert_eq!(names(&changed), ["kit:deploy=Deploy v2"]);
+}
+
+/// 会话的附加工作目录（session-dirs.md §3.3）：它们的 `.zcode/skills`、`.agents/skills` 排在工作区的项目层级之后、插件之前，
+/// 来源是项目级；同名时工作区的生效。没有附加目录时看不到它们（以前 `--add-dir` 的 skill 也看不到）。
+#[tokio::test]
+async fn additional_directories_add_project_skills_after_the_workspace() {
+    let mut env = MemoryEnvironment::new(facts());
+    for (path, text) in [
+        skill_file(&format!("{CWD}/.zcode/skills"), "shared", "workspace"),
+        skill_file("/Users/dev/other/.zcode/skills", "shared", "other"),
+        skill_file("/Users/dev/other/.zcode/skills", "probe", "other probe"),
+        skill_file("/Users/dev/other/.agents/skills", "agentsy", "other agents"),
+        skill_file("/Users/dev/plugin/skills", "deploy", "plugin"),
+    ] {
+        env = env.with_file(&path, &text);
+    }
+    let env = Arc::new(env);
+    let kit = crate::plugins::Plugin {
+        skill_dirs: vec!["/Users/dev/plugin/skills".to_owned()],
+        ..crate::test_support::plugin("kit", "/Users/dev/plugin")
+    };
+    let catalog = SkillCatalog::new(env.clone(), env)
+        .with_plugins(crate::test_support::plugin_set(vec![kit]));
+    let other = [EnvPath::new("/Users/dev/other")];
+    let skills = catalog.skills(&workspace(), &other).await;
+    assert_eq!(
+        names(&skills),
+        [
+            "shared=workspace",
+            "probe=other probe",
+            "agentsy=other agents",
+            "kit:deploy=plugin",
+        ]
+    );
+    let probe = skills.iter().find(|skill| skill.name == "probe").unwrap();
+    assert_eq!(probe.source, SkillSource::Project);
+    assert_eq!(
+        names(&catalog.skills(&workspace(), &[]).await),
+        ["shared=workspace", "kit:deploy=plugin"]
+    );
 }

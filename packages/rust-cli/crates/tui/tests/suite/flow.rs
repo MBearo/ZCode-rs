@@ -120,9 +120,7 @@ fn thinking_turn() -> Vec<Item> {
 #[tokio::test(flavor = "multi_thread")]
 async fn thinking_folds_into_a_summary_and_ctrl_o_shows_it() {
     let model = GatedModel::scripted(vec![thinking_turn()]);
-    // 缺陷修复（0.1.86 发版验证，全量测试的负载下两次重试都失败）：思考的用时是界面时钟上思考行建立到消息收拢之差，
-    // 过了 1 ms 收起的一句就是 `Thought for 1s`。真实时钟下这个测试只在两步落在同一毫秒时才看到光秃秃的 `Thought`，
-    // 所以界面用固定时钟，用时恒为 0。
+    // 界面的时钟不走：思考的时长是 0，收拢行是 `Thought`（tui.md §8 界面的时钟）。
     let setup = Setup {
         ui_clock: Some(Arc::new(FixedClock(0))),
         ..Setup::default()

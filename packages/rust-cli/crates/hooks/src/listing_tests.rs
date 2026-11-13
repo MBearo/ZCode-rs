@@ -13,8 +13,7 @@ fn hooks_are_listed_by_source_event_and_matcher() {
         "PostToolUse": [{"matcher": "Edit|Write", "hooks": [{"type": "http", "url": "https://hooks.example.com/post"}]}],
     }}));
     let plugin = PluginHooks {
-        plugin: "lint".to_owned(),
-        root: "/Users/dev/.zcode/plugins/lint".to_owned(),
+        context: crate::test_support::plugin_context("lint", "/Users/dev/.zcode/plugins/lint"),
         settings: HooksSettings::from_json(&json!({"hooks": {
             "SessionStart": [{"hooks": [{"type": "command", "command": "lint --init"}]}],
         }}))

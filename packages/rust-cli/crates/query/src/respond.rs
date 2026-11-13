@@ -237,19 +237,34 @@ enum Ending {
     },
 }
 
+///
+/// `history` 是主循环的历史：请求的前缀计划持有它的一份引用，到模型端口编码完为止；读完流之后才追加，那时引用已经放开，
+/// 追加不复制（request-prefix.md §8）。
 pub(crate) async fn respond(
     scope: &Arc<RunScope>,
-    history: &mut Vec<Message>,
+    history: &mut Arc<Vec<Message>>,
     request: ModelRequest,
     response: usize,
 ) -> Result<Responded, QueryError> {
     let assistant_id = scope.parts.ids.message();
-    let mut streamed = stream(scope, request, response, &assistant_id).await;
+    let mut streamed = stream(
+        scope,
+        request,
+        (response, history.as_slice()),
+        &assistant_id,
+    )
+    .await;
+    let history = Arc::make_mut(history);
     let aborted_streaming = scope.abort.is_aborted();
     // 流读完却没有正常收尾（没有 `message_stop`、有没结束的块）：与流中途出错同样处理（R5-1，原来用 `?` 提前
     // 返回，丢下已经开工的工具）。
+    // 修 bug（PROVIDER-RETRY，Q20）：没有输出的窗口用满以前照输出上限续写，续写的请求带着同样的上下文、仍然超窗。照 Node
+    // 当成上下文超限：计量按失败（带已报告的用量），交给主循环的反应式压缩（同上下文超长的错误）。
     if streamed.failure.is_none() && !aborted_streaming {
-        streamed.failure = streamed.assembler.incomplete();
+        streamed.failure = streamed
+            .assembler
+            .incomplete()
+            .or_else(|| streamed.assembler.window_full_without_output());
     }
     // 流结束：读一次时钟，日志与用量行都用它（usage.md §1）。
     let completed = scope.parts.clock.now_ms();
@@ -300,7 +315,7 @@ pub(crate) async fn respond(
 async fn stream(
     scope: &Arc<RunScope>,
     request: ModelRequest,
-    response: usize,
+    (response, history): (usize, &[Message]),
     assistant_id: &MessageId,
 ) -> Streamed {
     let mut timing = Timing {
@@ -350,11 +365,24 @@ async fn stream(
                 Some(Ok(ModelStreamItem::Event(event))) => {
                     // 首字（Node `firstModelTokenAt`）与首个内容（F105）。
                     timing.observe(&event, scope.parts.clock.as_ref());
-                    if let ModelEvent::BlockDelta { index, delta } = &event {
-                        deltas += 1;
-                        let delta = QueryEvent::Delta {
+                    // 块的开始也转出（工作线 F147）：tool_use 的 ID 与名字只在这里，`-p` 的流事件要在输入增量之前写出
+                    // （headless.md §3.7）。以前只转增量，headless 等到消息完成才知道是哪个工具。
+                    if let ModelEvent::BlockStart { index, block } = &event {
+                        let start = QueryEvent::BlockStart {
                             message: response,
                             index: *index,
+                            block: block.clone(),
+                        };
+                        let _ = scope.sink.emit(start).await;
+                    }
+                    if let ModelEvent::BlockDelta { index, delta } = &event {
+                        deltas += 1;
+                        // 增量带它的 assistant 与工具调用（K-I3）：块开始时 assembler 已记下这个序号上的 tool_use
+                        let delta = QueryEvent::Delta {
+                            message: response,
+                            id: assistant_id.clone(),
+                            index: *index,
+                            tool_use: assembler.tool_use_at(*index),
                             delta: delta.clone(),
                         };
                         let _ = scope.sink.emit(delta).await;
@@ -365,7 +393,7 @@ async fn stream(
                         Ok(Some(mut block)) => {
                             defaults::apply(scope.parts.tools.as_ref(), &mut block);
                             if let ContentBlock::ToolUse { id, name, input } = block {
-                                batch.add(id, name, input, assistant_id.clone());
+                                batch.add((id, name, input), assistant_id.clone(), history);
                                 // 找不到的工具加入时就有结果。
                                 hand_out(scope, &mut batch, &mut handed);
                             }

@@ -28,13 +28,22 @@ fn failed_app(message: &str) -> App {
         KernelEvent::TurnStarted {
             turn: turn.clone(),
             command: None,
+            origin: rust_cli_kernel_api::session_api::TurnOrigin::Input,
+            started_at: 0,
+            works: Vec::new(),
         },
         KernelEvent::TurnFinished {
             turn,
             outcome: TurnOutcome::Failed {
                 message: message.to_owned(),
+                cause: None,
             },
             usage: None,
+            time: rust_cli_kernel_api::session_api::TurnTime {
+                ended_at: 0,
+                active_ms: 0,
+            },
+            files: Vec::new(),
         },
     ]
     .into_iter()

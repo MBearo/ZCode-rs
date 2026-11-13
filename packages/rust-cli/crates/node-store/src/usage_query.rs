@@ -9,10 +9,10 @@ use rust_cli_kernel_api::metering::{
 use rust_cli_kernel_api::store::StoreError;
 
 use crate::repo::usage_reports::{self as reports, DAY_MS};
-use crate::{OrStorage, storage};
+use crate::storage;
 
 pub fn metering(conn: &Connection, session: &str) -> Result<SessionMetering, StoreError> {
-    let total = reports::api_duration(conn, session).storage()?;
+    let total = reports::api_duration(conn, session).map_err(storage)?;
     Ok(SessionMetering {
         api_duration_ms: u64::try_from(total).unwrap_or(0),
     })
@@ -48,9 +48,9 @@ pub fn activity(conn: &Connection, query: &ActivityQuery) -> Result<ActivityStat
             (today - (days - 1)) * DAY_MS - offset
         }
     };
-    let started = reports::started(conn, from).storage()?;
+    let started = reports::started(conn, from).map_err(storage)?;
     let days = reports::days(conn, offset, from)
-        .storage()?
+        .map_err(storage)?
         .into_iter()
         .map(|(day, messages)| ActivityDay {
             date: civil_date(to_u64(day) * rust_cli_base::js::date::DAY_MS),
@@ -58,7 +58,7 @@ pub fn activity(conn: &Connection, query: &ActivityQuery) -> Result<ActivityStat
         })
         .collect();
     let mut models: Vec<ModelTokens> = reports::models(conn, from)
-        .storage()?
+        .map_err(storage)?
         .into_iter()
         .map(|row| ModelTokens {
             model: row.model,

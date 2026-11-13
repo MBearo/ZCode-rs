@@ -170,8 +170,11 @@ pub(crate) async fn status(
 
 /// 未提交改动（`Git::git_diff`，docs/specs/rust-cli/tui-manage.md §4.1）：diff、hunk 与未跟踪文件
 /// 三组命令并发执行，原始输出交给前端解析。
+/// `numstat_only`：只跑 `--numstat`（状态栏的增删行数），`patch` 与 `untracked` 是空串；整份 patch 可能很大，状态栏每个回合
+/// 结束都要问一次。
 pub(crate) async fn diff(
     cwd: &Path,
+    numstat_only: bool,
     projected: BTreeMap<String, String>,
 ) -> Result<GitDiff, EnvError> {
     let start = cwd.to_path_buf();
@@ -187,8 +190,16 @@ pub(crate) async fn diff(
         cwd: cwd.to_path_buf(),
         env: restricted(projected),
     };
+    let numstat = git.output(&["--no-optional-locks", "diff", "HEAD", "--numstat"]);
+    if numstat_only {
+        return Ok(GitDiff::Repository {
+            numstat: numstat.await,
+            patch: String::new(),
+            untracked: String::new(),
+        });
+    }
     let (numstat, patch, untracked) = tokio::join!(
-        git.output(&["--no-optional-locks", "diff", "HEAD", "--numstat"]),
+        numstat,
         git.output(&["--no-optional-locks", "diff", "HEAD"]),
         git.output(&[
             "--no-optional-locks",

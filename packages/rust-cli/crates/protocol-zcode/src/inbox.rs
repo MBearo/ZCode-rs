@@ -117,6 +117,7 @@ pub fn key(session: Option<&str>, command: &str) -> (String, String) {
 pub struct Remembered {
     acks: HashMap<(String, String), Ack>,
     order: VecDeque<(String, String)>,
+    identities: HashMap<(String, String), Value>,
 }
 
 impl Remembered {
@@ -124,13 +125,19 @@ impl Remembered {
         self.acks.get(key)
     }
 
-    pub fn put(&mut self, key: (String, String), ack: Ack) {
+    pub fn matches(&self, key: &(String, String), identity: &Value) -> bool {
+        self.identities.get(key) == Some(identity)
+    }
+
+    pub fn put(&mut self, key: (String, String), ack: Ack, identity: Value) {
+        self.identities.insert(key.clone(), identity);
         if self.acks.insert(key.clone(), ack).is_none() {
             self.order.push_back(key);
         }
         while self.order.len() > REMEMBERED {
             if let Some(oldest) = self.order.pop_front() {
                 self.acks.remove(&oldest);
+                self.identities.remove(&oldest);
             }
         }
     }

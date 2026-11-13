@@ -1,9 +1,15 @@
-//! 三个薄入口（交互界面、`-p`、app-server）与交互界面的服务（账号、机器、MCP、剪贴板、编辑器、工作区信任）。
+//! 三个薄入口（交互界面、`-p`、app-server）、App 前端层（`app`）与交互界面的服务（账号、机器、MCP、剪贴板、编辑器、工作区信任）。
 
+pub(crate) mod app;
+pub(crate) mod app_plugins;
 pub(crate) mod app_server;
+pub(crate) mod app_server_v5;
+pub(crate) mod app_workspaces;
 pub(crate) mod clipboard;
 pub(crate) mod editor;
 pub(crate) mod print;
+#[cfg(feature = "cloud")]
+pub(crate) mod serve;
 pub(crate) mod tui;
 pub(crate) mod tui_account;
 pub(crate) mod tui_cockpit;

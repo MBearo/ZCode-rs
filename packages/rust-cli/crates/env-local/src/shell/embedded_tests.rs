@@ -87,12 +87,3 @@ fn git_bash_has_grep_and_rg_but_no_find() {
     assert_eq!(text, format!("{rg}\n{grep_only}"));
     assert!(!text.contains("function find") && !text.contains("ARGV0=bfs"));
 }
-
-#[test]
-fn paths_are_quoted_for_the_shell() {
-    assert_eq!(quote("/usr/local/bin/zcode"), "/usr/local/bin/zcode");
-    assert_eq!(quote(""), "''");
-    assert_eq!(quote("/a b/zcode"), "'/a b/zcode'");
-    assert_eq!(quote("/it's/zcode"), r#"'/it'"'"'s/zcode'"#);
-    assert_eq!(quote("C:/x+y,z@w=v"), "C:/x+y,z@w=v");
-}

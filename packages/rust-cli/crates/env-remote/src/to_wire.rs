@@ -30,18 +30,21 @@ pub(crate) fn workspace(workspace: &WorkspaceRef) -> w::Workspace {
     }
 }
 
+/// 线上结构 `OperationContext.owner_epoch` 的值（zcode-exec/1 的固定字段）：控制面没有 owner 代次这个概念，恒写 1；
+/// 执行器不读它（exec-server `convert_in::context`）。字段留在线上结构里是为了不改协议。
+const WIRE_OWNER_EPOCH: u64 = 1;
+
 pub(crate) fn context(context: OperationContext) -> w::OperationContext {
     let OperationContext {
         environment,
         generation,
-        owner_epoch,
         operation,
         origin,
     } = context;
     w::OperationContext {
         environment: environment.as_str().to_owned(),
         generation: generation.as_str().to_owned(),
-        owner_epoch: owner_epoch.0,
+        owner_epoch: WIRE_OWNER_EPOCH,
         operation: operation.as_str().to_owned(),
         origin: match origin {
             Origin::Agent { session, run } => w::Origin::Agent {
@@ -300,8 +303,9 @@ pub(crate) fn mcp_transport(config: McpTransportConfig) -> wm::McpTransport {
             env,
             cwd,
         },
-        McpTransportConfig::Sse { url, headers } => wm::McpTransport::Sse { url, headers },
-        McpTransportConfig::Http { url, headers } => wm::McpTransport::Http { url, headers },
+        // `oauth` 不上线：令牌属于控制面，执行器的传输不做 OAuth（docs/specs/rust-cli/ext.md §3.12.8）。
+        McpTransportConfig::Sse { url, headers, .. } => wm::McpTransport::Sse { url, headers },
+        McpTransportConfig::Http { url, headers, .. } => wm::McpTransport::Http { url, headers },
     }
 }
 

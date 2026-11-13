@@ -262,6 +262,11 @@ impl Platform {
     /// CLI OAuth 登录的第一步：向 ZCode 服务要授权地址。
     pub async fn begin_login(&self, family: Family) -> Result<PendingLogin<'_>, LoginError> {
         let provider = self.coding_plan(family).await?;
+        // 发起授权之前确认凭据库可用（Node `assertWritable`，platform.md §13.7）：不让用户先在浏览器里授权、最后才写不进去
+        self.credentials
+            .writable()
+            .await
+            .map_err(|error| LoginError::Credentials(error.to_string()))?;
         let client = OAuthClient {
             egress: self.services.egress.clone(),
             base_url: self.services.origins.zcode_api.clone(),

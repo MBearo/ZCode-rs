@@ -8,13 +8,15 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use rust_cli_kernel_api::clock::Ids;
-use rust_cli_kernel_api::ids::{AgentId, MessageId, SessionId};
+use rust_cli_kernel_api::ids::{AgentId, MessageId, SessionId, ToolUseId};
 use rust_cli_kernel_api::message::{AssistantMessage, ContentBlock, Message};
 use rust_cli_kernel_api::orchestration::{
-    Absorbed, Answer, InteractionAnswer, InteractionRequest, Interactions, OrchestrationError,
-    PermissionAnswer, QueryEvent, RunSink, RunView, SessionOps, Steered,
+    Absorbed, Answer, AskedBy, InteractionAnswer, InteractionRequest, Interactions,
+    OrchestrationError, PermissionAnswer, QueryEvent, RunSink, RunView, SessionOps, Steered,
 };
+use rust_cli_kernel_api::permission::auto_mode::{AutoVerdict, DenialCounts, DenialLimit};
 use rust_cli_kernel_api::run_ledger::RunLedger;
+use rust_cli_kernel_api::session_ops::LiveMode;
 use rust_cli_kernel_api::store::{Fact, SessionStore, StoreError};
 use rust_cli_kernel_api::tool::ToolProgress;
 use serde_json::json;
@@ -31,6 +33,16 @@ pub(crate) struct Asks(pub(crate) Arc<dyn Interactions>);
 impl std::fmt::Debug for Asks {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Asks")
+    }
+}
+
+/// 父会话此刻的权限模式（`SessionOps::live_mode`，agents.md §4.1.3）：子代理的条目要能复制、打印，所以包一层。
+#[derive(Clone)]
+pub(crate) struct Follow(pub(crate) Arc<dyn LiveMode>);
+
+impl std::fmt::Debug for Follow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Follow")
     }
 }
 
@@ -72,9 +84,11 @@ pub(crate) struct ChildSink {
     pub(crate) parent: Option<Parent>,
     /// 后台子代理询问用的父会话入口；没有时（`-p`）不询问。
     asks: Option<Asks>,
-    /// 写进询问的子代理名字（agent 类型）。
-    name: String,
+    /// 写进询问的来源（这个子代理）；`asking` 之前没有（只在测试里）。
+    asked_by: Option<AskedBy>,
     record: Mutex<Record>,
+    /// 这次运行里自动模式拦下的次数（docs/specs/rust-cli/auto-classifier.md §16.5）：子代理各计各的，owner 是这个输出端。
+    denials: Mutex<DenialCounts>,
     /// 子代理里的 Monitor 交给 agents（agents.md §5.3，工作线 F83）；没有时（测试）不支持。
     core: Option<Arc<crate::Core>>,
 }
@@ -98,8 +112,9 @@ impl ChildSink {
             prompt,
             parent,
             asks: None,
-            name: String::new(),
+            asked_by: None,
             record: Mutex::default(),
+            denials: Mutex::default(),
             core: None,
         }
     }
@@ -123,10 +138,10 @@ impl ChildSink {
         }
     }
 
-    /// 写进询问的名字与后台询问的入口（`spawn::drive` 按子代理的条目给出）。
-    pub(crate) fn asking(self, name: &str, asks: Option<Asks>) -> Self {
+    /// 写进询问的来源与后台询问的入口（`spawn::drive` 按子代理的条目给出）。
+    pub(crate) fn asking(self, asked_by: AskedBy, asks: Option<Asks>) -> Self {
         Self {
-            name: name.to_owned(),
+            asked_by: Some(asked_by),
             asks,
             ..self
         }
@@ -154,8 +169,9 @@ impl ChildSink {
     /// 提交到子会话：当前轮随批次给出（修复线 F6，审查 R5-3），提交成功后才记下。子循环按顺序提交，锁只在算批次与
     /// 记下轮次时拿，不跨 await。
     pub(crate) async fn commit(&self, facts: Vec<Fact>) -> Result<(), StoreError> {
-        let batch = self.record().ledger.batch(None, facts, self.ids.as_ref());
+        let batch = self.record().ledger.batch(None, facts, || self.ids.turn());
         let turn = batch.turn.clone();
+
         self.store.commit(&self.session, batch).await?;
         self.record().ledger.committed(turn);
         Ok(())
@@ -196,29 +212,15 @@ impl Interactions for ChildSink {
             });
         };
         // 修复线 F67：以前后台子代理一律按没人回答处理，交互界面里也不询问；现在经父会话的会话级入口询问，
-        // 界面在标题后标出发起询问的子代理（最里层写入，外层转发时不改）。
-        let request = match request {
-            InteractionRequest::Permission {
-                tool_use,
-                tool,
-                input,
-                message,
-                suggestions,
-                rule_seed,
-                asked_by: None,
-                machine,
-            } => InteractionRequest::Permission {
-                machine,
-                tool_use,
-                tool,
-                input,
-                message,
-                suggestions,
-                rule_seed,
-                asked_by: Some(self.name.clone()),
-            },
-            other => other,
-        };
+        // 界面标出发起询问的子代理（最里层写入，外层转发时不改：已有来源的是更里层的子代理转发上来的）。
+        // 修 bug（FIX-INTERACT，19-accept.md §15.3 D8）：以前只给权限询问写，而且只写 agent 类型；提问与计划审批转到
+        // 父会话时没有来源，App 的卡片上看不出是子代理在问。现在三种询问都写全部来源（agents.md §4.1.1）。
+        let mut request = request;
+        if let Some(by) = &self.asked_by {
+            request
+                .asked_by_mut()
+                .get_or_insert_with(|| Box::new(by.clone()));
+        }
         // 等用户回答期间列表显示 ` · waiting`（tui-panels.md §1.1）；被取消时 guard 复原。
         let _waiting = Waiting::start(&self.live, &self.agent);
         asker.ask(request).await
@@ -229,6 +231,54 @@ impl Interactions for ChildSink {
         if let Some(asker) = self.asker() {
             asker.cancel_ask(tool_use).await;
         }
+    }
+
+    /// 替答也转给父会话（询问在那里登记）；没有入口时询问当场按没人回答处理了，没有可替答的。
+    async fn answer_ask(
+        &self,
+        tool_use: &rust_cli_kernel_api::ids::ToolUseId,
+        answer: rust_cli_kernel_api::orchestration::Answer,
+    ) -> bool {
+        match self.asker() {
+            Some(asker) => asker.answer_ask(tool_use, answer).await,
+            None => false,
+        }
+    }
+
+    /// 没有人能回答、用了 hook 的结论（permission-updates.md §5）：有入口时与询问同一个去处（父会话的 actor）。`-p` 里没有入口的
+    /// 后台子代理只把落在本机的规则与目录作为子会话的事实提交（node-store 按子会话的目录找项目）；会话层与模式没有能落的 owner，
+    /// 跳过并记日志（permission-updates.md D7）。
+    async fn apply_permission_updates(
+        &self,
+        updates: Vec<rust_cli_kernel_api::permission_updates::PermissionUpdate>,
+    ) -> Result<(), OrchestrationError> {
+        if let Some(asker) = self.asker() {
+            return asker.apply_permission_updates(updates).await;
+        }
+        let root = self
+            .live
+            .get(&self.agent)
+            .map(|agent| agent.workspace.root)
+            .ok_or(OrchestrationError::Closed)?;
+        let updates = rust_cli_kernel_api::permission_updates::absolute_only(&updates, &root);
+        let facts = rust_cli_kernel_api::permission_updates::local_facts(&updates);
+        let skipped = updates.len() - facts.len();
+        if skipped > 0 {
+            tracing::info!(
+                event = "permissions.updates.skipped",
+                agent = %self.agent,
+                skipped,
+                "a background agent without a session to ask keeps only the local permission updates"
+            );
+        }
+        if facts.is_empty() {
+            return Ok(());
+        }
+        self.commit(facts)
+            .await
+            .map_err(|error| OrchestrationError::Failed {
+                message: error.to_string(),
+            })
     }
 
     /// 子代理里再派生的后台子代理也经最外层会话的入口询问：前台转给父工具调用，后台就是自己的入口。
@@ -243,17 +293,31 @@ impl Interactions for ChildSink {
 /// 子代理的会话操作：前台跟着父工具调用的会话（工作目录、定时任务的 owner、主模型），其余是子代理自己的。
 #[async_trait]
 impl SessionOps for ChildSink {
-    /// 子代理自己的模式与工作区（派生时定下，一次运行里不变）；主模型是父会话现在的（前台；子代理的旁路请求跟随它，
-    /// model.md §6.1），后台没有；子代理没有目标与计划模式的会话标志。
+    /// 模式跟随父会话此刻的模式现算（agents.md §4.1.3）；工作区是子代理自己的（派生时定下，一次运行里不变）；主模型与会话级的
+    /// 规则层：前台是父会话现在的（子代理的旁路请求跟随它，model.md §6.1；规则层的 owner 是父会话 actor，permission-updates.md
+    /// §3），后台是这次运行的模型与派生时的规则层；子代理没有目标与计划模式的会话标志。
     async fn view(&self) -> Option<RunView> {
         let agent = self.live.get(&self.agent)?;
-        let selection = match &self.parent {
-            Some(parent) => parent.ops.view().await.and_then(|view| view.selection),
-            None => None,
+        // 修 bug（2026-11-12，agents.md §4.1.3）：以前给派生时定下的 `agent.mode`（还是父运行开始时的模式），回合中途切到
+        // 完全访问之后，正在跑的子代理照旧每个调用都问。执行管线每个工具调用之前取一次视图，这里现算就跟上了父会话。
+        let mode = agent.current_mode().await;
+        // 修 bug（工作线 HOOKS-2，hooks.md §5.3）：后台以前给 None，prompt hook 没有回退模型、一律不发请求，而 App 缺省把
+        // 子代理放到后台。后台没有父调用、读不到父会话现在的值，用它自己这次运行的模型（`inherit` 与 fork 是派生时父运行的）。
+        // 钉住的模型可见输入（context.md §15.3）同规则层：前台是父会话现在的（压缩之后重钉的那一份），后台是派生时的。
+        let (selection, session_rules, prompt) = match &self.parent {
+            Some(parent) => match parent.ops.view().await {
+                Some(view) => (view.selection, view.session_rules, view.prompt),
+                None => (None, agent.session_rules, agent.prompt),
+            },
+            None => (Some(agent.selection), agent.session_rules, agent.prompt),
         };
         Some(RunView {
             selection,
-            ..RunView::new(agent.mode, agent.workspace)
+            additional_directories: agent.additional_directories,
+            session_rules,
+            prompt,
+            auto_denials: *self.denials.lock_unpoisoned(),
+            ..RunView::new(mode, agent.workspace)
         })
     }
 
@@ -272,7 +336,7 @@ impl SessionOps for ChildSink {
     }
 
     /// 子代理的模式不归会话 actor 管（ExitPlanMode 在子代理里只回报批准）。
-    async fn set_plan(&self, _enabled: bool) -> Result<(), OrchestrationError> {
+    async fn set_plan(&self, _enabled: bool, _by: &ToolUseId) -> Result<(), OrchestrationError> {
         Err(OrchestrationError::Unsupported {
             what: "changing plan mode".to_owned(),
         })
@@ -303,6 +367,45 @@ impl SessionOps for ChildSink {
                 what: "monitors".to_owned(),
             }),
         }
+    }
+
+    /// 子代理里的 hook 不出行（hooks.md §14.3）：子会话由库里的消息建，hook 行不落库，没有投影读它；前台子代理也不转给父会话
+    /// （v4 子代理的 hook 事件在子会话自己的事件库里，父会话的投影没有）。
+    async fn hooks_ran(&self, _invocation: rust_cli_kernel_api::hook_runs::HookInvocation) {}
+
+    /// 子代理里派生的子代理不进父会话的子代理表（session-lifecycle.md §10.56）：子会话没有 actor，嵌套的子代理在子会话的库里，冷读子会话时读出。
+    /// 前台也不转给父会话（父会话的行只配它自己的 Agent 调用）。
+    async fn subagent_started(&self, _start: rust_cli_kernel_api::subagent_runs::SubagentStart) {}
+
+    /// 子代理的计数归它自己（前台也不与父会话共用，auto-classifier.md D-C6）。
+    async fn note_auto_verdict(&self, verdict: AutoVerdict) -> Option<DenialLimit> {
+        let mut denials = self.denials.lock_unpoisoned();
+        let (counts, limit) = denials.record(verdict);
+        *denials = counts;
+        limit
+    }
+
+    /// 孙代理派生时取走：子代理此刻的模式（父会话此刻的模式套上它自己的声明），一层层接到根会话（agents.md §4.1.3）。
+    fn live_mode(&self) -> Option<Arc<dyn LiveMode>> {
+        Some(Arc::new(ChildMode {
+            live: Arc::downgrade(&self.live),
+            agent: self.agent.clone(),
+        }))
+    }
+}
+
+/// 子代理此刻的模式（[`ChildSink::live_mode`]）。条目要从 `Live` 现读（续跑换了状态也跟着）；`Live` 只弱引用：孙代理的
+/// 条目也在 `Live` 里，强引用会成环。
+struct ChildMode {
+    live: std::sync::Weak<Live>,
+    agent: AgentId,
+}
+
+#[async_trait]
+impl LiveMode for ChildMode {
+    async fn mode(&self) -> Option<rust_cli_kernel_api::permission::PermissionMode> {
+        let agent = self.live.upgrade()?.get(&self.agent)?;
+        Some(agent.current_mode().await)
     }
 }
 
@@ -338,6 +441,15 @@ impl ChildSink {
 
 #[async_trait]
 impl RunSink for ChildSink {
+    /// 子会话没有持久输入账本（输入来自父会话的工具调用）：按普通消息提交。
+    async fn commit_input(
+        &self,
+        message: Message,
+        _commands: Vec<rust_cli_kernel_api::ids::CommandId>,
+    ) -> Result<(), StoreError> {
+        self.commit_message(message).await
+    }
+
     async fn commit_message(&self, message: Message) -> Result<(), StoreError> {
         self.commit_with(message, Vec::new(), None).await
     }
@@ -366,8 +478,16 @@ impl RunSink for ChildSink {
     }
 
     async fn emit(&self, event: QueryEvent) -> bool {
+        // 块的开始（工作线 F147）只给主线程 `-p` 的流事件用，子代理的事件不写到 `-p`（headless.md D5）：不转给父工具调用，
+        // Agent 工具的进度与以前相同。
+        if matches!(event, QueryEvent::BlockStart { .. }) {
+            return true;
+        }
         // `ToolFinished` 先于工具结果的提交到达（同一个任务里按顺序调用）：记下 checkpoint 与子代理关联。
-        if let QueryEvent::ToolFinished { tool_use, output } = &event {
+        if let QueryEvent::ToolFinished {
+            tool_use, output, ..
+        } = &event
+        {
             self.record().ledger.tool_finished(tool_use, output);
         }
         // 列表行的当前活动（前台与后台都记，L35，stall-visibility.md §4.3）。
@@ -434,3 +554,7 @@ mod owner_tests;
 #[cfg(test)]
 #[path = "child_ask_tests.rs"]
 mod ask_tests;
+
+#[cfg(test)]
+#[path = "live_mode_tests.rs"]
+mod live_mode_tests;

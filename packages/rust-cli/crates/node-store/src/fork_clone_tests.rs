@@ -53,7 +53,8 @@ fn messages_get_new_ids_mapped_parents_and_the_fork_origin() {
 fn parts_remap_timeline_compaction_and_tool_attachments() {
     let conn = Connection::open_in_memory().unwrap();
     let uuid = || "u".to_owned();
-    let ctx = Commit::new(&conn, "sess_2", (36, &uuid), None, &[], None);
+    let rows = Sqlite(&conn);
+    let ctx = Commit::new(&rows, "sess_2", (36, &uuid), None, &[], None);
     let timeline = json!({"type": "timeline", "anchorMessageId": "msg_gone", "anchorTurnId": "turn_1",
         "timelineType": "context_compaction", "summaryMessageId": "msg_a",
         "id": "part_1", "sessionID": "sess_1", "messageID": "msg_b"});

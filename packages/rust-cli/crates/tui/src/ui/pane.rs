@@ -287,15 +287,6 @@ fn layer(app: &App, width: usize, height: usize, now: Instant, now_ms: u64) -> O
     Some(open)
 }
 
-/// 板上开着一层或一块请求、门道：会话名不写（Puffin `caption_hidden`）。
-fn caption_hidden(app: &App) -> bool {
-    app.overlay.as_ref().is_some_and(|o| !o.full_screen())
-        || app.composer.popup.is_some()
-        || super::input_box::peek_open(app)
-        || app.pending().is_some()
-        || app.view.peer_held().is_some()
-}
-
 /// transcript 有正文（不只欢迎块，Puffin `has_body`）：有你的回合、本地块或尾巴里发出的消息。
 pub fn has_body(app: &App) -> bool {
     app.view.has_messages() || !app.local.is_empty() || !super::transcript::outgoing(app).is_empty()
@@ -413,12 +404,29 @@ pub(super) fn bottom(
     // 会话列表的细节行变了的那一刻（淡入，sessions_list.rs）。
     app.note_sessions(now);
     let shelf_layer = layer(app, width, room, now, now_ms);
-    let hidden = caption_hidden(app);
     // 输入框上方的一句与 composer_gap（两摞都有）。
     let said = problems(app);
     let quiet = said.is_blank();
     let gap = skeleton::composer_gap(theme.rich, has_body(app), quiet);
-    let head = Layout::lay(&stack([said, gap]), width);
+    let mut head = Layout::lay(&stack([said, gap]), width);
+    // 输入框上方那一句里的网址也能点（tui-select.md §10「别处的网址也能点」）：同正文设 `Decor.link`；它在底部栈里，点击与
+    // 悬停按可点击区域。没有打开方式时不是区域。
+    super::links::mark(&mut head);
+    let said_links: Vec<RowTarget> = if app.links_open {
+        head.iter()
+            .enumerate()
+            .flat_map(|(row, line)| {
+                super::mouse::links_of(line, 0, 0)
+                    .into_iter()
+                    .map(move |link| {
+                        let (col, w) = (usize::from(link.rect.x), usize::from(link.rect.width));
+                        (row, col, Some(w), Target::Link(link.url))
+                    })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     // 坞：在变的机器与标题行（tui-tasks.md §2：左边数子代理、命令与待办，^T 打开任务卡；右边会话名）；只在没有层的一摞里。
     // 开着页时没有机器与计数，会话名留着。
     let mut dock: Vec<StyledLine> = Vec::new();
@@ -430,11 +438,11 @@ pub(super) fn bottom(
         );
     }
     let body = has_body(app);
-    let name = input_box::title(app).filter(|_| quiet && !hidden && (body || !theme.rich));
-    // 有正文时两边都没字也留这一行：任务开始、结束时 transcript 不动（§2.3）。
+    // 有正文时没有计数也留这一行：任务开始、结束时 transcript 不动（§2.3）。会话名 2026-11-12 起在状态栏第 2 行
+    // （status_place.rs）：以前它在这一行的右边，输入框上方那一句有字、开着层、没有正文时都不画，标题常常不见。
     let reserved = quiet && body;
     // 标题行左边可点的地方（tui-tasks.md §2.2「点击」）：标题行是坞的最后一行。
-    let (title, title_clicks) = match app.title_row(width, now, name, page.is_none()) {
+    let (title, title_clicks) = match app.title_row(width, now, page.is_none()) {
         Some(row) => (Some(row.line), row.clicks),
         None => (None, Vec::new()),
     };
@@ -467,7 +475,7 @@ pub(super) fn bottom(
     // 修复：以前栈、层与挑选的行紧贴草稿行，排队的行和任务卡的行读成草稿的一部分（2026-11-01 用户报告）。它们上面的东西
     // 都从这里过，所以在板上统一空一行（tui-kit.md §4.0「板」）；只有层时这一行不算进没有层的一摞，不推正文。
     let stack_gap = usize::from(!queue.is_empty() || !rewound.is_empty());
-    // 草稿行最多 max(3, 高度 / 2 − 5) 行，也不超过没有层的一摞剩下的高度（板的两条边与一行状态栏）。
+    // 草稿行最多 max(3, 高度 / 2 − 5) 行，也不超过没有层的一摞剩下的高度（板的两条边与两行状态栏）。
     let fixed = head.len()
         + dock.len()
         + above.len()
@@ -476,7 +484,7 @@ pub(super) fn bottom(
         + queue.len()
         + rewound.len()
         + stack_gap
-        + 1;
+        + footer::STATUS_ROWS;
     let max_rows = input_box::max_rows(rows)
         .min(rows.saturating_sub(1 + fixed))
         .max(1);
@@ -484,13 +492,18 @@ pub(super) fn bottom(
     let owns_keys = ask.as_ref().is_some_and(|o| o.owns_keys)
         || shelf_layer.as_ref().is_some_and(|o| o.owns_keys)
         || page.is_some_and(|p| p.owns_keys);
-    // 槽：请求、门道与拿键的层是它们自己的键；其余照草稿的槽（放不下时说明句改在状态栏右边说）。
-    let own_slot = ask
+    // 槽：请求、门道与拿键的层是它们自己的键；开着页时空着；其余照草稿的槽（放不下时说明句改在状态栏右边说）。
+    let board_slot = ask
         .as_ref()
         .and_then(|o| o.slot.clone())
-        .or_else(|| shelf_layer.as_ref().and_then(|o| o.slot.clone()))
-        .or_else(|| page.and_then(|p| p.slot.clone()));
-    let mut note = Vec::<Span>::new();
+        .or_else(|| shelf_layer.as_ref().and_then(|o| o.slot.clone()));
+    // 页的键在状态栏第 1 行右边（tui-kit.md §4.0「页的键」，2026-11-12 统一）：板上有请求或层时键归它们，页的键不写（同
+    // 以前槽的先后）。修改原因：以前 `page_frame` 的页与任务列表写在槽里、设置页写在状态栏，用户要求统一一处。
+    let page_keys = page
+        .filter(|_| board_slot.is_none())
+        .map(|p| p.keys.clone());
+    let own_slot = board_slot.or_else(|| page.map(|_| Vec::new()));
+    let mut note = page_keys.unwrap_or_default();
     let mut slotted = false;
     // 草稿行：门道或请求的输入行代替它（槽在它的最后一行上）；搜索模式（修复线 F114，tui-input.md §2.3.5）是搜索的输入行，
     // 槽是计数、搜索的按键在状态栏右边；否则是草稿。
@@ -547,8 +560,9 @@ pub(super) fn bottom(
         + rewound.len()
         + stack_gap
         + draft.len();
-    // 状态栏（一或两行）在板下面，没有可点的地方（后台命令的 pill 并进了任务行，tui-tasks.md §4）；任务卡是板上的一层。
-    let status = footer::status(app, width, rows, note, bash);
+    // 状态栏（两行，tui-display.md §2.6）在板下面，没有可点的地方（后台命令的 pill 并进了任务行，tui-tasks.md §4）；任务卡是
+    // 板上的一层。
+    let mut status = footer::status(app, width, note, bash);
     // 层放不下时空行让给层的字：多这一行，`?` 按键表在 80×24 上就从上面截掉 `Anywhere` 的标题（`splice` 从上面截）。
     let drawn = head.len()
         + above.len()
@@ -557,9 +571,13 @@ pub(super) fn bottom(
         + queue.len()
         + layer_rows.len()
         + rewound.len()
-        + draft.len()
-        + status.len();
-    let layer_fits = !layer_rows.is_empty() && drawn < skeleton::max_bottom(rows);
+        + draft.len();
+    // 状态栏第 2 行同样让给放不下的层（tui-display.md §2.6）：这时层从上面截、盖满正文，少一行状态栏不挪动看得见的东西。
+    // 修改原因（2026-11-12）：状态栏改成两行后，80×24 上 `?` 按键表从上面截掉了 `Anywhere` 的标题。
+    if !layer_rows.is_empty() && drawn + status.len() > skeleton::max_bottom(rows) {
+        status.truncate(1);
+    }
+    let layer_fits = !layer_rows.is_empty() && drawn + status.len() < skeleton::max_bottom(rows);
     // 带层的一摞（画出来的）：开着层时没有坞（Puffin `input_stack` 的 `rows` 为 None）。
     let mut shelf = head;
     // 开着层时没有坞，也就没有标题行可点。
@@ -585,7 +603,8 @@ pub(super) fn bottom(
         &input_box::board(app, vec![Element::Raw(inner)]),
         width,
     ));
-    let mut targets: Vec<RowTarget> = Vec::new();
+    // 输入框上方那一句在带层的一摞的最上面（`shelf` 从 `head` 起）。
+    let mut targets: Vec<RowTarget> = said_links;
     let mut cursor = None;
     if let Some(open) = &ask {
         // 请求的行在 `board_at` 起；门道的行是草稿行的位置。

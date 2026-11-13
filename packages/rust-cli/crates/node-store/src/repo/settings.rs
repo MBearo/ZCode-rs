@@ -1,78 +1,57 @@
-//! `local_setting` 表（Node `writeLocalSetting` / `readLocalSetting`）：按（scope, scope_id, namespace, key）存一个 JSON 文本值。
-//! 以前同一条 upsert 写在 project_rules 与 workspace_trust 两处、同一条读写在 project_rules 与 project_mode 两处（F128，审查 X5）。
-
-use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
-
-/// 一个设置的位置。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SettingKey<'a> {
-    pub scope: &'a str,
-    pub scope_id: &'a str,
-    pub namespace: &'a str,
-    pub key: &'a str,
-}
-
-/// 这个设置的值（JSON 文本）；没有这一行时 None。
-pub fn get(conn: &Connection, at: SettingKey<'_>) -> rusqlite::Result<Option<String>> {
-    conn.prepare_cached(
-        "select value from local_setting where scope = ? and scope_id = ? and namespace = ? and key = ?",
-    )?
-    .query_row(params![at.scope, at.scope_id, at.namespace, at.key], |row| {
-        row.get(0)
-    })
-    .optional()
-}
-
-/// Node `writeLocalSetting` 的 upsert：`schema_version` 1，已有行只改 value、schema_version 与 time_updated。
-pub fn put(conn: &Connection, at: SettingKey<'_>, value: &str, now: i64) -> rusqlite::Result<()> {
-    conn.prepare_cached(
-        "insert into local_setting (scope, scope_id, namespace, key, value, schema_version, time_created, time_updated)
-         values (?, ?, ?, ?, ?, ?, ?, ?)
-         on conflict(scope, scope_id, namespace, key) do update set
-           value = excluded.value,
-           schema_version = excluded.schema_version,
-           time_updated = excluded.time_updated",
-    )?
-    .execute(params![
-        at.scope,
-        at.scope_id,
-        at.namespace,
-        at.key,
-        value,
-        1,
-        now,
-        now
-    ])?;
-    Ok(())
-}
-
-/// 同一个（scope, namespace, key）下这些 scope_id 里有值的：（scope_id, 值），一条查询。
-pub fn get_many(
+//! 旧 local_setting 的四列复合键与首次写入时间保持不变。
+use crate::{entities::local_setting, orm::Db};
+use rusqlite::Connection;
+use sea_orm::sea_query::OnConflict;
+use sea_orm::{EntityTrait, Set};
+pub fn read(
     conn: &Connection,
-    (scope, namespace, key): (&str, &str, &str),
-    scope_ids: &[&str],
-) -> rusqlite::Result<Vec<(String, String)>> {
-    if scope_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let holes = vec!["?"; scope_ids.len()].join(", ");
-    let sql = format!(
-        "select scope_id, value from local_setting
-         where scope = ? and namespace = ? and key = ? and scope_id in ({holes})"
-    );
-    let bound = [scope, namespace, key]
-        .into_iter()
-        .chain(scope_ids.iter().copied());
-    let mut statement = conn.prepare(&sql)?;
-    let rows = statement.query_map(params_from_iter(bound), |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    })?;
-    rows.collect()
+    scope: &str,
+    id: &str,
+    namespace: &str,
+    key: &str,
+) -> anyhow::Result<Option<String>> {
+    Ok(local_setting::Entity::find_by_id((
+        scope.to_owned(),
+        id.to_owned(),
+        namespace.to_owned(),
+        key.to_owned(),
+    ))
+    .one(&Db(conn))?
+    .map(|row| row.value))
 }
-
-/// 旧版 Node 的项目权限规则（`permission` 表，`local_setting` 没有 `ruleset` 时读它）。
-pub fn legacy_permission(conn: &Connection, project: &str) -> rusqlite::Result<Option<String>> {
-    conn.prepare_cached("select data from permission where project_id = ?")?
-        .query_row(params![project], |row| row.get(0))
-        .optional()
+pub fn write(
+    conn: &Connection,
+    scope: &str,
+    id: &str,
+    namespace: &str,
+    key: &str,
+    value: String,
+    now: i64,
+) -> anyhow::Result<()> {
+    local_setting::Entity::insert(local_setting::ActiveModel {
+        scope: Set(scope.into()),
+        scope_id: Set(id.into()),
+        namespace: Set(namespace.into()),
+        key: Set(key.into()),
+        value: Set(value),
+        schema_version: Set(1),
+        time_created: Set(now),
+        time_updated: Set(now),
+    })
+    .on_conflict(
+        OnConflict::columns([
+            local_setting::Column::Scope,
+            local_setting::Column::ScopeId,
+            local_setting::Column::Namespace,
+            local_setting::Column::Key,
+        ])
+        .update_columns([
+            local_setting::Column::Value,
+            local_setting::Column::SchemaVersion,
+            local_setting::Column::TimeUpdated,
+        ])
+        .to_owned(),
+    )
+    .exec(&Db(conn))?;
+    Ok(())
 }

@@ -57,7 +57,7 @@ fn urls_and_header_values_are_expanded_and_missing_names_listed_once() {
         ]),
     );
     let (expanded, missing) = expand_transport_vars(&config, &lookup);
-    let McpTransportConfig::Http { url, headers } = expanded else {
+    let McpTransportConfig::Http { url, headers, .. } = expanded else {
         panic!("still http");
     };
     assert_eq!(url, "https://mcp.example.com/mcp");

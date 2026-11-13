@@ -1,5 +1,5 @@
 //! 旁路请求（审查 E5 / T11 / C13，docs/specs/rust-cli/model.md §2.4、§5.2）：不经主循环、直接经模型端口发的请求——
-//! 会话标题、`/rename` 起名、prompt hook、WebFetch 摘要、WebSearch。
+//! 会话标题、`/rename` 起名、prompt hook、WebFetch 摘要、WebSearch、自动模式的分类器。
 //!
 //! 来源是一个封闭的枚举 [`SideSource`]：线上名字只在 [`SideSource::as_wire`] 写一处，过载重试、安静与 diagnostics
 //! 三条规则是枚举上的穷举 `match`（加一种来源时三处都要当场决定）。以前来源是 `Side(String)`，调用方写字面量，
@@ -29,16 +29,22 @@ pub enum SideSource {
     WebFetch,
     /// WebSearch（tools-more.md §5）。
     WebSearch,
+    /// 自动模式的分类器（auto-classifier.md §15.6.3）：挡着一个工具调用，用户在等。
+    AutoMode,
+    /// MCP 服务器借用模型（`sampling/createMessage`，ext.md §3.14）：用户同意之后发，挡着服务器的一个工具调用。
+    McpSampling,
 }
 
 impl SideSource {
     /// 全部来源（`from_wire` 按它查；测试核对它列全了）。
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::SessionTitle,
         Self::Rename,
         Self::HookPrompt,
         Self::WebFetch,
         Self::WebSearch,
+        Self::AutoMode,
+        Self::McpSampling,
     ];
 
     /// 本工程的来源名（`QuerySource` 序列化后的 `name`；用量表与请求头另经 [`Self::node_name`]）。
@@ -49,6 +55,8 @@ impl SideSource {
             Self::HookPrompt => "hook_prompt",
             Self::WebFetch => "web_fetch_apply",
             Self::WebSearch => "web_search_tool",
+            Self::AutoMode => "auto_mode",
+            Self::McpSampling => "mcp_sampling",
         }
     }
 
@@ -64,14 +72,22 @@ impl SideSource {
         match self {
             Self::SessionTitle => "session_title",
             Self::WebFetch => "web_fetch_processing",
-            Self::Rename | Self::HookPrompt | Self::WebSearch => self.as_wire(),
+            Self::Rename
+            | Self::HookPrompt
+            | Self::WebSearch
+            | Self::AutoMode
+            | Self::McpSampling => self.as_wire(),
         }
     }
 
     /// 用户在等结果：遇过载照主循环重试（model.md §5.2 第 1 条）；其余旁路请求过载时立即失败。
     pub const fn foreground(self) -> bool {
         match self {
-            Self::HookPrompt | Self::WebFetch | Self::WebSearch => true,
+            Self::HookPrompt
+            | Self::WebFetch
+            | Self::WebSearch
+            | Self::AutoMode
+            | Self::McpSampling => true,
             Self::SessionTitle | Self::Rename => false,
         }
     }
@@ -79,8 +95,12 @@ impl SideSource {
     /// 安静的来源：跑主循环时不做 thinking-only 的提示，也不做自动与反应式压缩（query.md §3、compact.md §1）。
     pub const fn quiet(self) -> bool {
         match self {
-            Self::HookPrompt => true,
-            Self::SessionTitle | Self::Rename | Self::WebFetch | Self::WebSearch => false,
+            Self::HookPrompt | Self::AutoMode => true,
+            Self::SessionTitle
+            | Self::Rename
+            | Self::WebFetch
+            | Self::WebSearch
+            | Self::McpSampling => false,
         }
     }
 
@@ -91,7 +111,9 @@ impl SideSource {
             | Self::Rename
             | Self::HookPrompt
             | Self::WebFetch
-            | Self::WebSearch => false,
+            | Self::WebSearch
+            | Self::AutoMode
+            | Self::McpSampling => false,
         }
     }
 }
@@ -112,12 +134,15 @@ impl<'de> Deserialize<'de> for SideSource {
 }
 
 /// 发旁路请求的一方：会话（`metadata.user_id` 的 `session_id`，model.md §3.3）、回合（`x-query-id`）与子代理
-/// （`x-zcode-session-type`，model.md §2.4）。没有回合的请求（`/rename` 起名）`run` 为 None。
+/// （`x-zcode-session-type`，model.md §2.4）。没有回合的请求（`/rename` 起名）`run` 为 None。`root` 是它所属的顶层会话
+/// （子代理里是启动它的会话；None 是 `session` 自己，同 [`RequestOptions::root`]）：经宿主取账号凭据的来源按它找会话
+/// （docs/specs/rust-cli/platform.md §5.3）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Requester {
     pub session: SessionId,
     pub run: Option<RunId>,
     pub agent: Option<AgentId>,
+    pub root: Option<SessionId>,
 }
 
 impl ApiMessage {
@@ -152,12 +177,14 @@ impl ModelRequest {
             tools: Vec::new(),
             tool_choice: None,
             max_tokens,
+            stop_sequences: Vec::new(),
             thinking: None,
             temperature: None,
             betas: Vec::new(),
             source: QuerySource::Side(source),
             options: RequestOptions {
                 session_id: Some(requester.session),
+                root: requester.root,
                 run: requester.run,
                 agent: requester.agent,
                 ..RequestOptions::default()

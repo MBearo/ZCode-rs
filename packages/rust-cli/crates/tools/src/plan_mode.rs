@@ -5,6 +5,7 @@
 //! plan 后就是进入前的值（Node `exitPlanMode` 只设 `planEnabled: false`）。计划文件经执行环境端口读（§2.2）。
 
 use async_trait::async_trait;
+use rust_cli_kernel_api::classifier::ClassifierInput;
 use rust_cli_kernel_api::env::EnvPath;
 use rust_cli_kernel_api::env_files::{ReadText, TextRead};
 use rust_cli_kernel_api::orchestration::{InteractionRequest, PlanApprovalAnswer};
@@ -53,7 +54,7 @@ fn invalid(message: &str) -> Validation {
 async fn set_plan(context: &ToolUseContext, enabled: bool) -> Result<(), ToolError> {
     context
         .session_ops
-        .set_plan(enabled)
+        .set_plan(enabled, &context.tool_use)
         .await
         .map_err(|error| failed(error.to_string()))
 }
@@ -75,6 +76,11 @@ impl EnterPlanModeTool {
 
 #[async_trait]
 impl Tool for EnterPlanModeTool {
+    fn classifier_input(&self, _input: &Value) -> ClassifierInput {
+        // 没有要判的内容（同对照实现的缺省，auto-classifier.md §15.3）
+        ClassifierInput::Skip
+    }
+
     fn name(&self) -> &str {
         ENTER
     }
@@ -193,6 +199,11 @@ async fn read_plan(context: &ToolUseContext, path: &str) -> Option<String> {
 
 #[async_trait]
 impl Tool for ExitPlanModeTool {
+    fn classifier_input(&self, _input: &Value) -> ClassifierInput {
+        // 没有要判的内容（同对照实现的缺省，auto-classifier.md §15.3）
+        ClassifierInput::Skip
+    }
+
     fn name(&self) -> &str {
         EXIT
     }
@@ -251,32 +262,51 @@ impl Tool for ExitPlanModeTool {
         let request = InteractionRequest::PlanApproval {
             tool_use: context.tool_use.clone(),
             plan: plan.clone(),
+            asked_by: None,
         };
         let Ok(answer) = crate::asking::ask::<PlanApprovalAnswer>(&context, request).await else {
             return Err(ToolError::Cancelled);
         };
-        match answer {
-            // 修复线 F20：批准只关掉 plan，回答里的 `mode` 只作记录。
-            Some(PlanApprovalAnswer::Approve { .. }) => {}
-            Some(PlanApprovalAnswer::KeepPlanning {
-                feedback: Some(feedback),
-            }) if !feedback.trim().is_empty() => {
-                return Ok(rejected(format!("{REJECT_WITH_REASON}{feedback}")));
-            }
-            Some(PlanApprovalAnswer::KeepPlanning { .. }) | None => {
-                return Ok(rejected(REJECT_MESSAGE.to_owned()));
-            }
-        }
-        if context.agent.is_some() {
-            // 子代理的模式不归会话 actor 管：只回报批准。
-            return Ok(text(texts::AGENT_PLAN_APPROVED.to_owned()));
-        }
-        set_plan(&context, false).await?;
+        let output = answered(&context, answer, &path, &plan).await?;
+        // 拿给用户批准的计划随结果交给界面（session-lifecycle.md §10.43）：批准、拒绝、继续计划都带，与结果同批落库；计划文件之后会被改写，
+        // 冷读的计划行只能读这一份。没有计划时不带（界面的计划目录只列有计划文字的）。
         if plan.trim().is_empty() {
-            return Ok(text(texts::PLAN_EXIT_APPROVED.to_owned()));
+            return Ok(output);
         }
-        Ok(text(texts::plan_approved(&path, &plan)))
+        Ok(rust_cli_kernel_api::plan::ShownPlan::attach(
+            plan, path, output,
+        ))
     }
+}
+
+/// 回答之后的结果：批准关掉 plan（子代理只回报批准）；拒绝与继续计划是拒绝的结果。
+async fn answered(
+    context: &ToolUseContext,
+    answer: Option<PlanApprovalAnswer>,
+    path: &str,
+    plan: &str,
+) -> Result<ToolOutput, ToolError> {
+    match answer {
+        // 修复线 F20：批准只关掉 plan，回答里的 `mode` 只作记录。
+        Some(PlanApprovalAnswer::Approve { .. }) => {}
+        Some(PlanApprovalAnswer::KeepPlanning {
+            feedback: Some(feedback),
+        }) if !feedback.trim().is_empty() => {
+            return Ok(rejected(format!("{REJECT_WITH_REASON}{feedback}")));
+        }
+        Some(PlanApprovalAnswer::KeepPlanning { .. }) | None => {
+            return Ok(rejected(REJECT_MESSAGE.to_owned()));
+        }
+    }
+    if context.agent.is_some() {
+        // 子代理的模式不归会话 actor 管：只回报批准。
+        return Ok(text(texts::AGENT_PLAN_APPROVED.to_owned()));
+    }
+    set_plan(context, false).await?;
+    if plan.trim().is_empty() {
+        return Ok(text(texts::PLAN_EXIT_APPROVED.to_owned()));
+    }
+    Ok(text(texts::plan_approved(path, plan)))
 }
 
 #[cfg(test)]

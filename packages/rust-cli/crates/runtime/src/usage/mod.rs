@@ -152,18 +152,25 @@ fn failed(error: impl std::fmt::Display) -> KernelError {
 }
 
 impl UsageAnalyzer {
-    /// `history` 是会话的完整历史（没有会话时为空）。
+    /// `history` 是会话的完整历史（没有会话时为空），`additional` 是会话的附加工作目录（session-dirs.md §3.3），`pinned` 是内核现在
+    /// 给新会话钉的模型可见输入（system 段的 custom 与追加按它算，context.md §15.3；续写换了参数的会话与真实请求差这一段，登记差异）。
     pub(crate) async fn analyze(
         &self,
         query: ContextUsageQuery,
-        history: &[Message],
+        (history, additional): (&[Message], &[rust_cli_kernel_api::env::EnvPath]),
+        pinned: &Arc<rust_cli_kernel_api::session_prompt::SessionPrompt>,
     ) -> Result<ContextUsage, KernelError> {
         let active = history::active(history);
         let active: Vec<&Message> = active.iter().map(AsRef::as_ref).collect();
         // 与主循环同一个能力来源（model.md §11，修复线 F23）：WebSearch 的去留、对话中间的 system。工具的取舍是主循环的
         // 同一个函数（kernel-api `tool_search::visible_tools`，工作线 F131）。
         let capabilities = self.model.capabilities(&query.selection).await;
-        let tools = visible_tools(self.tools.tools(), capabilities.as_ref());
+        // 有会话时按它的工具视图（会话级的 MCP 工具，工作线 F145）。
+        let registry = match &query.session {
+            Some(session) => self.tools.clone().view(session),
+            None => self.tools.clone(),
+        };
+        let tools = visible_tools(registry.tools(), capabilities.as_ref());
         let model = query.selection.model.clone();
         let tool_names: Vec<String> = tools.iter().map(|tool| tool.name().to_owned()).collect();
         // 这一步的 ToolSearch 形式：与主循环同一个判定（工作线 F89：`ENABLE_TOOL_SEARCH` 与自动的门槛，不看模型；F84 时
@@ -181,6 +188,8 @@ impl UsageAnalyzer {
         let request = ContextRequest {
             capabilities,
             tool_names,
+            additional_directories: additional.to_vec(),
+            prompt: pinned.clone(),
             ..ContextRequest::new(
                 // 没有会话时规则缓存不参与（analysis 不缓存），会话 ID 只是占位。
                 query
@@ -202,14 +211,14 @@ impl UsageAnalyzer {
         let counter = Counter { per_token };
         let custom: Vec<_> = self
             .agents
-            .definitions(&query.workspace)
+            .definitions(&query.workspace, additional)
             .await
             .into_iter()
             .filter(|agent| agent.source != AgentSource::BuiltIn)
             .collect();
         let sources: BTreeMap<String, (&'static str, Option<String>)> = self
             .skills
-            .skills(&query.workspace)
+            .skills(&query.workspace, additional)
             .await
             .iter()
             .map(|skill| (skill.name.clone(), skill_source(&skill.source)))

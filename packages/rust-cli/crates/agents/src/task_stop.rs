@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use rust_cli_kernel_api::classifier::ClassifierInput;
 use rust_cli_kernel_api::env::OperationContext;
 use rust_cli_kernel_api::env_shell::{BackgroundStatus, BackgroundStop, BackgroundTask};
 use rust_cli_kernel_api::ids::{AgentId, MachineName, OperationId, SessionId, ShellTaskId};
@@ -20,6 +21,7 @@ use tokio::sync::mpsc;
 
 use crate::Core;
 use crate::live::{AgentState, LiveAgent};
+use crate::report::StoppedBy;
 use crate::routing;
 use rust_cli_kernel_api::tool_names;
 
@@ -53,6 +55,9 @@ struct Stopped<'a> {
     machine: Option<&'a str>,
 }
 
+/// 结果的 `task_type`：后台命令。
+const LOCAL_BASH: &str = "local_bash";
+
 /// 显示用的命令最多这么多个字符。
 const MAX_SHOWN_CHARS: usize = 160;
 
@@ -80,13 +85,14 @@ pub(crate) struct TaskStopTool {
     pub(crate) core: Arc<Core>,
 }
 
-/// 发起停止的一方：TaskStop 工具（模型，可能在子代理里）或用户（`/tasks`，主线程）。两者走同一条路径
-/// （docs/specs/rust-cli/tui-display.md §3.1）。
+/// 发起停止的一方：TaskStop 工具（模型，可能在子代理里）或用户（`/tasks`、App 的停止，主线程）。两者走同一条路径
+/// （docs/specs/rust-cli/tui-display.md §3.1）；`by` 是这次停止的停止者，在这里定下，随停止带到子代理的终态（agents.md §5）。
 pub(crate) struct Caller<'a> {
     pub(crate) session: &'a SessionId,
     pub(crate) agent: Option<&'a AgentId>,
     pub(crate) machine: &'a MachineEnv,
     pub(crate) operation: &'a OperationContext,
+    pub(crate) by: StoppedBy,
 }
 
 /// 后台命令所在的会话与机器（R3：TaskStop 按任务所在的机器停，remote-exec.md §20.7.2）。
@@ -96,12 +102,14 @@ struct Found {
 }
 
 impl<'a> Caller<'a> {
+    /// TaskStop 工具的调用：停止者是模型（在跑与停放的一样，通知写 `was stopped by ZCode`，agents.md §5）。
     fn of(context: &'a ToolUseContext) -> Self {
         Self {
             session: &context.session,
             agent: context.agent.as_ref(),
             machine: &context.machine,
             operation: &context.operation,
+            by: StoppedBy::Model,
         }
     }
 }
@@ -270,8 +278,8 @@ impl TaskStopTool {
     ) -> Result<StoppedTask, ToolError> {
         match self.find(id, context).await {
             Ok(Target::Agent(agent, description)) => {
-                if !self.core.live.stop(&agent)
-                    && let Some(wakes) = routing::stop_parked(&self.core, &agent)
+                if !self.core.live.stop(&agent, context.by)
+                    && let Some(wakes) = routing::stop_parked(&self.core, &agent, context.by)
                 {
                     self.stop_commands_of(&agent, context).await;
                     routing::wake(&self.core, wakes).await;
@@ -307,7 +315,7 @@ impl TaskStopTool {
                         }
                         Ok(StoppedTask {
                             id: id.to_owned(),
-                            task_type: "local_bash",
+                            task_type: LOCAL_BASH,
                             command,
                             machine: machine.name().clone(),
                         })
@@ -341,11 +349,22 @@ fn json(stopped: &StoppedTask) -> ToolOutput {
     if let Some(machine) = stopped.machine.remote() {
         output.display = serde_json::json!({ "machine": machine });
     }
+    // 停了的后台命令没有终态通知：结果说明它结束了（K-W1，session-lifecycle.md §10.28）。子代理照常有 `killed` 通知，不说明
+    if stopped.task_type == LOCAL_BASH {
+        output = rust_cli_kernel_api::background::BackgroundChange::Stopped {
+            id: stopped.id.clone(),
+        }
+        .attach(output);
+    }
     output
 }
 
 #[async_trait]
 impl Tool for TaskStopTool {
+    fn classifier_input(&self, input: &Value) -> ClassifierInput {
+        ClassifierInput::first_of(input, &["task_id", "shell_id"])
+    }
+
     fn name(&self) -> &str {
         NAME
     }

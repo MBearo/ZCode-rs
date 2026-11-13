@@ -192,25 +192,20 @@ fn in_plain_mode_the_band_lifts_the_letters_out_of_dim() {
     }
 }
 
+/// 等模型的地方只有点阵：回合在做什么由回合的页脚说（docs/specs/rust-cli/tui-kit.md §4.0「尾巴」）。
 #[test]
-fn the_waiting_row_carries_the_band_on_working() {
+fn the_waiting_row_is_only_the_dots() {
     let theme = Theme::from(BLACK, WHITE);
-    let age = (0..lattice::PERIOD_TICKS)
-        .map(|a| a + 4)
-        .find(|&a| lattice::band_k(2, a) > 0.9)
-        .unwrap();
-    let row = lattice::line(&theme, age, 7_000.0);
+    let row = pen(theme, Some(lattice::GRACE_TICKS + 10)).waiting();
     let text: String = row.iter().map(|sp| &*sp.text).collect();
-    assert_eq!(text, "⋮⋮⋮ Working  7s");
-    let r = row.iter().find(|sp| sp.text == "r").unwrap();
-    assert_ne!(r.style, theme.fg2, "the band is on the word");
+    assert_eq!(text, "⋮⋮⋮");
 }
 
 fn pen(theme: Theme, still: Option<i64>) -> crate::app::widgets::pen::Pen {
     crate::app::widgets::pen::Pen {
         theme,
         frame: 0,
-        still: still.map(|age| crate::app::widgets::pen::Still { age, turn_ms: 0.0 }),
+        still: still.map(|age| crate::app::widgets::pen::Still { age }),
         held: false,
     }
 }

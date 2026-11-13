@@ -3,7 +3,7 @@
 //! 移植自 Puffin 的 shell/settings/data.rs（`Ink`、`Part`、`Applies`、`Sec`、`SECTIONS`、小工具）与
 //! page.rs（`Opt`）；画法在 `view.rs`，状态栏的键与输入框上方的一行在 `hints.rs`，权限规则的措辞在 `rules.rs`。
 use crate::render::width::string_width;
-use crate::render::{Color, Span, Style, attr};
+use crate::render::{Color, Span, Style, StyledLine, attr};
 use crate::theme::theme::Theme;
 
 use super::fit::clip;
@@ -11,6 +11,9 @@ use super::fit::clip;
 pub mod hints;
 pub mod rules;
 pub mod view;
+pub mod words;
+
+pub use words::{SETTINGS_WORDS, SettingsWords};
 
 #[cfg(test)]
 mod tests;
@@ -133,7 +136,7 @@ pub struct Sec {
 }
 
 /// 段的目录（spec §10.9：没有 Plugins；Permissions 在 General 之后，§11.9）。Memory 的说明换成规则文件（rust-cli 的 Memory 是它们）。
-pub const SECTIONS: [Sec; 11] = [
+pub const SECTIONS: [Sec; 14] = [
     Sec {
         id: "general",
         name: "General",
@@ -200,6 +203,26 @@ pub const SECTIONS: [Sec; 11] = [
         group: 1,
         desc: "Commands that run when something happens in a session. They run outside the sandbox.",
     },
+    // 第三组（docs/specs/rust-cli/tui-panels.md §4，2026-11-12）：`/status`、`/context`、`/stats` 打开的三段，只读，内容是排好的行
+    // （[`Row::Lines`]）。
+    Sec {
+        id: "status",
+        name: "Status",
+        group: 2,
+        desc: "This session: what it is, where it runs and what it is connected to.",
+    },
+    Sec {
+        id: "context",
+        name: "Context",
+        group: 2,
+        desc: "What every request sends the model, and how much of the window it takes.",
+    },
+    Sec {
+        id: "stats",
+        name: "Stats",
+        group: 2,
+        desc: "Your activity on this computer, from the local history.",
+    },
 ];
 
 /// id 为 `id` 的段；不认识的是第一段。
@@ -222,7 +245,7 @@ pub struct Text<'a> {
     pub desc: &'a str,
     pub applies: Applies,
     pub unit: &'a str,
-    /// 空时的说法（fg3 斜体）。
+    /// 空时的说法（fg3 斜体）；"" 是 [`SettingsWords::not_set`]。
     pub empty: &'a str,
     pub secret: bool,
     /// 值（或空时的说法）后面隔两格的说明（fg3）；没有时空。
@@ -260,6 +283,8 @@ pub struct Action<'a> {
 pub enum Row<'a> {
     Heading(&'a str),
     Note(&'a str),
+    /// 壳排好的行（按 [`view::pane_width`] 的宽），原样画在窗格里；不能选（只读的段，tui-panels.md §4）。
+    Lines(&'a [StyledLine]),
     Switch {
         label: &'a str,
         on: bool,
@@ -298,7 +323,10 @@ pub enum Row<'a> {
 impl Row<'_> {
     /// 能选的行：标题、说明与信息之外的。
     pub fn selectable(&self) -> bool {
-        !matches!(self, Row::Heading(_) | Row::Note(_) | Row::Info { .. })
+        !matches!(
+            self,
+            Row::Heading(_) | Row::Note(_) | Row::Info { .. } | Row::Lines(_)
+        )
     }
 }
 
@@ -349,19 +377,19 @@ pub enum McpStatus {
     Connecting,
 }
 
-/// 服务器的状态，行上的说法（Scala 的 `mcpStatusParts`）。
-pub fn mcp_status_parts(s: McpStatus) -> Vec<Part> {
+/// 服务器的状态，行上的说法（Scala 的 `mcpStatusParts`）；字按 `w` 的语言（tui-kit.md §4.5「语言」）。
+pub fn mcp_status_parts(s: McpStatus, w: &SettingsWords) -> Vec<Part> {
+    let word = (w.mcp)(s);
     match s {
-        McpStatus::Off => vec![Part::new("off", Ink::Fg3)],
-        McpStatus::NeedsSignIn => vec![Part::new("needs sign-in", Ink::Warn)],
+        McpStatus::Off | McpStatus::Disconnected | McpStatus::Connecting => {
+            vec![Part::new(word, Ink::Fg3)]
+        }
+        McpStatus::NeedsSignIn | McpStatus::Untrusted => vec![Part::new(word, Ink::Warn)],
         McpStatus::Connected { tools } => vec![
-            Part::new("connected", Ink::Ok),
-            Part::new(format!(" · {}", plural(tools, "tool")), Ink::Fg3),
+            Part::new(word, Ink::Ok),
+            Part::new(format!(" · {}", (w.tools)(tools)), Ink::Fg3),
         ],
-        McpStatus::Failed => vec![Part::new("failed", Ink::Err)],
-        McpStatus::Untrusted => vec![Part::new("needs review", Ink::Warn)],
-        McpStatus::Disconnected => vec![Part::new("disconnected", Ink::Fg3)],
-        McpStatus::Connecting => vec![Part::new("connecting", Ink::Fg3)],
+        McpStatus::Failed => vec![Part::new(word, Ink::Err)],
     }
 }
 
@@ -421,7 +449,11 @@ pub fn take_right_cells(text: &str, cols: usize) -> &str {
     &text[start..]
 }
 
-/// `text` 一个词一个词地装进宽 `width` 的行。
+/// `text` 一个词一个词地装进宽 `width` 的行。含宽字符的词（中文没有空格，一句就是一个“词”）按格折行，接在上一个词后面
+/// 的这一行里。
+///
+/// 修改原因（2026-11-12，设置页随界面语言，tui-kit.md §4.5「语言」）：以前只按空格折行，一整句中文被当成一个比行还长
+/// 的词，从前面截掉、只留结尾。
 pub fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut line = String::new();
@@ -433,7 +465,33 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
             format!("…{}", take_right_cells(w, width.saturating_sub(1).max(1)))
         }
     };
+    let wide = |w: &str| {
+        w.chars()
+            .any(|c| string_width(c.encode_utf8(&mut [0; 4])) > 1)
+    };
     for w0 in text.split(' ') {
+        if wide(w0) && string_width(w0) > width.saturating_sub(string_width(&line) + 1) {
+            // 一个字一个字地接：先在这一行的空处，满了换行。
+            if !line.is_empty() {
+                let first = w0
+                    .chars()
+                    .next()
+                    .map_or(0, |c| string_width(c.encode_utf8(&mut [0; 4])));
+                if string_width(&line) + 1 + first <= width {
+                    line.push(' ');
+                } else {
+                    out.push(std::mem::take(&mut line));
+                }
+            }
+            for c in w0.chars() {
+                let cell = c.encode_utf8(&mut [0; 4]).to_owned();
+                if string_width(&line) + string_width(&cell) > width && !line.is_empty() {
+                    out.push(std::mem::take(&mut line));
+                }
+                line.push_str(&cell);
+            }
+            continue;
+        }
         let w = fit(w0);
         if line.is_empty() {
             line = w;

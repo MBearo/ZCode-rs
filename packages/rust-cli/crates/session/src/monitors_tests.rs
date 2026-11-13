@@ -205,6 +205,13 @@ struct ArmTool {
 
 #[async_trait]
 impl Tool for ArmTool {
+    fn classifier_input(
+        &self,
+        _input: &serde_json::Value,
+    ) -> rust_cli_kernel_api::classifier::ClassifierInput {
+        rust_cli_kernel_api::classifier::ClassifierInput::Skip
+    }
+
     fn name(&self) -> &str {
         "Arm"
     }
@@ -578,4 +585,69 @@ async fn a_stream_that_cannot_be_resumed_still_ends_with_the_notice() {
         env.resubscribed.load(std::sync::atomic::Ordering::SeqCst),
         usize::from(rust_cli_kernel_api::monitor_watch::STREAM_RETRIES)
     );
+}
+
+/// 主线程的 monitor 是会话的后台工作（K-W1，session-lifecycle.md §10.28）：`arm_monitor` 开始，合成终态（或被停掉）时结束。
+#[tokio::test]
+async fn a_monitor_is_a_background_work_until_it_settles() {
+    let scope = TaskScope::root("test", |_| {});
+    let env = Arc::new(MonitorEnv::default());
+    let output_events = env.command("op_m", "b1");
+    let model = Arc::new(ScriptedModel::new(vec![
+        arm(60_000),
+        text_response(&["armed"]),
+        text_response(&["ended"]),
+    ]));
+    let session = session_with(&scope, env.clone(), model.clone()).await;
+    let mut events = session.subscribe(Some(0));
+    session.send(submit("c1", "watch")).await;
+    let seen = until_finished(&mut events, 1).await;
+    assert!(
+        seen.iter().any(|event| matches!(
+            event,
+            KernelEvent::BackgroundStarted { work }
+                if work.id == "b1"
+                    && work.kind == rust_cli_kernel_api::manage::BackgroundKind::Monitor
+                    && work.description == "errors <log>"
+                    && work.tool_use == Some(ToolUseId::new("toolu_1"))
+        )),
+        "{seen:?}"
+    );
+    assert_eq!(session.view().await.unwrap().works.len(), 1);
+    env.end(monitor_notice(8));
+    output_events.send(finished(0)).unwrap();
+    let seen = until_finished(&mut events, 1).await;
+    assert!(
+        seen.iter()
+            .any(|event| matches!(event, KernelEvent::BackgroundEnded { work } if work == "b1")),
+        "{seen:?}"
+    );
+    assert!(session.view().await.unwrap().works.is_empty());
+}
+
+#[tokio::test]
+async fn an_expired_monitor_ends_its_work_when_its_stream_ends() {
+    let scope = TaskScope::root("test", |_| {});
+    let env = Arc::new(MonitorEnv::default());
+    let output_events = env.command("op_m", "b1");
+    let model = Arc::new(ScriptedModel::new(vec![
+        arm(1_000),
+        text_response(&["armed"]),
+        text_response(&["expired"]),
+        text_response(&["stopped"]),
+    ]));
+    let session = session_with(&scope, env.clone(), model.clone()).await;
+    let mut events = session.subscribe(Some(0));
+    session.send(submit("c1", "watch")).await;
+    turns(&mut events, 1).await;
+    // 到期说明并停掉（执行环境不再认识它）；流结束时没有终态通知
+    turns(&mut events, 1).await;
+    assert_eq!(session.view().await.unwrap().works.len(), 1);
+    output_events.send(finished(137)).unwrap();
+    crate::test_support::until(
+        &mut events,
+        |event| matches!(event, KernelEvent::BackgroundEnded { work } if work == "b1"),
+    )
+    .await;
+    assert!(session.view().await.unwrap().works.is_empty());
 }

@@ -265,3 +265,66 @@ async fn folders_and_files_are_told_apart() {
     assert!(!is_dir(&dir.path().join("missing")).await);
     assert!(!is_file(&dir.path().join("missing")).await);
 }
+
+#[tokio::test]
+async fn file_facts_report_the_kind_and_the_permission_bits() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("secret");
+    atomic_write(
+        &file,
+        b"x",
+        options(FileMode::Private, TempName::Hidden, ParentDir::Existing),
+    )
+    .await
+    .unwrap();
+    let facts = file_facts(&file).await.unwrap().unwrap();
+    assert!(facts.is_file);
+    #[cfg(unix)]
+    assert_eq!(facts.mode, Some(rust_cli_base::proto::mode::PRIVATE_FILE));
+    #[cfg(not(unix))]
+    assert_eq!(facts.mode, None);
+    assert!(!file_facts(dir.path()).await.unwrap().unwrap().is_file);
+    assert_eq!(file_facts(&dir.path().join("missing")).await.unwrap(), None);
+}
+
+/// 会话数据的清单（node-store.md §5.3）：递归列文件，链接算 0 字节、不跟随；删整棵树时链接指向的东西留着；不存在的路径是空的、删它成功。
+#[cfg(unix)]
+#[tokio::test]
+async fn a_tree_is_listed_and_removed_without_following_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = dir.path().join("outside");
+    tokio::fs::create_dir_all(&outside).await.unwrap();
+    tokio::fs::write(outside.join("keep.txt"), "keep")
+        .await
+        .unwrap();
+    let tree = dir.path().join("tree");
+    tokio::fs::create_dir_all(tree.join("sub")).await.unwrap();
+    tokio::fs::write(tree.join("a.txt"), "abc").await.unwrap();
+    tokio::fs::write(tree.join("sub/b.txt"), "b").await.unwrap();
+    std::os::unix::fs::symlink(&outside, tree.join("link")).unwrap();
+
+    let files = tree_files(&tree).await.unwrap();
+    let listed: Vec<(String, u64)> = files
+        .iter()
+        .map(|file| {
+            let path = file.path.strip_prefix(&tree).unwrap();
+            (path.to_string_lossy().into_owned(), file.bytes)
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("a.txt".to_owned(), 3),
+            ("link".to_owned(), 0),
+            ("sub/b.txt".to_owned(), 1)
+        ]
+    );
+    assert!(is_symlink(&tree.join("link")).await.unwrap());
+    assert!(!is_symlink(&tree).await.unwrap());
+
+    remove_tree(&tree).await.unwrap();
+    assert!(!tree.exists());
+    assert!(outside.join("keep.txt").exists());
+    assert!(tree_files(&tree).await.unwrap().is_empty());
+    remove_tree(&tree).await.unwrap();
+}

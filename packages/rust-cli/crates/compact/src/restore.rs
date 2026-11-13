@@ -15,6 +15,7 @@ use rust_cli_kernel_api::machine::MachineEnv;
 use rust_cli_kernel_api::message::{AttachmentMessage, ContentBlock, Message, ToolResultContent};
 use rust_cli_kernel_api::orchestration::{CompactRequest, ToolRegistry};
 use rust_cli_kernel_api::permission::PermissionMode;
+use rust_cli_kernel_api::run_tools::RunTools;
 use rust_cli_kernel_api::store::ArtifactStore;
 use rust_cli_kernel_api::tool::ToolUseContext;
 use rust_cli_prompts::compact as texts;
@@ -39,7 +40,8 @@ pub(crate) const SOURCE: &str = "file";
 
 /// 重读用到的端口。
 pub(crate) struct Restore<'a> {
-    pub tools: &'a dyn ToolRegistry,
+    /// 压缩器的注册表（主线程的）：找 Read，也是重读调用的上下文里的工具（不是模型的运行，没有禁用名单）。
+    pub tools: &'a Arc<dyn ToolRegistry>,
     pub machine: MachineEnv,
     pub controller: ControllerServices,
     pub artifacts: Arc<dyn ArtifactStore>,
@@ -110,14 +112,20 @@ impl Restore<'_> {
             run: run.clone(),
             tool_use: ToolUseId::new(operation.as_str()),
             agent: request.agent.clone(),
+            root: request.root.clone(),
             workspace: request.workspace.clone(),
             mode: request.mode.unwrap_or(PermissionMode::Default),
+            additional_directories: request.additional_directories.clone(),
+            // 重读直接调 Read，不经判决链（会话层只给判决链用）。
+            session_rules: Vec::new(),
+            tools: Arc::new(RunTools::new(self.tools.clone(), &[])),
             cancel: cancel.clone(),
             machine: self.machine.clone(),
             controller: self.controller.clone(),
             artifacts: self.artifacts.clone(),
             interactions: Arc::new(CollectSink::default()),
             session_ops: Arc::new(CollectSink::default()),
+            // owner epoch 来自压缩请求（会话的租约 epoch；没有时是本机）。
             operation: self.operations.with_id(
                 request.workspace.environment.clone(),
                 operation,
@@ -126,6 +134,8 @@ impl Restore<'_> {
                     run,
                 },
             ),
+            // 不经主循环、不经判决链：没有对话摘录
+            transcript: None,
         };
         let output = tool
             .call(json!({ "file_path": path }), context, progress)

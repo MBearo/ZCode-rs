@@ -4,14 +4,14 @@ use rust_cli_kernel_api::env::{EnvPath, WorkspaceRef};
 use rust_cli_kernel_api::ids::{EnvironmentId, SessionId, TraceId};
 use rust_cli_kernel_api::message::ContentBlock;
 use rust_cli_kernel_api::permission::PermissionMode;
-use rust_cli_kernel_api::session_api::SessionView;
+use rust_cli_kernel_api::session_api::{Running, SessionView};
 use rust_cli_kernel_api::store::{SessionKind, SessionMeta};
 
 use super::*;
 
 fn snapshot(messages: Vec<Message>, running: bool) -> SessionView {
     SessionView {
-        running,
+        running: running.then_some(Running::Subagent),
         ..SessionView::new(
             SessionMeta {
                 id: SessionId::new("sess_subagent_agent_1"),
@@ -110,6 +110,7 @@ fn appending_takes_the_new_context_and_speed() {
         used_tokens: 4_500,
         max_tokens: 9_000,
         compact_at: None,
+        window: None,
     });
     next.context_notice = ContextNotice::UntilAutoCompact { percent: 12 };
     let speed = OutputSpeed {
@@ -128,4 +129,34 @@ fn appending_takes_the_new_context_and_speed() {
     let rebuilt = Transcript::from_view(next, 2);
     assert_eq!(view.context_usage(), rebuilt.context_usage());
     assert_eq!(view.output_speed(), rebuilt.output_speed());
+}
+
+/// 附加工作目录只从快照与 `DirectoryAdded` 取（session-dirs.md §5.4）；变了的快照不能只追加（新会话要带上它们）。
+#[test]
+fn additional_directories_come_from_the_snapshot_and_the_event() {
+    let mut first = snapshot(history(), false);
+    first.additional_directories = vec![EnvPath::new("/Users/dev/other")];
+    let mut view = Transcript::from_view(first.clone(), 0);
+    assert_eq!(
+        view.additional_directories(),
+        [EnvPath::new("/Users/dev/other")]
+    );
+    view.apply(
+        rust_cli_kernel_api::session_api::SequencedEvent {
+            seq: first.last_seq + 1,
+            revision: 0,
+            event: KernelEvent::DirectoryAdded {
+                directory: EnvPath::new("/Users/dev/extra"),
+            },
+        },
+        0,
+    );
+    assert_eq!(
+        view.additional_directories(),
+        ["/Users/dev/other", "/Users/dev/extra"].map(EnvPath::new)
+    );
+    // 目录变了的快照：不是「只多了消息」，调用方整体替换。
+    let folded = first.messages.len();
+    let mut fresh = Transcript::from_view(first, 0);
+    assert!(!fresh.append_view(&snapshot(history(), false), folded, 0));
 }

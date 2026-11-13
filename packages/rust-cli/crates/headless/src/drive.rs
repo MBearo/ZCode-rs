@@ -6,10 +6,8 @@ use std::sync::Arc;
 use anyhow::{Result, bail};
 use futures_util::StreamExt;
 use rust_cli_kernel_api::catalog::CatalogQuery;
-use rust_cli_kernel_api::ids::CommandId;
-use rust_cli_kernel_api::message::{
-    ContentBlock, Message, StopReason, Usage, UserMessage, UserOrigin,
-};
+use rust_cli_kernel_api::clock::Ids;
+use rust_cli_kernel_api::message::{ContentBlock, Message, StopReason, Usage, UserMessage};
 use rust_cli_kernel_api::orchestration::{Answer, PermissionAnswer};
 use rust_cli_kernel_api::panels::SubagentStatus;
 use rust_cli_kernel_api::permission::ExecutionState;
@@ -17,6 +15,7 @@ use rust_cli_kernel_api::session_api::{
     Ack, Command, CommandEnvelope, Delivery, Kernel, KernelEvent, SessionHandle, TurnOutcome,
 };
 use rust_cli_kernel_api::session_follow::follow;
+use rust_cli_kernel_api::user_input::is_interrupt;
 use tokio::io::AsyncWrite;
 use tokio_util::sync::CancellationToken;
 
@@ -50,6 +49,8 @@ struct Turn {
     result_text: String,
     /// `max_turns_reached` 的 `turnCount` 与 `maxTurns`。
     max_turns: Option<(u64, u64)>,
+    /// 中断标记是工具使用中的那一句：中止在工具执行之后（result 的 `terminal_reason` 是 `aborted_tools`）。
+    interrupted_after_tools: bool,
 }
 
 impl Turn {
@@ -64,9 +65,13 @@ impl Turn {
             stop_reason: None,
             result_text: String::new(),
             max_turns: None,
+            interrupted_after_tools: false,
         }
     }
 }
+
+/// 不是内置命令的本地结果在 result 的 `local_command` 里的名字（headless.md §3.6）。
+const CUSTOM_COMMAND: &str = "custom";
 
 /// 本地命令的输出（`<local-command-stdout>…</local-command-stdout>`）。
 fn local_output(user: &UserMessage) -> Option<&str> {
@@ -85,6 +90,8 @@ pub(crate) struct Driver<'p, 'w, W> {
     pub(crate) stop: CancellationToken,
     /// 退出信号是用户中断（SIGINT）时先于 `stop` 取消（修复线 F38，[`crate::PrintOptions::cancel`]）。
     pub(crate) cancel: CancellationToken,
+    /// 会话命令的 id（[`crate::PrintOptions::ids`]）。
+    pub(crate) ids: Arc<dyn Ids>,
     /// 输入已经关了（单次 `-p`；stream-json 输入读到结束之前为假）：这时还有在跑的后台子代理，回合的 result 推迟写。
     pub(crate) input_closed: bool,
 }
@@ -136,25 +143,25 @@ impl<W: AsyncWrite + Unpin> Driver<'_, '_, W> {
         }
         let session = self.session.clone();
         let session_id = session.id().clone();
-        // 续写时会话里已有消息与事件：用消息数区分每次提问的命令 ID，只订阅这之后的事件
-        //（缺陷修复：原来从 0 重放，会话已打开时会读到上一次提问的 TurnFinished，提前收尾）。
+        // 续写时会话里已有消息与事件：只订阅这之后的事件（缺陷修复：原来从 0 重放，会话已打开时会读到上一次提问的
+        // TurnFinished，提前收尾）。
         let view = session.view().await?;
-        let asked = view.messages.len();
         let mut model = view.selection.model.clone();
         // 缺陷修复（D2）：原来流结束（读端慢、订阅方落后）就当会话关了、报错退出；现在经 `follow` 按最后的 seq 重新订阅，
         // 与 TUI、App 协议相同（session-lifecycle.md §2.1）。
         let mut events = follow(session.clone(), view.last_seq);
         let ack = session
             .send(CommandEnvelope {
-                id: CommandId::new(format!("{session_id}:print:{asked}")),
+                id: self.ids.command(),
                 command: Command::Submit {
                     text: prompt,
-                    attachments: Vec::new(),
+                    extras: Default::default(),
                     delivery: Delivery::Queue,
+                    target: None,
                 },
             })
             .await;
-        if let Ack::Rejected { reason } = ack {
+        if let Ack::Rejected { reason, .. } | Ack::OutcomeUnknown { reason } = ack {
             bail!("the prompt was rejected: {reason}");
         }
         let mut turn: Option<Turn> = None;
@@ -171,14 +178,14 @@ impl<W: AsyncWrite + Unpin> Driver<'_, '_, W> {
                 // 这里以 `Shutdown` 中止（只为回收工具），之后这个回合不再记录、也不写 result。
                 () = self.stop.cancelled(), if !stopping => {
                     stopping = true;
-                    let id = CommandId::new(format!("{session_id}:print-stop:{asked}"));
+                    let id = self.ids.command();
                     let command = if self.cancel.is_cancelled() {
-                        Command::Interrupt
+                        Command::Interrupt { target: None }
                     } else {
                         Command::Shutdown
                     };
                     let _ = session.send(CommandEnvelope { id, command }).await;
-                    if !session.view().await?.running {
+                    if session.view().await?.running.is_none() {
                         return Ok(Asked::Stopped);
                     }
                     continue;
@@ -191,6 +198,17 @@ impl<W: AsyncWrite + Unpin> Driver<'_, '_, W> {
                     turn = Some(Turn::new(self.printer.now_ms()));
                 }
                 KernelEvent::ModelChanged { selection } => model = selection.model,
+                // tool_use 块一开始就写 `content_block_start`（工作线 F147，headless.md §3.7）。
+                KernelEvent::StreamBlockStart { index, block, .. }
+                    if self.printer.format().partial =>
+                {
+                    for item in partial.start(&model, index, &block) {
+                        let uuid = self.printer.uuid();
+                        self.printer
+                            .emit(wrap(item, session_id.as_str(), &uuid))
+                            .await?;
+                    }
+                }
                 KernelEvent::StreamDelta { index, delta, .. } => {
                     if let Some(turn) = turn.as_mut() {
                         turn.first_output_ms.get_or_insert(self.printer.now_ms());
@@ -222,12 +240,21 @@ impl<W: AsyncWrite + Unpin> Driver<'_, '_, W> {
                     };
                     let ack = session
                         .send(CommandEnvelope {
-                            id: CommandId::new(format!("{session_id}:unavailable:{}", event.seq)),
+                            id: self.ids.command(),
                             command,
                         })
                         .await;
-                    if let Ack::Rejected { reason } = ack {
-                        bail!("the interaction could not be answered: {reason}");
+                    // 修 bug（工作线 HOOKS-2，hooks.md §6.2）：PermissionRequest hook 与询问竞速（Q18），hook 先替答时这条自动回答
+                    // 晚到，owner 回 `NotFound`（已回答）。以前当成错误，`-p` 直接退出；询问已经没有了，照常往下读。
+                    match ack {
+                        Ack::Rejected {
+                            refusal: rust_cli_kernel_api::admission::Refusal::NotFound,
+                            ..
+                        } => {}
+                        Ack::Rejected { reason, .. } | Ack::OutcomeUnknown { reason } => {
+                            bail!("the interaction could not be answered: {reason}");
+                        }
+                        Ack::Accepted { .. } | Ack::Duplicate { .. } => {}
                     }
                 }
                 // SIGTERM / SIGHUP 之后（F38 的 `Shutdown`）：直接退出，不写这个回合的 result。
@@ -249,7 +276,10 @@ impl<W: AsyncWrite + Unpin> Driver<'_, '_, W> {
                     // `-p` 等后台命令结束、通知处理完才收尾（docs/specs/rust-cli/query.md §5）。
                     // 三项都由会话 actor 在同一处给出；通知会开新回合，到时再看一次。
                     let view = session.view().await?;
-                    if view.running || !view.queue.is_empty() || !view.background.is_empty() {
+                    if view.running.is_some()
+                        || !view.queue.is_empty()
+                        || !view.background.is_empty()
+                    {
                         continue;
                     }
                     return Ok(Asked::Done);
@@ -319,9 +349,10 @@ impl<W: AsyncWrite + Unpin> Driver<'_, '_, W> {
                     turn.input_seen = true;
                     return Ok(());
                 }
-                // 模型回复之前提交的 meta 消息是输入的展开（skill 正文、`/goal` 的说明等），不回显；本地命令的
-                // 输出（`<local-command-stdout>`）写成一条合成的 assistant。人类来源的（中断标记）照写。
-                if !turn.answered && !matches!(user.origin, UserOrigin::Human) {
+                // 模型回复之前提交的消息是输入的展开（skill 正文、`/goal` 的说明等），不回显；本地命令的
+                // 输出（`<local-command-stdout>`）写成一条合成的 assistant。只有中断标记照写。
+                // 修复：以前人类来源的都照写，`user-invocable: false` 的 skill 跟在 caveat 后面的命令输入也回显了。
+                if !turn.answered && !is_interrupt(&user) {
                     if let Some(text) = local_output(&user) {
                         let event =
                             events::synthetic_assistant(text, &session_id, self.printer.stamp());
@@ -331,6 +362,12 @@ impl<W: AsyncWrite + Unpin> Driver<'_, '_, W> {
                 }
                 turn.user_events += 1;
                 turn.result_text.clear();
+                // 修 bug（工作线 HOOKS-2，hooks.md §6.2）：以前被中断的回合一律按读流时被中断写 result；PermissionRequest hook 的
+                // `interrupt` 在工具执行之后中止，result 应是 `aborted_tools`。主循环写哪一句中断标记就是哪一种。
+                turn.interrupted_after_tools = matches!(
+                    user.content.as_slice(),
+                    [ContentBlock::Text { text }] if text == rust_cli_kernel_api::user_input::INTERRUPT_TEXTS[1]
+                );
                 let event = events::user_event(&user, &session_id, self.printer.stamp());
                 self.printer.emit(event).await?;
             }
@@ -359,6 +396,22 @@ impl<W: AsyncWrite + Unpin> Driver<'_, '_, W> {
         outcome: &TurnOutcome,
         stopping: bool,
     ) -> Result<Option<String>> {
+        // 没调模型就结束的回合（用户调用 `user-invocable: false` 的 skill，只提交本地消息）照本地命令写 result。
+        if matches!(outcome, TurnOutcome::Success) && !turn.answered {
+            let session_id = self.session.id().as_str().to_owned();
+            let value = events::local_result(events::LocalResult {
+                session_id: &session_id,
+                duration_api_ms: 0,
+                model_usage: &self.printer.model_usage,
+                result: "",
+                command: CUSTOM_COMMAND,
+                duration_ms: self.printer.now_ms().saturating_sub(turn.started_ms),
+                uuid: self.printer.uuid(),
+                result_index: self.printer.result_index(),
+            });
+            self.printer.result(value, "\n".to_owned(), false).await?;
+            return Ok(None);
+        }
         let (kind, failure) = match outcome {
             // 工具的 hook 要求停止、Stop hook 阻止继续也是 `success`，只是 `terminal_reason` 不同（query.md §3，工作线
             // F131、F134）。
@@ -374,34 +427,40 @@ impl<W: AsyncWrite + Unpin> Driver<'_, '_, W> {
                         TurnOutcome::StopHookPrevented => Finish::StopHookPrevented,
                         TurnOutcome::Success
                         | TurnOutcome::Interrupted
+                        | TurnOutcome::PromptBlocked { .. }
                         | TurnOutcome::Failed { .. } => Finish::Completed,
                     },
                 },
                 None,
             ),
             TurnOutcome::Interrupted => (
-                ResultKind::Interrupted,
+                ResultKind::Interrupted {
+                    after_tools: turn.interrupted_after_tools,
+                },
                 (!stopping).then(|| "the turn was interrupted".to_owned()),
             ),
-            TurnOutcome::Failed { message } => match turn.max_turns {
-                Some((_, max)) => (ResultKind::MaxTurns { max }, Some(message.clone())),
-                // 阻塞线的错误文字只由发请求前的拦截产生（服务端的上下文超限带着服务端的原文）。
-                None if is_blocking_limit(message) => (
-                    ResultKind::Blocked {
-                        result: message.clone(),
-                    },
-                    Some(message.clone()),
-                ),
-                None => (
-                    ResultKind::Success {
-                        is_error: true,
-                        result: message.clone(),
-                        ttft_ms: None,
-                        finish: Finish::Completed,
-                    },
-                    Some(message.clone()),
-                ),
-            },
+            // UserPromptSubmit 拦下了开回合的输入：照回合失败写 result（headless.md §3.6）。
+            TurnOutcome::Failed { message, .. } | TurnOutcome::PromptBlocked { message } => {
+                match turn.max_turns {
+                    Some((_, max)) => (ResultKind::MaxTurns { max }, Some(message.clone())),
+                    // 阻塞线的错误文字只由发请求前的拦截产生（服务端的上下文超限带着服务端的原文）。
+                    None if is_blocking_limit(message) => (
+                        ResultKind::Blocked {
+                            result: message.clone(),
+                        },
+                        Some(message.clone()),
+                    ),
+                    None => (
+                        ResultKind::Success {
+                            is_error: true,
+                            result: message.clone(),
+                            ttft_ms: None,
+                            finish: Finish::Completed,
+                        },
+                        Some(message.clone()),
+                    ),
+                }
+            }
         };
         let num_turns = match (&kind, turn.max_turns) {
             (ResultKind::MaxTurns { .. }, Some((count, _))) => count,
@@ -417,7 +476,7 @@ impl<W: AsyncWrite + Unpin> Driver<'_, '_, W> {
                 format!("{result}\n")
             }
             ResultKind::MaxTurns { max } => format!("Error: Reached max turns ({max})"),
-            ResultKind::Interrupted => "Execution error".to_owned(),
+            ResultKind::Interrupted { .. } => "Execution error".to_owned(),
         };
         let duration_api_ms = self
             .kernel

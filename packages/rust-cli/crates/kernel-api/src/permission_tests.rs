@@ -110,7 +110,10 @@ fn plan_switch_messages_round_trip() {
     use crate::session_api::{Command, KernelEvent};
     use crate::store::Fact;
     round_trip(&Command::SetPlan { enabled: true });
-    round_trip(&KernelEvent::PlanChanged { enabled: false });
+    round_trip(&KernelEvent::PlanChanged {
+        enabled: false,
+        by: None,
+    });
     round_trip(&Fact::ExecutionChanged {
         state: ExecutionState::from_parts(PermissionMode::Guarded, true),
     });

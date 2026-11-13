@@ -27,6 +27,13 @@ struct SwitchMode;
 
 #[async_trait]
 impl Tool for SwitchMode {
+    fn classifier_input(
+        &self,
+        _input: &serde_json::Value,
+    ) -> rust_cli_kernel_api::classifier::ClassifierInput {
+        rust_cli_kernel_api::classifier::ClassifierInput::Skip
+    }
+
     fn name(&self) -> &str {
         "SwitchMode"
     }
@@ -48,7 +55,7 @@ impl Tool for SwitchMode {
         let enabled = input["to"].as_str() == Some("plan");
         context
             .session_ops
-            .set_plan(enabled)
+            .set_plan(enabled, &context.tool_use)
             .await
             .map_err(|error| ToolError::Failed {
                 message: error.to_string(),

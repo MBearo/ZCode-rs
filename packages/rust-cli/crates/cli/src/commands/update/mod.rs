@@ -109,7 +109,7 @@ impl Updates {
         let info = newer.map(|cached| UpdateInfo {
             current: inputs.version.to_owned(),
             latest: cached.latest_version,
-            command: install.command_line(),
+            command: install.command_line(None),
             notes_url: install.notes_url(),
         });
         Self {
@@ -217,22 +217,44 @@ pub(crate) fn parse(args: &[String]) -> Option<Result<Command, String>> {
     Some(Ok(Command::Run))
 }
 
-/// 执行 `zcode update`：`env` 是入口的进程环境快照。不查版本：Unix 的命令不带版本，交接文件写 `latest`（§8.1）。
+/// `zcode update` 查最新版本要的：出网与注册表的根（产品里是 [`registry::REGISTRY`]，测试换成本地假注册表）。
+pub(crate) struct Lookup<'a> {
+    pub(crate) egress: &'a Egress,
+    pub(crate) registry: &'a str,
+}
+
+/// 执行 `zcode update`（update.md §9）：`env` 是入口的进程环境快照，`current` 是在跑的版本。先查最新版本（同启动时的检查，
+/// [`registry::latest`]），不比在跑的新时说已是最新、不装；否则装这个版本并打印前后两个版本。
 pub(crate) async fn command(
     command: Command,
     env: &rust_cli_base::secret::EnvSnapshot,
+    current: &str,
+    lookup: Lookup<'_>,
     out: &mut dyn std::io::Write,
 ) -> Result<u8> {
-    match command {
-        Command::Help => {
-            let _ = out.write_all(HELP.as_bytes());
-            Ok(0)
-        }
-        Command::Run => match Install::detect(env) {
-            Some(install) => action::run(&install, handoff::LATEST, env, out).await,
-            None => Err(Fatal(UNDETECTED.to_owned()).into()),
-        },
+    if command == Command::Help {
+        let _ = out.write_all(HELP.as_bytes());
+        return Ok(0);
     }
+    let Some(install) = Install::detect(env) else {
+        return Err(Fatal(UNDETECTED.to_owned()).into());
+    };
+    let latest = registry::latest(lookup.egress, lookup.registry, &install)
+        .await
+        .map_err(|error| {
+            Fatal(format!(
+                "Error: Could not check the latest version: {error:#}"
+            ))
+        })?;
+    if versions::is_newer(&latest, current) == Some(false) {
+        let _ = writeln!(out, "ZCode is up to date ({current}).");
+        return Ok(0);
+    }
+    let target = action::Target {
+        from: current,
+        to: &latest,
+    };
+    action::run(&install, target, env, out).await
 }
 
 /// 启动时要弹选择屏时弹（update.md §6）：`ask` 画选择屏，收到退出信号（`stop`）时放弃它、进程以 0 退出（同工作区
@@ -248,15 +270,21 @@ pub(crate) async fn offer(
     else {
         return Ok(None);
     };
-    let latest = info.latest.clone();
+    let (current, latest) = (info.current.clone(), info.latest.clone());
     let choice = tokio::select! {
         choice = ask(info) => choice?,
         () = stop.cancelled() => return Ok(Some(0)),
     };
     match (updates.choose(choice).await, updates.install()) {
-        (Next::Update, Some(install)) => Ok(Some(
-            action::run(install, &latest, env, &mut std::io::stdout()).await?,
-        )),
+        (Next::Update, Some(install)) => {
+            let target = action::Target {
+                from: &current,
+                to: &latest,
+            };
+            Ok(Some(
+                action::run(install, target, env, &mut std::io::stdout()).await?,
+            ))
+        }
         _ => Ok(None),
     }
 }

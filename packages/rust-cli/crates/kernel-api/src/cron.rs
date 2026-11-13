@@ -70,6 +70,12 @@ pub trait CronSignals: Send + Sync {
     /// 会话从存储打开（resume、fork）：从活动历史复原 CronCreate 建的会话任务（tools-more.md
     /// §18.2，L22）。默认什么都不做。
     async fn resume(&self, _session: &SessionId, _history: &[Message]) {}
+
+    /// 这个会话还有以后会到期、到期会开回合的任务（会话任务、loop 唤醒、错过的提示、属于它的持久任务；tools-more.md §16.8）。只读：
+    /// 会话 actor 判空闲时问（session-lifecycle.md §3.3.2，有任务的会话不被热会话回收关掉）。默认没有。
+    fn scheduled(&self, _session: &SessionId) -> bool {
+        false
+    }
 }
 
 /// 没有定时任务能力（或 `-p`，任务不触发）：没有唤醒，也没有到期任务。

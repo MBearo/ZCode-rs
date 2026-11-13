@@ -2,7 +2,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rust_cli_kernel_api::env::{EnvPath, WorkspaceRef};
-use rust_cli_kernel_api::ids::{CommandId, EnvironmentId, MessageId, OwnerEpoch, TraceId};
+use rust_cli_kernel_api::ids::{CommandId, EnvironmentId, MessageId, TraceId};
 use rust_cli_kernel_api::message::{
     AssistantMessage, ContentBlock, Message, StopReason, SystemMessage, Usage, UserMessage,
     UserOrigin,
@@ -12,6 +12,8 @@ use rust_cli_kernel_api::permission::PermissionMode;
 use rust_cli_kernel_api::store::Fact;
 use rust_cli_paths::StorageSettings;
 use serde_json::Value;
+
+use rust_cli_kernel_api::store::SessionKind;
 
 use super::*;
 
@@ -131,7 +133,6 @@ pub(crate) fn meta(id: &str, root: &str, title: &str) -> SessionMeta {
 
 pub(crate) fn batch(command: Option<&str>, facts: Vec<Fact>) -> FactBatch {
     FactBatch {
-        owner_epoch: OwnerEpoch::LOCAL,
         command: command.map(CommandId::new),
         facts,
         turn: None,
@@ -176,7 +177,10 @@ fn sid(id: &str) -> SessionId {
 }
 
 pub(crate) async fn started(t: &TestStore, id: &str) {
-    t.store.create(meta(id, "/w", "")).await.unwrap();
+    t.store
+        .create(meta(id, "/w", ""), crate::tests::batch(None, vec![]))
+        .await
+        .unwrap();
     let facts = vec![
         Fact::ModelSelected {
             selection: selection(),
@@ -254,8 +258,6 @@ async fn a_failing_fact_rolls_back_the_whole_batch() {
     );
     assert!(t.rows("select * from message").is_empty());
     assert!(t.rows("select * from part").is_empty());
-    let intents = "select id from session_entry where type = 'rust-cli/operation_intent'";
-    assert!(t.rows(intents).is_empty());
     let title = t.rows("select title, title_source from session");
     assert_eq!(title, vec![vec![Value::from(""), Value::from("default")]]);
     let next = t
@@ -284,7 +286,7 @@ async fn a_repeated_message_id_is_refused() {
 }
 
 #[tokio::test]
-async fn missing_sessions_and_stale_owners_are_refused() {
+async fn missing_sessions_are_refused() {
     let t = TestStore::new();
     let missing = t.store.commit(&sid("sess_x"), batch(None, vec![])).await;
     assert!(matches!(missing, Err(StoreError::NotFound { .. })));
@@ -293,10 +295,6 @@ async fn missing_sessions_and_stale_owners_are_refused() {
         Err(StoreError::NotFound { .. })
     ));
     started(&t, "sess_1").await;
-    let mut stale = batch(None, vec![]);
-    stale.owner_epoch = OwnerEpoch(2);
-    let stale = t.store.commit(&sid("sess_1"), stale).await;
-    assert!(matches!(stale, Err(StoreError::StaleOwner { .. })));
     let assistant_first = assistant("msg_rv_a1", vec![text("x")], None);
     let orphan = t
         .store
@@ -311,7 +309,9 @@ async fn missing_sessions_and_stale_owners_are_refused() {
         ..meta("sess_2", "/w", "")
     };
     assert!(matches!(
-        t.store.create(remote).await,
+        t.store
+            .create(remote, crate::tests::batch(None, vec![]))
+            .await,
         Err(StoreError::Unsupported { .. })
     ));
 }
@@ -321,18 +321,33 @@ async fn missing_sessions_and_stale_owners_are_refused() {
 #[tokio::test]
 async fn sessions_and_forks_are_listed_per_directory() {
     let t = TestStore::new();
-    t.store.create(meta("sess_a", "/w", "A")).await.unwrap();
+    t.store
+        .create(meta("sess_a", "/w", "A"), crate::tests::batch(None, vec![]))
+        .await
+        .unwrap();
     t.source.at(3000);
     let mut b = meta("sess_b", "/w", "B");
     b.created_at_ms = 3000;
-    t.store.create(b).await.unwrap();
+    t.store
+        .create(b, crate::tests::batch(None, vec![]))
+        .await
+        .unwrap();
     let child = SessionMeta {
         kind: SessionKind::Subagent,
         parent: Some(sid("sess_a")),
         ..meta("sess_c", "/w", "C")
     };
-    t.store.create(child).await.unwrap();
-    t.store.create(meta("sess_d", "/other", "D")).await.unwrap();
+    t.store
+        .create(child, crate::tests::batch(None, vec![]))
+        .await
+        .unwrap();
+    t.store
+        .create(
+            meta("sess_d", "/other", "D"),
+            crate::tests::batch(None, vec![]),
+        )
+        .await
+        .unwrap();
     t.source.at(4000);
     let fork = |id| SessionMeta {
         kind: SessionKind::Fork,
@@ -340,15 +355,21 @@ async fn sessions_and_forks_are_listed_per_directory() {
         created_at_ms: 4000,
         ..meta(id, "/w", "Fork of A")
     };
-    t.store.create(fork("sess_f")).await.unwrap();
+    t.store
+        .create(fork("sess_f"), crate::tests::batch(None, vec![]))
+        .await
+        .unwrap();
     // fork 的标题来源同 Node `buildForkedSessionInput`：generated。
     let titled = t.rows("select title, title_source from session where id = 'sess_f'");
     assert_eq!(
         titled,
         vec![vec![Value::from("Fork of A"), Value::from("generated")]]
     );
-    // App 的 selection side chat 冷读取也是 `SessionKind::Fork`，但不进列表。
-    t.store.create(fork("sess_g")).await.unwrap();
+    // App 的 selection side chat 冷读取是 `SessionKind::SideChat`（session-lifecycle.md §10.58），不进列表。
+    t.store
+        .create(fork("sess_g"), crate::tests::batch(None, vec![]))
+        .await
+        .unwrap();
     t.connection()
         .execute(
             "update session set task_type = 'selection_side_chat' where id = 'sess_g'",
@@ -390,9 +411,12 @@ async fn the_session_row_carries_the_version_given_by_the_entry() {
     let t = TestStore::new();
     let paths = t.store.paths().clone();
     let given = NodeStore::new(paths.clone(), fixed_ids(&t.source)).with_version("0.1.42");
-    given.create(meta("sess_v1", "/w", "")).await.unwrap();
+    given
+        .create(meta("sess_v1", "/w", ""), crate::tests::batch(None, vec![]))
+        .await
+        .unwrap();
     NodeStore::new(paths, fixed_ids(&t.source))
-        .create(meta("sess_v2", "/w", ""))
+        .create(meta("sess_v2", "/w", ""), crate::tests::batch(None, vec![]))
         .await
         .unwrap();
     assert_eq!(
@@ -402,4 +426,15 @@ async fn the_session_row_carries_the_version_given_by_the_entry() {
             vec![Value::from("sess_v2"), Value::from("")],
         ]
     );
+}
+
+#[tokio::test]
+async fn common_session_store_contract() {
+    let test = TestStore::new();
+    rust_cli_kernel_api::testing::store_contract::verify(
+        &test.store,
+        meta("sess_contract", "/workspace", ""),
+    )
+    .await
+    .unwrap();
 }

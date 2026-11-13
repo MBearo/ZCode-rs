@@ -13,7 +13,7 @@
 //!   协议适配器决定（例如 Anthropic 的 `overloaded_error`）。
 //! - [`timeout`]：每种请求的单次超时（只等响应头），按服务各有来源，只定义在这里（F58）。
 //! - [`websocket`]：WebSocket 客户端（Monitor 的 ws 来源，docs/specs/rust-cli/tools-more.md §19.7，F83），经
-//!   [`Egress::websocket`] 用同一个 HTTP 客户端升级。
+//!   [`Egress::websocket`] 用同一个 HTTP 客户端升级，帧由 `tokio-tungstenite` 读写（README §3.2.1）。
 //!
 //! 审计日志只记方法、脱敏后的 URL、状态码与耗时；header 值不进日志，错误文本按值脱敏
 //! （`rust_cli_base::redact`）。
@@ -22,14 +22,15 @@ mod egress;
 mod error;
 pub mod header;
 mod http;
+pub mod loopback;
 mod no_proxy;
 pub mod retry;
 mod roots;
-mod sha1;
 pub mod sse;
 pub mod timeout;
 pub mod uds;
 pub mod websocket;
+pub mod ws_server;
 
 pub use bytes::Bytes;
 pub use egress::{Egress, NetworkPolicy};

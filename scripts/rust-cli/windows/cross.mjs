@@ -66,3 +66,25 @@ export function clippyArgs({ windows, features }) {
     "warnings",
   ];
 }
+
+/** 入口 crate 的包名（packages/rust-cli/crates/cli/Cargo.toml）。 */
+const ENTRY_PACKAGE = "rust-cli";
+
+/**
+ * 缺省构建的 clippy：只查入口 crate、不带任何 feature。本机发的 zcode 就是这个构建（不带 `cloud`，
+ * docs/specs/rust-cli/deployment.md §14）；`clippyArgs` 那一遍总带 `cloud`，查不到“只在缺省构建里才编译”的代码
+ * （`cfg(not(feature = "cloud"))`）与没有云端调用方时的未使用项。
+ */
+export function defaultBuildClippyArgs({ windows }) {
+  return [
+    "clippy",
+    "--locked",
+    "-p",
+    ENTRY_PACKAGE,
+    "--all-targets",
+    ...(windows ? ["--target", WINDOWS_TARGET] : []),
+    "--",
+    "-D",
+    "warnings",
+  ];
+}

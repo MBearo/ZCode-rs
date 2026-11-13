@@ -103,12 +103,12 @@ async fn requested(model: &GatedModel, count: usize) {
     }
 }
 
-/// 状态栏有上下文的那一行（`用掉的/180k`；transcript 顶上的启动头也写模型名，不能按模型名找；S2 起照 Puffin，
-/// tui-kit.md §4.2「状态栏」）。`esc stop` 在输入行的槽里，不在这一行。
+/// 状态栏有上下文的那一行（`ctx 0.6%`；transcript 顶上的启动头也写模型名，不能按模型名找；tui-display.md §2.6）。
+/// `esc stop` 在输入行的槽里，不在这一行。
 fn footer_line(screen: &str) -> String {
     screen
         .lines()
-        .find(|line| line.contains("/180k"))
+        .find(|line| line.contains("ctx "))
         .unwrap_or_default()
         .to_owned()
 }
@@ -152,11 +152,10 @@ async fn viewing_a_subagent_switches_the_footer_stats() {
         requested(&gated, 3).await;
         let main_screen = ui
             .wait("the main stats", |s| {
-                footer_line(s).contains(" 1%  1.1k/180k")
+                footer_line(s).contains("cache 80.0% · ctx 0.6%")
             })
             .await;
         let main_footer = footer_line(&main_screen);
-        assert!(!main_footer.contains("cache"), "{main_footer}");
         assert!(!main_footer.contains("90 tok/s"), "{main_footer}");
         assert!(main_screen.contains("esc stop"), "{main_screen}");
         // ↓ 打开任务卡，选中子代理（tui-tasks.md §3.2），enter 查看。
@@ -185,30 +184,43 @@ async fn viewing_a_subagent_switches_the_footer_stats() {
             .await
             .unwrap_or_else(|_| panic!("the selection on Explore:\n{}", ui.screen()));
         ui.key(KeyCode::Enter);
-        // 子代理：输入 1000 + 缓存读 3000 → 命中率 75.0%（只在 `/stats` 的卡里）；上下文 4090 / 180,000 → 2%（Puffin 的整数）。
+        // 子代理：输入 1000 + 缓存读 3000 → 命中率 75.0%；上下文 4090 / 180,000 → 2.3%。
         let screen = ui
             .wait("the subagent stats", |s| {
-                s.contains("↳ Explore") && footer_line(s).contains(" 2%  4.1k/180k  ·  90 tok/s")
+                s.contains("↳ Explore")
+                    && footer_line(s).contains("90 tok/s · cache 75.0% · ctx 2.3%")
             })
             .await;
         let viewed = footer_line(&screen);
-        for main in ["cache", "1.1k/180k"] {
+        for main in ["cache 80.0%", "ctx 0.6%"] {
             assert!(!viewed.contains(main), "{main}: {viewed}");
         }
         assert!(!screen.contains("esc stop"), "{screen}");
-        // 卡留着（tui-tasks.md §3.3）：第一个 esc 关上它；第二个回到主会话，footer 与查看前相同。
+        // 左边是主会话的模式与 `⇧⇥`（2026-11-12，tui-panels.md §1.7）。
+        assert!(viewed.starts_with("   Ask before changes ⇧⇥"), "{viewed}");
+        // 卡留着（tui-tasks.md §3.3）：第一个 esc 关上它。
         ui.key(KeyCode::Esc);
         ui.wait("the card to close", |s| {
             super::agents_tree::list(s).is_empty()
         })
         .await;
+        // 查看时 ⇧⇥ 切换主会话的模式：内核回的 ModeChanged 到了，状态栏跟着变，还在查看。修改前 ⇧⇥ 不生效。
+        ui.key(KeyCode::BackTab);
+        ui.wait("the main mode switched while viewing", |s| {
+            s.contains("↳ Explore") && footer_line(s).starts_with("   Autonomous ⇧⇥")
+        })
+        .await;
+        // 第二个 esc 回到主会话：footer 除了模式与查看前相同。
         ui.key(KeyCode::Esc);
         let back = ui
             .wait("the main stats again", |s| {
-                !s.contains("↳ Explore") && footer_line(s).contains(" 1%  1.1k/180k")
+                !s.contains("↳ Explore") && footer_line(s).contains("cache 80.0% · ctx 0.6%")
             })
             .await;
-        assert_eq!(footer_line(&back), main_footer);
+        assert_eq!(
+            super::support::squash(&footer_line(&back)),
+            super::support::squash(&main_footer.replace("Ask before changes", "Autonomous"))
+        );
         finish(last, text_response(&["callers found"]));
         ui.wait_for("callers found").await;
     })

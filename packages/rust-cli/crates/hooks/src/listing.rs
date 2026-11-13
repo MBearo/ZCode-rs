@@ -51,7 +51,7 @@ pub(crate) fn entries(
     for plugin in plugins {
         entries_of(
             &plugin.settings,
-            &format!("plugin:{}", plugin.plugin),
+            &format!("plugin:{}", plugin.context.name),
             &mut out,
         );
     }

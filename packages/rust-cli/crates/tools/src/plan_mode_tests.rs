@@ -197,3 +197,36 @@ async fn a_subagent_plan_is_approved_without_touching_the_session_mode() {
     assert_eq!(output_text(&output), texts::AGENT_PLAN_APPROVED);
     assert!(interactions.plans().is_empty());
 }
+
+/// 拿给用户批准的计划随结果交给界面（session-lifecycle.md §10.43）：批准与拒绝都带计划文件的内容与位置（同一个调用 id 落库）；没有计划时不带。
+/// 以前结果里没有它，界面的计划行与计划目录只能从结果文字里取（拒绝的那一行没有计划）。
+#[tokio::test]
+async fn the_shown_plan_rides_on_the_result_whatever_the_answer() {
+    let plan = "# Plan\n1. do it";
+    let shown = |answer: rust_cli_kernel_api::orchestration::Answer, files: &[(&str, &str)]| {
+        let interactions = Arc::new(ScriptedInteractions::new([answer]));
+        let context = plan_context(interactions, files).build();
+        let tool_use = context.tool_use.clone();
+        async move {
+            let (progress, _) = mpsc::channel(1);
+            let output = ExitPlanModeTool::new(true)
+                .call(json!({}), context, progress)
+                .await
+                .unwrap();
+            rust_cli_kernel_api::plan::ShownPlan::of(&tool_use, &output)
+        }
+    };
+    let expected = |tool_use| rust_cli_kernel_api::plan::ShownPlan {
+        tool_use,
+        plan: plan.to_owned(),
+        path: PLAN_PATH.to_owned(),
+    };
+    let approved = shown(approve(PermissionMode::Default), &[(PLAN_PATH, plan)])
+        .await
+        .unwrap();
+    assert_eq!(approved, expected(approved.tool_use.clone()));
+    let kept = PlanApprovalAnswer::KeepPlanning { feedback: None };
+    let rejected = shown(kept.into(), &[(PLAN_PATH, plan)]).await.unwrap();
+    assert_eq!(rejected, expected(rejected.tool_use.clone()));
+    assert_eq!(shown(approve(PermissionMode::Default), &[]).await, None);
+}

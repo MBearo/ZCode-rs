@@ -51,6 +51,13 @@ pub struct DirEntry {
     pub kind: FileKind,
 }
 
+/// 文件末尾的字节（kernel-api `FileTail`）：字节在二进制段。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileTail {
+    pub bytes: Blob,
+    pub total_bytes: u64,
+}
+
 /// 按行读文本（kernel-api `ReadText`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadText {

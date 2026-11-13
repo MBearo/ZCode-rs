@@ -31,16 +31,62 @@ pub struct McpServer {
     pub machine: MachineName,
 }
 
-/// 按服务器的选项（Node 配置的 `timeoutMs`、`alwaysLoad`，ext.md §3.1）；`--mcp-config` 与插件的服务器用缺省值。
+/// 按服务器的选项（Node 配置的 `timeoutMs`、`alwaysLoad`、`isolation`、`protocolVersion`，ext.md §3.1）；`--mcp-config`
+/// 与插件的服务器用缺省值。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct McpServerOptions {
     /// 这个服务器的连接（握手与清单）、工具调用与资源读取的期限；None 时用 [`McpSettings`] 的缺省值。
     pub timeout_ms: Option<u64>,
     /// 这个服务器的工具都不延迟（工具自己的 `_meta` 标记也不延迟，`tool.rs` 的 `ALWAYS_LOAD_KEYS`）。
     pub always_load: bool,
+    /// 连接能不能在会话之间共用（Node `McpServerIsolation`，ext.md §3.9）；只在 [`McpSharing::PerSession`] 下看。
+    pub isolation: McpIsolation,
+    /// 握手可以用哪个纪元的修订（Node `McpProtocolVersion`，ext.md §3.10.2）。
+    pub protocol: McpProtocol,
+}
+
+/// 服务器配置的 `protocolVersion`（Node `McpProtocolVersion`，ext.md §3.10.2）。Node 的 `auto` 先探测新纪元，本客户端
+/// 没有新纪元，所以 `auto` 与 `legacy` 相同，只剩两种。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum McpProtocol {
+    /// 没写、`auto` 或 `legacy`：`initialize` 握手，按本客户端与传输可用的修订协商。
+    #[default]
+    Initialize,
+    /// `2026-07-28`：只用新纪元、不回退（Node 的钉死）。本客户端还不会新纪元，这个服务器不连接。
+    Modern,
+}
+
+/// 服务器的连接能不能在会话之间共用（Node 的 `isolation`，工作线 F145）：缺省每个会话一份；`Workspace` 是配置显式
+/// 声明的无状态服务器，同一工作区的会话共用一份。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum McpIsolation {
+    #[default]
+    Session,
+    Workspace,
+}
+
+/// 连接归谁（入口按前端给，ext.md §3.9）：`Process` 全部服务器在内核级一份（缺省）；`PerSession` 声明
+/// [`McpIsolation::Workspace`] 的在内核级，其余每个顶层会话一份，会话打开时连、会话释放时断。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum McpSharing {
+    #[default]
+    Process,
+    PerSession,
 }
 
 pub type McpServers = Vec<McpServer>;
+
+/// 前端撑得起的服务器询问（数据，入口按前端给，ext.md §3.13.1）：ext 据此在 `initialize` 声明 `elicitation`、`sampling`，并截下
+/// 声明了的请求。缺省什么都不声明（没声明的请求照旧回 Method not found）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct McpClientTraits {
+    /// elicitation 的表单模式。
+    pub elicitation_form: bool,
+    /// elicitation 的网址模式（前端能打开浏览器）。
+    pub elicitation_url: bool,
+    /// sampling（前端能让人确认）。
+    pub sampling: bool,
+}
 
 /// 连接与调用的设置（入口层从环境变量读，缺省值见 ext.md §3.3）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +103,33 @@ pub struct McpSettings {
     pub client_version: String,
     /// `-p` 的启动等待（ext.md §3.3.1，修复线 F36）：入口按环境变量与参数算好。
     pub startup: super::startup::McpStartup,
+    /// 首次连接同时进行的上限（ext.md §3.3.4）：本机（stdio）`MCP_SERVER_CONNECTION_BATCH_SIZE`，远端
+    /// `MCP_REMOTE_SERVER_CONNECTION_BATCH_SIZE`。
+    pub batch: McpBatch,
+    /// 在远程 shell 里（有 SSH，或 Linux 上没有图形界面；入口按同 TUI 的规则算）：授权伪工具 authenticate 的结果末尾是远程会话那一段
+    /// （浏览器的回调到不了这台机器，请用户把地址贴回来，ext.md §3.12.16）。
+    pub remote_shell: bool,
+}
+
+/// 首次连接同时进行的上限（ext.md §3.3.4，对照实现的缺省值）。都至少 1。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct McpBatch {
+    pub local: usize,
+    pub remote: usize,
+}
+
+/// 本机服务器首次连接的缺省上限（`MCP_SERVER_CONNECTION_BATCH_SIZE` 没设时）。
+pub const DEFAULT_LOCAL_BATCH: usize = 3;
+/// 远端服务器首次连接的缺省上限（`MCP_REMOTE_SERVER_CONNECTION_BATCH_SIZE` 没设时）。
+pub const DEFAULT_REMOTE_BATCH: usize = 20;
+
+impl Default for McpBatch {
+    fn default() -> Self {
+        Self {
+            local: DEFAULT_LOCAL_BATCH,
+            remote: DEFAULT_REMOTE_BATCH,
+        }
+    }
 }
 
 impl McpSettings {
@@ -87,6 +160,8 @@ impl Default for McpSettings {
             max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
             client_version: String::new(),
             startup: super::startup::McpStartup::default(),
+            batch: McpBatch::default(),
+            remote_shell: false,
         }
     }
 }

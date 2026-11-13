@@ -194,6 +194,7 @@ async fn uncommitted_changes_come_back_as_raw_git_output() {
     let env = local(home.path());
     let request = |cwd: &Path| GitDiffRequest {
         cwd: EnvPath::new(cwd.to_string_lossy()),
+        numstat_only: false,
     };
     assert_eq!(
         env.git_diff(&workspace(root), request(root)).await.unwrap(),
@@ -219,4 +220,17 @@ async fn uncommitted_changes_come_back_as_raw_git_output() {
     assert!(patch.starts_with("diff --git a/a.txt b/a.txt"), "{patch}");
     assert!(patch.contains("\n-two\n+2\n+three"), "{patch}");
     assert_eq!(untracked, "new.txt");
+    // 只要行数（状态栏第 2 行，tui-display.md §2.6）：同样的 numstat，没有 patch 与未跟踪的清单。
+    let stats = GitDiffRequest {
+        numstat_only: true,
+        ..request(root)
+    };
+    assert_eq!(
+        env.git_diff(&workspace(root), stats).await.unwrap(),
+        GitDiff::Repository {
+            numstat: "2\t1\ta.txt\n-\t-\tb.bin".to_owned(),
+            patch: String::new(),
+            untracked: String::new(),
+        }
+    );
 }

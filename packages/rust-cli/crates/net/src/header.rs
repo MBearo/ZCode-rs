@@ -8,7 +8,7 @@ use rust_cli_base::secret::RedactedString;
 
 // 通用的头名与 MIME 定义在 base 的 `proto`（F122：hooks、tools 不依赖 net，也要用同一份），这里重新导出，调用方不变。
 pub use rust_cli_base::proto::http::header::{
-    ACCEPT, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER, USER_AGENT,
+    ACCEPT, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER, USER_AGENT, WWW_AUTHENTICATE,
 };
 pub use rust_cli_base::proto::mime::{EVENT_STREAM, JSON};
 

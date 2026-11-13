@@ -53,6 +53,8 @@ fn status_codes_map_to_error_kinds_and_classes() {
             },
             retry_after: Some(Duration::from_secs(7)),
             should_retry: None,
+            status: Some(429),
+            code: None,
         }
     );
     let overloaded = failure(529, &[], &api_error("overloaded_error", "Overloaded"));
@@ -76,9 +78,10 @@ fn status_codes_map_to_error_kinds_and_classes() {
     let forbidden = failure(403, &[], &api_error("permission_error", "no"));
     assert!(matches!(forbidden.error, ModelError::Authentication { .. }));
     assert_eq!(forbidden.class, Class::AccessDenied);
+    // 404 单列（PROVIDER-RETRY，provider-errors.md §2.3）：响应头之前改非流式重发一次；形状照旧是参数错误。
     let missing = failure(404, &[], &api_error("not_found_error", "model: x"));
     assert!(matches!(missing.error, ModelError::InvalidRequest { .. }));
-    assert_eq!(missing.class, Class::AccessDenied);
+    assert_eq!(missing.class, Class::NotFound);
     let bad = failure(
         400,
         &[],

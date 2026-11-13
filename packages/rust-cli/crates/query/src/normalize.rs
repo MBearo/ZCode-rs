@@ -17,7 +17,7 @@
 //!
 //! 其余规则（tool_reference 剥离、thinking 清理、错误结果去图等）属于工作线 L1。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rust_cli_kernel_api::hooks::queued_command;
 use rust_cli_kernel_api::ids::ToolUseId;
@@ -86,25 +86,25 @@ fn stops_hoisting(message: &Message) -> bool {
 }
 
 /// attachment 上浮：从后往前扫，attachment 越过普通 user 消息，
-/// 停在最近的 assistant / 工具结果之后。
-fn hoist(messages: Vec<&Message>) -> Vec<&Message> {
+/// 停在最近的 assistant / 工具结果之后。每一项带着它在输入里的下标（切点按它记，request-prefix.md §4）。
+fn hoist(messages: Vec<(usize, &Message)>) -> Vec<(usize, &Message)> {
     if !messages
         .iter()
-        .any(|message| matches!(message, Message::Attachment(_)))
+        .any(|(_, message)| matches!(message, Message::Attachment(_)))
     {
         return messages;
     }
-    let mut reversed: Vec<&Message> = Vec::with_capacity(messages.len());
-    let mut pending: Vec<&Message> = Vec::new();
-    for message in messages.into_iter().rev() {
-        if matches!(message, Message::Attachment(_)) {
-            pending.push(message);
+    let mut reversed: Vec<(usize, &Message)> = Vec::with_capacity(messages.len());
+    let mut pending: Vec<(usize, &Message)> = Vec::new();
+    for item in messages.into_iter().rev() {
+        if matches!(item.1, Message::Attachment(_)) {
+            pending.push(item);
             continue;
         }
-        if stops_hoisting(message) {
+        if stops_hoisting(item.1) {
             reversed.append(&mut pending);
         }
-        reversed.push(message);
+        reversed.push(item);
     }
     reversed.append(&mut pending);
     reversed.reverse();
@@ -137,6 +137,10 @@ struct Builder {
     folded: Vec<String>,
     /// 已发出的 tool_use 的工具名：提醒并进工具结果时按它推结果的形式（`array_result`）。
     tool_names: HashMap<ToolUseId, String>,
+    /// 记切点时（[`CutPoint`]）：最后一个切点之后 `tool_names` 的改动（键与改动前的值），结束时撤回就是切点处的表。
+    undo: Option<Vec<(ToolUseId, Option<String>)>>,
+    /// 最后一个切点：那条 assistant 在输入里的下标与它之前的输出条数。
+    cut: Option<(usize, usize)>,
 }
 
 impl Builder {
@@ -255,19 +259,34 @@ fn tool_uses_last(blocks: Vec<ContentBlock>) -> Vec<ContentBlock> {
     rest
 }
 
+/// 每轮 effort 的扫描状态（request-prefix.md §4）：说过没有、上一条 user 之后等着挂。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Effort {
+    announced: bool,
+    pending: bool,
+}
+
 /// 每轮 effort。assistant 消息还没有记录当时的 effort
 /// （工作线 L1），所以每轮都按这次请求的 effort 算：只有第一条人类输入之后会带上它。
-fn turn_effort(messages: Vec<ApiMessage>, effort: &str) -> Vec<ApiMessage> {
+/// `state` 是接着扫的状态；`split` 给出时另返回处理第 `split` 条之前的输出条数与状态（切点，request-prefix.md §4）。
+fn turn_effort(
+    messages: Vec<ApiMessage>,
+    effort: &str,
+    mut state: Effort,
+    split: Option<usize>,
+) -> (Vec<ApiMessage>, Option<(usize, Effort)>) {
     let config = || TurnOutputConfig {
         effort: Some(effort.to_owned()),
     };
     let mut out = Vec::with_capacity(messages.len() + 1);
-    let mut announced = false;
-    let mut pending = false;
-    for mut item in messages {
-        if pending && item.role != ApiRole::User {
-            pending = false;
-            announced = true;
+    let mut at_split = None;
+    for (index, mut item) in messages.into_iter().enumerate() {
+        if split == Some(index) {
+            at_split = Some((out.len(), state));
+        }
+        if state.pending && item.role != ApiRole::User {
+            state.pending = false;
+            state.announced = true;
             if item.role == ApiRole::System {
                 item.output_config = Some(config());
                 out.push(item);
@@ -281,29 +300,70 @@ fn turn_effort(messages: Vec<ApiMessage>, effort: &str) -> Vec<ApiMessage> {
         let is_user = item.role == ApiRole::User;
         out.push(item);
         if is_user {
-            pending = !announced;
+            state.pending = !state.announced;
         }
     }
-    if pending {
+    if state.pending {
         out.push(ApiMessage {
             output_config: Some(config()),
             ..message(ApiRole::System, Vec::new())
         });
     }
-    out
+    (out, at_split)
+}
+
+/// 从切点接着规范化的状态（request-prefix.md §4）：builder 的工具名、配对见过的 tool_use、每轮 effort 的扫描状态。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Resume {
+    tool_names: HashMap<ToolUseId, String>,
+    seen: HashSet<ToolUseId>,
+    effort: Effort,
+}
+
+/// 一次规范化里最后一个切点（request-prefix.md §4）：一条 assistant，builder 处理到它时输出的最后一条不是 assistant。
+/// 它之前的输出之后不再变，下一步从它接着规范化。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct CutPoint {
+    /// 那条 assistant 在输入里的下标。
+    pub(crate) source: usize,
+    /// 它之前的输出条数。
+    pub(crate) settled: usize,
+    /// 从它接着规范化的状态。
+    pub(crate) resume: Resume,
 }
 
 pub(crate) fn normalize<'a>(
     messages: impl IntoIterator<Item = &'a Message>,
     options: &NormalizeOptions,
 ) -> Vec<ApiMessage> {
+    let messages: Vec<&Message> = messages.into_iter().collect();
+    normalize_from(&messages, options, Resume::default(), false).0
+}
+
+/// 规范化。`resume` 是接着规范化的状态（从头时是缺省值；接着切点时 `messages` 从切点那条 assistant 开始，request-prefix.md §4）；
+/// `track` 时另给出最后一个切点。输出与把切点之前的消息一起整段规范化、再去掉切点之前的输出相同。
+pub(crate) fn normalize_from(
+    messages: &[&Message],
+    options: &NormalizeOptions,
+    resume: Resume,
+    track: bool,
+) -> (Vec<ApiMessage>, Option<CutPoint>) {
+    let Resume {
+        tool_names,
+        seen,
+        effort,
+    } = resume;
     let mut builder = Builder {
         out: Vec::new(),
         folded: Vec::new(),
-        tool_names: HashMap::new(),
+        tool_names,
+        undo: track.then(Vec::new),
+        cut: None,
     };
-    for item in hoist(messages.into_iter().collect()) {
+    for (source, item) in hoist(messages.iter().copied().enumerate().collect()) {
         match item {
+            // 只有附件、没有正文的输入没有内容块（session-lifecycle.md §10.14）：不发空的 user 消息，跟在后面的附件接成那一条。
+            Message::User(user) if user.content.is_empty() => {}
             Message::User(user) => builder.push_user(plain(user.content.clone())),
             // 只供显示的 attachment（如 `max_turns_reached`）文本为空，渲染为空。
             Message::Attachment(attachment) if attachment.text.is_empty() => {}
@@ -329,9 +389,19 @@ pub(crate) fn normalize<'a>(
             }
             Message::Assistant(assistant) => {
                 builder.flush();
+                // 切点：这条 assistant 新起一条输出，之前的输出之后不再改（request-prefix.md §4）。
+                if let Some(undo) = &mut builder.undo
+                    && builder.out.last().map(|last| last.role) != Some(ApiRole::Assistant)
+                {
+                    builder.cut = Some((source, builder.out.len()));
+                    undo.clear();
+                }
                 for block in &assistant.content {
                     if let ContentBlock::ToolUse { id, name, .. } = block {
-                        builder.tool_names.insert(id.clone(), name.clone());
+                        let previous = builder.tool_names.insert(id.clone(), name.clone());
+                        if let Some(undo) = &mut builder.undo {
+                            undo.push((id.clone(), previous));
+                        }
                     }
                 }
                 let content = plain(tool_uses_last(assistant.content.clone()));
@@ -344,10 +414,20 @@ pub(crate) fn normalize<'a>(
         }
     }
     builder.flush();
-    let paired = crate::pairing::ensure_pairing(builder.out);
-    let mut out = match &options.turn_effort {
-        Some(effort) => turn_effort(paired, effort),
-        None => paired,
+    let Builder {
+        out,
+        mut tool_names,
+        undo,
+        cut,
+        ..
+    } = builder;
+    let (paired, paired_cut) = crate::pairing::ensure_pairing_from(out, seen, cut.map(|cut| cut.1));
+    let (mut out, effort_cut) = match &options.turn_effort {
+        Some(value) => turn_effort(paired, value, effort, paired_cut.as_ref().map(|cut| cut.0)),
+        None => {
+            let at = paired_cut.as_ref().map(|cut| (cut.0, effort));
+            (paired, at)
+        }
     };
     let marker = if options.skip_cache_write {
         skip_write_marker(&mut out)
@@ -363,7 +443,28 @@ pub(crate) fn normalize<'a>(
             scope: None,
         });
     }
-    out
+    let cut = match (cut, paired_cut, effort_cut, undo) {
+        (Some((source, _)), Some((_, seen)), Some((settled, effort)), Some(undo)) => {
+            // 撤回最后一个切点之后的工具名改动，得到切点处的表。
+            for (id, previous) in undo.into_iter().rev() {
+                match previous {
+                    Some(name) => tool_names.insert(id, name),
+                    None => tool_names.remove(&id),
+                };
+            }
+            Some(CutPoint {
+                source,
+                settled,
+                resume: Resume {
+                    tool_names,
+                    seen,
+                    effort,
+                },
+            })
+        }
+        _ => None,
+    };
+    (out, cut)
 }
 
 /// 能盖缓存章的消息：不是 system 消息；assistant 的最后一块不是

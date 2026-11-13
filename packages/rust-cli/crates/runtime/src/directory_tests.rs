@@ -46,6 +46,7 @@ fn kernel() -> (LocalKernel, Arc<MemoryEnvironment>) {
             search_tools: false,
             task_tools: None,
             limits: Default::default(),
+            additional_directories: Vec::new(),
         },
     );
     (kernel, env)
@@ -117,6 +118,9 @@ async fn the_session_moves_and_gets_the_note_with_the_new_rules() {
             selection: selection(),
             mode: PermissionMode::Default,
             plan: false,
+            persistence: rust_cli_kernel_api::session_api::Persistence::Immediate,
+            additional_directories: Vec::new(),
+            preferences: Default::default(),
         })
         .await
         .unwrap();
@@ -185,6 +189,9 @@ async fn already_there_is_judged_by_the_session_not_the_front_end_copy() {
             selection: selection(),
             mode: PermissionMode::Default,
             plan: false,
+            persistence: rust_cli_kernel_api::session_api::Persistence::Immediate,
+            additional_directories: Vec::new(),
+            preferences: Default::default(),
         })
         .await
         .unwrap();
@@ -245,6 +252,9 @@ async fn the_session_records_each_cd_like_the_reference() {
             selection: selection(),
             mode: PermissionMode::Default,
             plan: false,
+            persistence: rust_cli_kernel_api::session_api::Persistence::Immediate,
+            additional_directories: Vec::new(),
+            preferences: Default::default(),
         })
         .await
         .unwrap();

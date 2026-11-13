@@ -69,8 +69,8 @@ pub(crate) struct WorkspaceHooks {
     pub(crate) load: TrustLoad,
 }
 
-/// 用户级配置的 `storage.dir`（信任记录的存储根，config.md §4.2）。
-fn storage_dir(user: Option<&Map<String, Value>>) -> Option<&str> {
+/// 用户级配置的 `storage.dir`（信任记录的存储根，config.md §4.2；工作区 MCP 的信任记录同一个，`mcp_trust.rs`）。
+pub(super) fn storage_dir(user: Option<&Map<String, Value>>) -> Option<&str> {
     user?.get("storage")?.get("dir")?.as_str()
 }
 

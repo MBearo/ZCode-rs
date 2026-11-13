@@ -144,8 +144,12 @@ fn payload<P: DeserializeOwned>(envelope: &Envelope) -> Result<P, Box<Ack>> {
 fn ack_of(kernel: KernelAck, accepted: Ack, refused: impl FnOnce(String) -> Ack) -> Ack {
     match kernel {
         KernelAck::Accepted { .. } => accepted,
-        KernelAck::Duplicate => inbox::duplicate(&accepted),
-        KernelAck::Rejected { reason } => refused(reason),
+        KernelAck::Duplicate { .. } => inbox::duplicate(&accepted),
+        // 云端提交结果未确认：不能当作拒绝，客户端保留原 ID 再核对（commands/query）。
+        KernelAck::OutcomeUnknown { reason } => {
+            unknown(&accepted.command_id, reason, accepted.revision_at_decision)
+        }
+        KernelAck::Rejected { reason, .. } => refused(reason),
     }
 }
 
@@ -172,9 +176,23 @@ pub async fn command(server: &Server, params: Value) -> Result<Value, RpcError> 
     let envelope: Envelope = serde_json::from_value(params.clone())
         .map_err(|error| RpcError::invalid_params(format!("Invalid command envelope: {error}")))?;
     let key = inbox::key(envelope.session_id.as_deref(), &envelope.command_id);
-    let known = server.remembered.lock_unpoisoned().get(&key).cloned();
-    if let Some(known) = known {
-        return Ok(inbox::duplicate(&known).to_value());
+    let identity = json!([envelope.kind, envelope.payload, envelope.input_origin]);
+    {
+        let remembered = server.remembered.lock_unpoisoned();
+        if let Some(known) = remembered.get(&key) {
+            return Ok(if remembered.matches(&key, &identity) {
+                inbox::duplicate(known)
+            } else {
+                Ack::refused(
+                    &envelope.command_id,
+                    Status::Rejected,
+                    "store.commandConflict",
+                    "command ID was already used with different content",
+                    known.revision_at_decision,
+                )
+            }
+            .to_value());
+        }
     }
     let ack = match Inbound::get().command(&params) {
         Err(message) => Ack::refused(
@@ -186,16 +204,24 @@ pub async fn command(server: &Server, params: Value) -> Result<Value, RpcError> 
         ),
         Ok(()) => decide(server, &envelope).await,
     };
+    if ack.reason_code.as_deref() == Some("store.outcomeUnknown") {
+        // 不能把未确认的提交缓存为失败；客户端保留原 ID，通过 commands/query 核对。
+        return Err(RpcError::internal(ack.message.unwrap_or_default())
+            .with_data(json!({"outcome": "unknown", "commandId": envelope.command_id})));
+    }
     if ack.status != Status::Duplicate {
-        server.remembered.lock_unpoisoned().put(key, ack.clone());
+        server
+            .remembered
+            .lock_unpoisoned()
+            .put(key, ack.clone(), identity);
     }
     // 命令事实（G2）：会话命令照 Node 的格式落库；写失败只记日志，ACK 照常回。
     if let Some(session) = &envelope.session_id
         && ack.is_fact()
+        && let session = SessionId::new(session)
         && let Err(error) = server
-            .kernel
-            .queries()
-            .put_record(&SessionId::new(session), &inbox::fact(&ack))
+            .store()
+            .put_record(&session, &inbox::fact(&ack))
             .await
     {
         tracing::warn!(event = "protocol.command_fact.failed", error = %error, "writing the command fact failed");
@@ -216,14 +242,15 @@ async fn decide(server: &Server, envelope: &Envelope) -> Ack {
             0,
         );
     };
-    let live = match server.live(&SessionId::new(session)).await {
+    let session = SessionId::new(session);
+    let live = match server.live(&session).await {
         Ok(live) => live,
         Err(error) => {
             return Ack::refused(
                 &envelope.command_id,
                 Status::Rejected,
                 "proto.sessionNotFound",
-                kernel_error(&error).message,
+                error.message(&session),
                 0,
             );
         }
@@ -233,7 +260,12 @@ async fn decide(server: &Server, envelope: &Envelope) -> Ack {
     match envelope.kind.as_str() {
         "sendText" => send_text(handle, &live.sink, envelope, phase, revision).await,
         "stop" => ack_of(
-            send(handle, &envelope.command_id, Command::Interrupt).await,
+            send(
+                handle,
+                &envelope.command_id,
+                Command::Interrupt { target: None },
+            )
+            .await,
             Ack::accepted(&envelope.command_id, revision, None),
             |reason| {
                 Ack::refused(
@@ -256,34 +288,6 @@ async fn create_session(server: &Server, envelope: &Envelope) -> Ack {
         Ok(payload) => payload,
         Err(ack) => return *ack,
     };
-    let config = &payload.config;
-    let first = payload.first_input.unwrap_or_default();
-    let chosen = selection(config.model_selection.as_ref())
-        .or_else(|| selection(first.model_selection.as_ref()))
-        .unwrap_or_else(|| server.defaults.selection.clone());
-    let (permission, plan) =
-        mode(config.mode.as_deref(), config.plan_enabled).unwrap_or((server.defaults.mode, false));
-    let id = payload
-        .session_id
-        .as_deref()
-        .map_or_else(inbox::new_session_id, SessionId::new);
-    if let Some(followup) = config.followup_mode {
-        server
-            .followups
-            .lock_unpoisoned()
-            .insert(id.clone(), followup);
-    }
-    let workspace = payload.workspace_id.as_deref().unwrap_or_default();
-    let created = server
-        .kernel
-        .create_session(CreateSession {
-            id: Some(id.clone()),
-            workspace: server.workspace(workspace),
-            selection: chosen,
-            mode: permission,
-            plan,
-        })
-        .await;
     let refused = |message: String| {
         Ack::refused(
             &envelope.command_id,
@@ -293,13 +297,58 @@ async fn create_session(server: &Server, envelope: &Envelope) -> Ack {
             0,
         )
     };
+    let config = &payload.config;
+    let first = payload.first_input.unwrap_or_default();
+    let id = payload
+        .session_id
+        .as_deref()
+        .map_or_else(inbox::new_session_id, SessionId::new);
+    // 会话归哪个工作区（app-protocol.md §15.1，F145）：先登记再建，内核按这个工作区的配置。
+    let workspace = payload.workspace_id.as_deref().unwrap_or_default();
+    if workspace.is_empty() {
+        return refused("createSession needs a workspaceId".to_owned());
+    }
+    if server.context.route(id.as_str(), workspace).is_err() {
+        return refused(format!(
+            "Session {} belongs to another workspace",
+            id.as_str()
+        ));
+    }
+    let hosted = match server.hosted(workspace).await {
+        Ok(hosted) => hosted,
+        Err(error) => return refused(error.to_string()),
+    };
+    let chosen = selection(config.model_selection.as_ref())
+        .or_else(|| selection(first.model_selection.as_ref()))
+        .unwrap_or_else(|| server.defaults.selection.clone());
+    let (permission, plan) =
+        mode(config.mode.as_deref(), config.plan_enabled).unwrap_or((hosted.mode, false));
+    if let Some(followup) = config.followup_mode {
+        server
+            .followups
+            .lock_unpoisoned()
+            .insert(id.clone(), followup);
+    }
+    let created = hosted
+        .kernel
+        .create_session(CreateSession {
+            id: Some(id.clone()),
+            workspace: server.workspace(workspace),
+            selection: chosen,
+            mode: permission,
+            plan,
+            persistence: rust_cli_kernel_api::session_api::Persistence::Immediate,
+            additional_directories: Vec::new(),
+            preferences: Default::default(),
+        })
+        .await;
     let id = match created {
         Ok(id) => id,
         Err(error) => return refused(error.to_string()),
     };
     let live = match server.live(&id).await {
         Ok(live) => live,
-        Err(error) => return refused(error.to_string()),
+        Err(error) => return refused(error.message(&id)),
     };
     crate::subscribe::announce(&live);
     let mut result = json!({"type": "createSession", "sessionId": id.as_str()});
@@ -310,8 +359,9 @@ async fn create_session(server: &Server, envelope: &Envelope) -> Ack {
         );
         let submit = Command::Submit {
             text,
-            attachments: Vec::new(),
+            extras: Default::default(),
             delivery: Delivery::Queue,
+            target: None,
         };
         if let KernelAck::Accepted { .. } =
             send(live.handle.as_ref(), &envelope.command_id, submit).await
@@ -399,8 +449,9 @@ async fn send_text(
     live.remember_input(command, input_meta(envelope, &input, requested, admitted));
     let submit = Command::Submit {
         text: input.text.unwrap_or_default(),
-        attachments: Vec::new(),
+        extras: Default::default(),
         delivery,
+        target: None,
     };
     let result = json!({"type": "inputAccepted", "delivery": admitted, "inputId": command});
     ack_of(
@@ -466,7 +517,9 @@ async fn resolve(
             remember: Vec::new(),
         },
         Some("allowAlways") => PermissionAnswer::Allow {
-            remember: suggestions,
+            remember: rust_cli_kernel_api::permission_updates::PermissionUpdate::always_allow(
+                suggestions,
+            ),
         },
         _ => PermissionAnswer::Deny {
             feedback: resolved
@@ -578,14 +631,39 @@ pub async fn query(server: &Server, params: &Value) -> Result<Value, RpcError> {
         let known = match (known, session) {
             (Some(ack), _) => Some(ack),
             (None, Some(session)) => server
-                .kernel
-                .queries()
+                .store()
                 .records(&SessionId::new(session), inbox::COMMAND_FACT)
                 .await
                 .ok()
                 .and_then(|records| inbox::find_fact(&records, command)),
             (None, None) => None,
         };
+        let durable = match session {
+            // F145：只读路径用这个会话所在工作区的那一套内核，没有登记时用进程 cwd 那一套（`Server::reader`）。
+            Some(session) => match server
+                .reader(&SessionId::new(session))
+                .input_receipt(&SessionId::new(session), &CommandId::new(command))
+                .await
+                .map_err(|error| kernel_error(&error))?
+            {
+                // 输入账本的接纳回执不带结果（`CommandResult::Done`）。
+                Some(KernelAck::Accepted { .. }) => Some(Ack::accepted(command, 0, None)),
+                Some(KernelAck::Rejected { reason, .. }) => Some(Ack::refused(
+                    command,
+                    Status::Rejected,
+                    "kernel.rejected",
+                    reason,
+                    0,
+                )),
+                Some(KernelAck::OutcomeUnknown { reason }) => {
+                    return Err(RpcError::internal(reason)
+                        .with_data(json!({"outcome": "unknown", "commandId": command})));
+                }
+                Some(KernelAck::Duplicate { .. }) | None => None,
+            },
+            None => None,
+        };
+        let known = durable.or(known);
         results.push(json!({
             "key": {"sessionId": session, "commandId": command},
             "result": known.map_or(json!("unknown"), |ack| ack.to_value()),
@@ -600,4 +678,14 @@ pub async fn query(server: &Server, params: &Value) -> Result<Value, RpcError> {
         });
     }
     Ok(reply)
+}
+
+fn unknown(command: &str, reason: String, revision: u64) -> Ack {
+    Ack::refused(
+        command,
+        Status::Failed,
+        "store.outcomeUnknown",
+        reason,
+        revision,
+    )
 }

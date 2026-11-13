@@ -1,6 +1,10 @@
 //! 自定义 agent：`~/.zcode/agents/*.md`（用户）与从 cwd 向上到 git 根每层的 `.zcode/agents/*.md`
 //! （项目），经执行环境读取（docs/specs/rust-cli/agents.md §3）。
 
+use std::collections::BTreeMap;
+
+use icu_normalizer::ComposingNormalizerBorrowed;
+use rust_cli_base::js;
 use rust_cli_base::names::{AGENTS_DIR, DOT_DIR};
 use rust_cli_kernel_api::env::{EnvFacts, EnvPath, ReadFile, WorkspaceRef};
 use rust_cli_kernel_api::env_files::{FileKind, ListDir, PathStyle, StatFile};
@@ -9,7 +13,7 @@ use rust_cli_kernel_api::machine::Files;
 use rust_cli_kernel_api::permission::PermissionMode;
 
 use crate::definitions::{AgentDefinition, AgentSource};
-use crate::frontmatter::{self, Value};
+use crate::frontmatter::{self, Frontmatter, Value};
 
 struct Reader<'a> {
     files: &'a dyn Files,
@@ -60,7 +64,10 @@ impl Reader<'_> {
     async fn load(&self, dir: &str, source: AgentSource) -> Vec<AgentDefinition> {
         let mut found = Vec::new();
         for file in self.markdown(dir).await {
-            let parsed = self.read(&file).await.and_then(|raw| parse(&raw, source));
+            let parsed = self
+                .read(&file)
+                .await
+                .and_then(|raw| definition(&frontmatter::read(&raw, &file), source));
             match parsed {
                 Some(definition) => found.push(definition),
                 None => tracing::debug!(file, "skipped an agent file without name or description"),
@@ -97,19 +104,48 @@ fn permission_mode(value: &str) -> Option<PermissionMode> {
     PermissionMode::from_cli_choice(value)
 }
 
-/// 一个 agent 文件；缺 `name` 或 `description` 时为 None。
-pub(crate) fn parse(raw: &str, source: AgentSource) -> Option<AgentDefinition> {
-    let (map, body) = frontmatter::split(raw)?;
-    let text = |key: &str| map.get(key).and_then(Value::text).map(str::trim);
-    let agent_type = text("name").filter(|name| !name.is_empty())?.to_owned();
-    let when_to_use = text("description")
+/// agent 名字的长度上限（UTF-16 码元）。
+const MAX_NAME_UNITS: usize = 256;
+/// 留给插件命名空间的分隔符，自定义 agent 的名字里不能有（NFKC 之后）。
+const NAMESPACE_SEPARATOR: char = ':';
+/// `model` 写这个（不分大小写）时继承父会话的模型。
+const INHERIT_MODEL: &str = "inherit";
+
+/// 自定义 agent 的类型名（agents.md §3）：非空字符串，原样；以 `-` 开头、太长、NFKC 之后含 `:` 的不认（记日志）。
+/// 修复：以前按标量的文字读、去首尾空白，数与布尔的名字和这几种名字都认了。
+fn agent_type(map: &BTreeMap<String, Value>) -> Option<String> {
+    let name = map.get("name")?.as_str().filter(|name| !name.is_empty())?;
+    let refused = name.starts_with('-')
+        || js::string::utf16_len(name) > MAX_NAME_UNITS
+        || ComposingNormalizerBorrowed::new_nfkc()
+            .normalize(name)
+            .contains(NAMESPACE_SEPARATOR);
+    if refused {
+        tracing::warn!(name, "agent file has an invalid name");
+        return None;
+    }
+    Some(name.to_owned())
+}
+
+/// 解析好的一个 agent 文件的定义；缺 `name` 或 `description` 时为 None（没有 frontmatter 的文件也是这样）。
+fn definition(parsed: &Frontmatter, source: AgentSource) -> Option<AgentDefinition> {
+    let map = &parsed.fields;
+    let text = |key: &str| frontmatter::text(map, key);
+    let agent_type = agent_type(map)?;
+    // 描述要是非空字符串，原样（不去空白）；修复：以前数也认、首尾空白去掉。
+    let when_to_use = map
+        .get("description")?
+        .as_str()
         .filter(|description| !description.is_empty())?
         .replace("\\n", "\n");
-    let model = text("model")
+    let model = map
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
         .filter(|model| !model.is_empty())
         .map(|model| {
-            if model.eq_ignore_ascii_case("inherit") {
-                "inherit".to_owned()
+            if model.eq_ignore_ascii_case(INHERIT_MODEL) {
+                INHERIT_MODEL.to_owned()
             } else {
                 model.to_owned()
             }
@@ -119,23 +155,25 @@ pub(crate) fn parse(raw: &str, source: AgentSource) -> Option<AgentDefinition> {
         when_to_use,
         tools: frontmatter::tools(map.get("tools")),
         disallowed_tools: frontmatter::tools(map.get("disallowedTools")).unwrap_or_default(),
-        prompt: body.trim().to_owned(),
+        prompt: parsed.body.trim().to_owned(),
         source,
         model,
-        effort: text("effort").map(str::to_owned),
+        effort: text("effort"),
         max_turns: text("maxTurns")
             .and_then(|turns| turns.parse::<u32>().ok())
             .filter(|turns| *turns > 0),
-        permission_mode: text("permissionMode").and_then(permission_mode),
-        background: text("background") == Some("true"),
+        permission_mode: text("permissionMode").as_deref().and_then(permission_mode),
+        background: text("background").as_deref() == Some("true"),
     })
 }
 
-/// 用户级与项目级的自定义 agent（用户在前，项目在后；同名时后者覆盖）。
+/// 用户级、附加工作目录与项目级的自定义 agent（用户在前，项目在后；同名时后者覆盖）。附加工作目录的 `.zcode/agents`
+/// 排在工作区的项目层级之前：同名时工作区的生效（session-dirs.md §3.3）。
 pub(crate) async fn load(
     files: &dyn Files,
     workspace: &WorkspaceRef,
     facts: &EnvFacts,
+    additional: &[EnvPath],
 ) -> Vec<Vec<AgentDefinition>> {
     let reader = Reader {
         files,
@@ -154,6 +192,10 @@ pub(crate) async fn load(
         None => Vec::new(),
     };
     let mut layers = vec![user];
+    for dir in additional {
+        let agents = reader.style.join(dir.as_str(), &[DOT_DIR, AGENTS_DIR]);
+        layers.push(reader.load(&agents, AgentSource::Project).await);
+    }
     for dir in reader.project_dirs(facts).await {
         layers.push(reader.load(&dir, AgentSource::Project).await);
     }

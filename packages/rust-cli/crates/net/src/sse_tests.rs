@@ -1,4 +1,6 @@
 // 前两个测试复制自 apps/zcode-cli-rust/crates/model/src/sse.rs（feat/rs 79b6691c55）。
+use std::time::Duration;
+
 use super::*;
 
 fn data(events: Vec<SseEvent>) -> Vec<String> {
@@ -89,4 +91,64 @@ fn an_unfinished_event_is_not_dispatched() {
     let mut decoder = SseDecoder::new();
     assert!(decoder.push(b"data: partial\n").unwrap().is_empty());
     assert!(decoder.push(b"data: more").unwrap().is_empty());
+}
+
+/// 续读要的 last event ID（WHATWG `text/event-stream`，MCP SEP-1699，ext.md §3.10.6）：事件结束时生效，没有 `data` 的
+/// 事件（priming）也算；之后不带 `id:` 的事件保留它；值为空时清空；含 NUL 的值忽略；没结束的事件的 `id:` 不算。
+#[test]
+fn the_last_event_id_takes_effect_when_an_event_ends() {
+    let mut decoder = SseDecoder::new();
+    assert_eq!(decoder.last_event_id(), None);
+    // priming：只有 ID 与空的 data。事件照常分发（data 为空），ID 生效。
+    let events = decoder.push(b"id: e1\ndata:\n\n").unwrap();
+    assert_eq!(data(events), vec![""]);
+    assert_eq!(decoder.last_event_id(), Some("e1"));
+    decoder.push(b"data: {}\n\n").unwrap();
+    assert_eq!(decoder.last_event_id(), Some("e1"));
+    decoder.push(b"id: e2\n\n").unwrap();
+    assert_eq!(decoder.last_event_id(), Some("e2"));
+    decoder.push(b"id: bad\0id\n\n").unwrap();
+    assert_eq!(decoder.last_event_id(), Some("e2"));
+    decoder.push(b"id: e3\ndata: cut").unwrap();
+    assert_eq!(decoder.last_event_id(), Some("e2"));
+    decoder.push(b" here\n\nid:\n\n").unwrap();
+    assert_eq!(decoder.last_event_id(), None);
+}
+
+/// 服务器给的重连时间：`retry:` 只由 ASCII 数字组成时读到就生效（毫秒），否则忽略（WHATWG）。
+#[test]
+fn retry_takes_digits_only_and_applies_at_once() {
+    let mut decoder = SseDecoder::new();
+    assert_eq!(decoder.retry(), None);
+    decoder.push(b"retry: 3000\n").unwrap();
+    assert_eq!(decoder.retry(), Some(Duration::from_millis(3000)));
+    for ignored in ["retry: 2s\n", "retry: -1\n", "retry: \n", "retry: 1.5\n"] {
+        decoder.push(ignored.as_bytes()).unwrap();
+        assert_eq!(
+            decoder.retry(),
+            Some(Duration::from_millis(3000)),
+            "{ignored}"
+        );
+    }
+}
+
+/// 换一条连接接着读同一个事件源（续读）：上一条连接没读完的行与事件丢掉，last event ID 与重连时间保留。
+#[test]
+fn restart_drops_the_unfinished_event_and_keeps_the_cursor() {
+    let mut decoder = SseDecoder::new();
+    decoder
+        .push(b"id: e1\nretry: 50\ndata:\n\nid: e9\nevent: message\ndata: {\"par")
+        .unwrap();
+    decoder.restart();
+    assert_eq!(decoder.last_event_id(), Some("e1"));
+    assert_eq!(decoder.retry(), Some(Duration::from_millis(50)));
+    let events = decoder.push(b"data: whole\n\n").unwrap();
+    assert_eq!(
+        events,
+        vec![SseEvent {
+            event: None,
+            data: "whole".to_owned()
+        }]
+    );
+    assert_eq!(decoder.last_event_id(), Some("e1"));
 }

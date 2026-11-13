@@ -6,7 +6,7 @@
 use rust_cli_kernel_api::ids::TurnId;
 use rust_cli_kernel_api::metering::Metered;
 use rust_cli_kernel_api::model::QuerySource;
-use rust_cli_kernel_api::session_api::KernelEvent;
+use rust_cli_kernel_api::session_api::{KernelEvent, TurnTime};
 use rust_cli_kernel_api::turn_duration::TurnDuration;
 
 use crate::actor::Actor;
@@ -23,6 +23,11 @@ pub(crate) struct TurnTiming {
 }
 
 impl TurnTiming {
+    /// 回合开始的时刻（手动 `/compact` 的用量行，usage.md §2.1.3）。
+    pub(crate) fn started_ms(&self) -> u64 {
+        self.started_ms
+    }
+
     /// 回合开始；那时已经有待回答的交互（例如后台子代理的询问）就从开始停表。
     pub(crate) fn start(now_ms: u64, asking: bool) -> Self {
         Self {
@@ -42,6 +47,14 @@ impl TurnTiming {
                 self.paused_since = None;
             }
             _ => {}
+        }
+    }
+
+    /// 回合在 `ended_at` 结束：结束的时刻与扣掉停表之后的用时（session-lifecycle.md §10.36）。
+    pub(crate) fn ended(&self, ended_at: u64) -> TurnTime {
+        TurnTime {
+            ended_at,
+            active_ms: self.active_ms(ended_at),
         }
     }
 
@@ -88,11 +101,13 @@ impl Actor {
         }
     }
 
-    /// 回合结束那一行：`TurnFinished` 之后、开下一个回合之前发。中断与没发主线程请求的回合没有。
+    /// 回合结束那一行：`TurnFinished` 之后、开下一个回合之前发。中断与没发主线程请求的回合没有。`ended_at` 是回合结束的时刻
+    /// （`TurnFinished.time` 的同一个值，session-lifecycle.md §10.36）：以前这里另读一次时钟，同一个事实读了两次。
     pub(crate) async fn turn_duration(
         &mut self,
         turn: TurnId,
         timing: TurnTiming,
+        ended_at: u64,
         interrupted: bool,
     ) {
         if interrupted || !timing.queried {
@@ -104,13 +119,12 @@ impl Actor {
             .background_agents(&self.meta.id)
             .await
             .len();
-        let now = self.deps.clock.now_ms();
-        let duration_ms = timing.duration_ms(now, waiting > 0, &mut self.wait_started);
+        let duration_ms = timing.duration_ms(ended_at, waiting > 0, &mut self.wait_started);
         self.log.append(KernelEvent::TurnDuration(TurnDuration {
             turn,
             duration_ms,
-            finished_at_ms: now,
-            utc_offset_minutes: self.deps.clock.utc_offset_minutes(now),
+            finished_at_ms: ended_at,
+            utc_offset_minutes: self.deps.clock.utc_offset_minutes(ended_at),
             waiting_agents: u32::try_from(waiting).unwrap_or(u32::MAX),
         }));
     }

@@ -20,6 +20,7 @@ use rust_cli_kernel_api::orchestration::{
     ToolRegistry,
 };
 use rust_cli_kernel_api::permission::PermissionMode;
+use rust_cli_kernel_api::run_tools::RunTools;
 use rust_cli_kernel_api::store::SessionStore;
 use rust_cli_kernel_api::testing::{
     FakeTool, FixedClock, FixedContext, ListTools, MemoryStore, RecordingSink, SequentialIds,
@@ -30,7 +31,7 @@ use serde_json::Value;
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use crate::{Agents, AgentsConfig, AgentsPorts, MemoryTaskLists};
+use crate::{Agents, AgentsConfig, AgentsPorts, MemoryTaskLists, SubagentLaunch};
 
 /// 测试内核的执行环境 generation（`AgentsPorts::generation`）。
 pub(crate) const GENERATION: &str = "gen_agents_test";
@@ -75,7 +76,17 @@ pub(crate) struct FakeQueries {
     pub(crate) absorbed: Arc<Mutex<Vec<(SessionId, String)>>>,
     /// 为真时放行后直接结束、没有工具边界（插话与通知都留着）：模拟消息在最后一个工具边界之后才到。
     pub(crate) no_boundary: Arc<std::sync::atomic::AtomicBool>,
+    /// 有值时中止之后等它放行才返回：模拟停了、还没退出的运行（agents.md §6）。
+    pub(crate) linger: Linger,
+    /// 放行之后子循环取的视图里的模式：(子会话, 模式)（agents.md §4.1.3：父会话中途换的模式，子代理下一次取视图就用上）。
+    pub(crate) viewed: Viewed,
 }
+
+/// [`FakeQueries::viewed`]。
+pub(crate) type Viewed = Arc<Mutex<Vec<(SessionId, Option<PermissionMode>)>>>;
+
+/// 中止之后扣住子循环的放行信号（[`FakeQueries::linger`]）；`None` 时中止立即返回。
+pub(crate) type Linger = Arc<Mutex<Option<Arc<Notify>>>>;
 
 struct FakeRunner {
     tools: Arc<dyn ToolRegistry>,
@@ -84,6 +95,8 @@ struct FakeRunner {
     gate: Option<Gate>,
     absorbed: Arc<Mutex<Vec<(SessionId, String)>>>,
     no_boundary: Arc<std::sync::atomic::AtomicBool>,
+    linger: Linger,
+    viewed: Viewed,
 }
 
 impl SubagentQueries for FakeQueries {
@@ -99,6 +112,8 @@ impl SubagentQueries for FakeQueries {
             gate: self.gate.clone(),
             absorbed: self.absorbed.clone(),
             no_boundary: self.no_boundary.clone(),
+            linger: self.linger.clone(),
+            viewed: self.viewed.clone(),
         })
     }
 }
@@ -164,9 +179,18 @@ impl QueryRunner for FakeRunner {
         if let Some(gate) = gate {
             tokio::select! {
                 () = gate.notified() => {}
-                () = abort.aborted() => return Ok(QueryStop::Aborted),
+                () = abort.aborted() => {
+                    let linger = self.linger.lock_unpoisoned().clone();
+                    if let Some(linger) = linger {
+                        linger.notified().await;
+                    }
+                    return Ok(QueryStop::Aborted);
+                }
             }
         }
+        // 执行管线在每个工具调用之前取一次视图（query `executor.rs`）：记下放行之后这一次的模式。
+        let mode = sink.view().await.map(|view| view.mode());
+        self.viewed.lock_unpoisoned().push((session.clone(), mode));
         // 一个工具边界：取走发给这次运行的插话与通知（query.md §5.1），记下通知。工作线 F134：`RunSink` 只有
         // `take_absorbed`（以前这里只取 `take_notices`，插话留在邮箱）；要插话留着的测试关掉这个边界。
         let absorbed = if self.no_boundary.load(std::sync::atomic::Ordering::SeqCst) {
@@ -197,6 +221,12 @@ pub(crate) struct ParentRunner {
     pub(crate) tool: String,
     pub(crate) input: Value,
     pub(crate) output: Arc<Mutex<Option<ToolOutput>>>,
+    /// 父运行的会话操作（主线程的会话 actor 的替身）：记下 Agent 报来的子代理的开始。
+    pub(crate) ops: Arc<RecordingSink>,
+    /// 这次调用的 id；None 时是 testing 的缺省 `toolu_1`。
+    pub(crate) tool_use: Option<rust_cli_kernel_api::ids::ToolUseId>,
+    /// 调用上下文里的模式；None 时是 [`tool_context`] 的 dontAsk。
+    pub(crate) mode: Option<PermissionMode>,
 }
 
 pub(crate) fn workspace() -> WorkspaceRef {
@@ -204,6 +234,55 @@ pub(crate) fn workspace() -> WorkspaceRef {
         environment: EnvironmentId::new("local"),
         root: EnvPath::new("/Users/dev/work"),
     }
+}
+
+/// 一个在跑的后台子代理条目（Explore，模型是 testing 的缺省选择），由测试插进 `Live`。
+pub(crate) fn running(agent: &str, root: &str) -> crate::live::LiveAgent {
+    crate::live::LiveAgent {
+        machine: Default::default(),
+        agent: rust_cli_kernel_api::ids::AgentId::new(agent),
+        child: SessionId::new(format!("sess_subagent_{agent}")),
+        parent: SessionId::new(root),
+        root: SessionId::new(root),
+        owner: None,
+        depth: 1,
+        tool_use: None,
+        description: format!("work of {agent}"),
+        definition: Arc::new(
+            crate::definitions::builtins()
+                .into_iter()
+                .find(|definition| definition.agent_type == "Explore")
+                .unwrap(),
+        ),
+        workspace: workspace(),
+        selection: selection(),
+        execution: None,
+        mode: PermissionMode::Default,
+        follow: None,
+        background: true,
+        asks: None,
+        state: crate::live::AgentState::running(Vec::new()),
+        shown: crate::live::Shown::default(),
+        delivered: Vec::new(),
+        fork_prefix: None,
+        disallowed_tools: Vec::new(),
+        additional_directories: Vec::new(),
+        preferences: Default::default(),
+        prompt: Default::default(),
+        session_rules: Vec::new(),
+    }
+}
+
+/// 父运行的设置（[`Harness::call_with`]）：不许用的工具与附加工作目录。
+#[derive(Default)]
+pub(crate) struct ParentRun<'a> {
+    pub(crate) disallowed: &'a [&'a str],
+    pub(crate) directories: &'a [&'a str],
+    pub(crate) preferences: rust_cli_kernel_api::session_preferences::SessionPreferences,
+    /// 这次调用的 id（缺省 `toolu_1`）：要分清几次调用的用例（SendMessage 续跑之后的通知）给它。
+    pub(crate) tool_use: Option<&'a str>,
+    /// 调用上下文里的模式（缺省同父运行开始时的 dontAsk）：调用之前现读的，可能已经不是运行开始时的（agents.md §4.1.3）。
+    pub(crate) mode: Option<PermissionMode>,
 }
 
 pub(crate) fn tool_context(session: &SessionId, run: &RunId) -> ToolUseContext {
@@ -242,8 +321,21 @@ impl QueryRunner for ParentRunner {
         let (progress, _updates) = mpsc::channel(16);
         let mut context = tool_context(&request.session, &request.run);
         context.agent = request.agent.clone();
+        // 同主循环的执行器：调用上下文带这次运行的工具（注册表去掉这次运行的禁用名单，session-lifecycle.md §10.15）。
+        context.tools = Arc::new(RunTools::new(
+            self.registry.clone(),
+            &request.disallowed_tools,
+        ));
         context.machine = self.machine.clone();
         context.controller = self.controller.clone();
+        context.additional_directories = request.additional_directories.clone();
+        context.session_ops = self.ops.clone();
+        if let Some(tool_use) = &self.tool_use {
+            context.tool_use = tool_use.clone();
+        }
+        if let Some(mode) = self.mode {
+            context.mode = mode;
+        }
         let output = match tool.validate_input(&self.input, &context).await {
             Validation::Invalid { message, .. } => ToolOutput {
                 content: vec![ToolResultContent::Text {
@@ -270,11 +362,17 @@ pub(crate) struct Harness {
     pub(crate) absorbed: Arc<Mutex<Vec<(SessionId, String)>>>,
     /// 假的子循环没有工具边界（[`FakeQueries::no_boundary`]）。
     pub(crate) no_boundary: Arc<std::sync::atomic::AtomicBool>,
+    /// 中止之后扣住子循环（[`FakeQueries::linger`]）。
+    pub(crate) linger: Linger,
+    /// 放行之后子循环取的视图里的模式（[`FakeQueries::viewed`]）。
+    pub(crate) viewed: Viewed,
     /// 父运行里工具调用看到的机器与本机服务（缺省什么都不支持）。
     pub(crate) machine: MachineEnv,
     pub(crate) controller: ControllerServices,
     /// 只读快照问过的压缩器（F112）：每次问的模型与档位。
     pub(crate) compactor: Arc<ContextFake>,
+    /// 父运行的会话操作（[`ParentRunner::ops`]）。
+    pub(crate) ops: Arc<RecordingSink>,
     pub(crate) _scope: TaskScope,
 }
 
@@ -313,6 +411,7 @@ impl rust_cli_kernel_api::compaction::Compactor for ContextFake {
             used_tokens: history.len() as u64 * 1_000,
             max_tokens: 10_000,
             compact_at: None,
+            window: None,
         })
     }
 
@@ -326,10 +425,11 @@ impl rust_cli_kernel_api::compaction::Compactor for ContextFake {
         })
     }
 
-    async fn compact(
+    async fn compact_metered(
         &self,
         _request: rust_cli_kernel_api::compaction::CompactRequest,
         _cancel: CancellationToken,
+        _meter: &dyn rust_cli_kernel_api::compaction::CompactMeter,
     ) -> Result<
         rust_cli_kernel_api::compaction::CompactResult,
         rust_cli_kernel_api::orchestration::OrchestrationError,
@@ -449,12 +549,12 @@ pub(crate) fn with_machines(
     let local = machines.primary_machine();
     built_full(
         None,
-        false,
+        (false, SubagentLaunch::default()),
         local,
         no_peers(),
         &[],
         Arc::new(FixedClock(1_000)),
-        Some(machines),
+        (Some(machines), None),
     )
 }
 
@@ -466,17 +566,55 @@ fn built_with(
     hidden: &'static [&'static str],
     clock: Arc<dyn rust_cli_kernel_api::clock::Clock>,
 ) -> Harness {
-    built_full(gate, keep_alive, machine_env, peers, hidden, clock, None)
+    built_full(
+        gate,
+        (keep_alive, SubagentLaunch::default()),
+        machine_env,
+        peers,
+        hidden,
+        clock,
+        (None, None),
+    )
+}
+
+/// 子代理缺省的启动方式换成 `launch`（agents.md §8.2）。
+pub(crate) fn launching(launch: SubagentLaunch) -> Harness {
+    built_full(
+        None,
+        (true, launch),
+        machine(Arc::new(UnusedEnvironment)),
+        no_peers(),
+        &[],
+        Arc::new(FixedClock(1_000)),
+        (None, None),
+    )
+}
+
+/// 模型端口答的档位是 `levels`（子代理的 `effort` 按它对档，model-options.md §12.2）。
+pub(crate) fn with_levels(levels: &[&str]) -> Harness {
+    let levels = levels.iter().map(|level| (*level).to_owned()).collect();
+    built_full(
+        None,
+        (true, SubagentLaunch::default()),
+        machine(Arc::new(UnusedEnvironment)),
+        no_peers(),
+        &[],
+        Arc::new(FixedClock(1_000)),
+        (None, Some(levels)),
+    )
 }
 
 fn built_full(
     gate: Option<Gate>,
-    keep_alive: bool,
+    (keep_alive, launch): (bool, SubagentLaunch),
     machine_env: MachineEnv,
     peers: Arc<dyn rust_cli_kernel_api::peers::PeerMessaging>,
     hidden: &'static [&'static str],
     clock: Arc<dyn rust_cli_kernel_api::clock::Clock>,
-    machines: Option<Arc<dyn rust_cli_kernel_api::env_registry::EnvironmentRegistry>>,
+    (machines, levels): (
+        Option<Arc<dyn rust_cli_kernel_api::env_registry::EnvironmentRegistry>>,
+        Option<Vec<String>>,
+    ),
 ) -> Harness {
     let scope = TaskScope::root("agents-test", |_| {});
     let store = Arc::new(MemoryStore::default());
@@ -488,6 +626,8 @@ fn built_full(
     let seen = queries.seen.clone();
     let absorbed = queries.absorbed.clone();
     let no_boundary = queries.no_boundary.clone();
+    let linger = queries.linger.clone();
+    let viewed = queries.viewed.clone();
     let base: Vec<Arc<dyn Tool>> = ["Bash", "Read", "Edit", "Workflow"]
         .into_iter()
         .map(|name| Arc::new(FakeTool::new(name, true, "")) as Arc<dyn Tool>)
@@ -519,6 +659,9 @@ fn built_full(
             rust_cli_kernel_api::ids::Generation::new(GENERATION),
             ids,
         ),
+        model: Arc::new(
+            rust_cli_kernel_api::testing::ScriptedModel::new(Vec::new()).levels(levels),
+        ),
     };
     let agents = Agents::new(
         ports,
@@ -533,6 +676,7 @@ fn built_full(
             background_prompts: keep_alive,
             // fork 子代理由 TUI 的集成测试与 fork_tests.rs 覆盖（agents.md §8.1）。
             fork: false,
+            launch,
         },
     );
     Harness {
@@ -542,9 +686,12 @@ fn built_full(
         seen,
         absorbed,
         no_boundary,
+        linger,
+        viewed,
         machine: machine(Arc::new(UnusedEnvironment)),
         controller: controller_services(Arc::new(UnusedEnvironment)),
         compactor,
+        ops: Arc::default(),
         _scope: scope,
     }
 }
@@ -557,6 +704,24 @@ impl Harness {
 
     /// 在会话 `session` 的一次运行里调用 `tool`。
     pub(crate) async fn call(&self, session: &str, tool: &str, input: Value) -> ToolOutput {
+        self.call_with(session, tool, input, ParentRun::default())
+            .await
+    }
+
+    /// 同 [`Self::call`]，这次运行另有不许用的工具（session-lifecycle.md §10.15）与附加工作目录（session-dirs.md §3.3）。
+    pub(crate) async fn call_with(
+        &self,
+        session: &str,
+        tool: &str,
+        input: Value,
+        ParentRun {
+            disallowed,
+            directories,
+            preferences,
+            tool_use,
+            mode,
+        }: ParentRun<'_>,
+    ) -> ToolOutput {
         let output = Arc::new(Mutex::new(None));
         let parent = ParentRunner {
             registry: self.agents.registry(),
@@ -565,19 +730,25 @@ impl Harness {
             tool: tool.to_owned(),
             input,
             output: output.clone(),
+            ops: self.ops.clone(),
+            tool_use: tool_use.map(rust_cli_kernel_api::ids::ToolUseId::new),
+            mode,
         };
         let runner = self.agents.track(Arc::new(parent));
         let session = SessionId::new(session);
         self.store
-            .create(rust_cli_kernel_api::store::SessionMeta {
-                id: session.clone(),
-                kind: rust_cli_kernel_api::store::SessionKind::Interactive,
-                parent: None,
-                workspace: workspace(),
-                title: String::new(),
-                trace: rust_cli_kernel_api::ids::TraceId::new(session.as_str()),
-                created_at_ms: 0,
-            })
+            .create(
+                rust_cli_kernel_api::store::SessionMeta {
+                    id: session.clone(),
+                    kind: rust_cli_kernel_api::store::SessionKind::Interactive,
+                    parent: None,
+                    workspace: workspace(),
+                    title: String::new(),
+                    trace: rust_cli_kernel_api::ids::TraceId::new(session.as_str()),
+                    created_at_ms: 0,
+                },
+                rust_cli_kernel_api::testing::no_facts(),
+            )
             .await
             .unwrap();
         // 子会话里的调用带子代理 ID（与主循环相同）：`sess_subagent_<id>` 里的 `<id>`。
@@ -587,6 +758,9 @@ impl Harness {
             .map(rust_cli_kernel_api::ids::AgentId::new);
         let request = QueryRequest {
             agent,
+            disallowed_tools: disallowed.iter().map(|name| (*name).to_owned()).collect(),
+            additional_directories: directories.iter().map(|dir| EnvPath::new(*dir)).collect(),
+            preferences,
             ..QueryRequest::new(
                 session,
                 RunId::new(format!("run_parent_{tool}")),
@@ -602,6 +776,18 @@ impl Harness {
             .await
             .unwrap();
         output.lock_unpoisoned().take().unwrap()
+    }
+
+    /// 后台子代理在自己的任务里跑：让出执行权，直到放行之后的视图至少取了 `count` 次。
+    pub(crate) async fn viewed(&self, count: usize) -> Vec<(SessionId, Option<PermissionMode>)> {
+        for _ in 0..10_000 {
+            let viewed = self.viewed.lock_unpoisoned().clone();
+            if viewed.len() >= count {
+                return viewed;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("the subagent loop did not take the view {count} times");
     }
 
     pub(crate) fn seen(&self) -> Vec<Seen> {

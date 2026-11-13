@@ -1,7 +1,7 @@
 //! 压缩附件里的上下文（docs/specs/rust-cli/compact.md §3.4）。
 //!
 //! 压缩收尾时生成附件：重读的文件之后是计划模式提醒，再是延迟工具、agent、MCP instructions 的清单增量（按保留段
-//! 算），然后是环境段与模型身份（保留段里没有时从压缩前带过来）。这里用与当步
+//! 算），然后是环境段、前端上下文（context.md §15.6）与模型身份（保留段里没有时从压缩前带过来）。这里用与当步
 //! attachment 相同的增量函数生成，compact 经 kernel-api [`PostCompactContext`] 调用（只在主线程的压缩里调，由
 //! compact 决定）。
 
@@ -59,10 +59,12 @@ impl PromptAssembler {
         let facts = self.facts(&request).await;
         if let Some(shown) = self.shown_facts(&request, facts.as_ref()).await {
             out.extend(
-                environment::announce(kept, &shown, &self.config.additional_directories)
+                environment::announce(kept, &shown, &request.additional_directories)
                     .map(|found| self.attachment(environment::SOURCE, found)),
             );
         }
+        // 前端上下文（context.md §15.6）：边界之后重发，紧跟环境段（只在主线程的压缩里调）。
+        out.extend(self.frontend_context(&request, kept));
         out.extend(
             announce::model(kept, &request.selection)
                 .map(|found| self.attachment(announce::MODEL, found)),

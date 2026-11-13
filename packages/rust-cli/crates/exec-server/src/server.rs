@@ -112,6 +112,8 @@ impl Drop for Running {
 pub(crate) struct Route {
     pub epoch: u64,
     pub data: mpsc::Sender<Bytes>,
+    /// 这条连接的 hello 报告的能力位：决定送不送新的流项（remote-exec.md §18.3，现在只有 MCP 的 `reply_lost`）。
+    pub capabilities: Capabilities,
 }
 
 pub(crate) struct Inner {

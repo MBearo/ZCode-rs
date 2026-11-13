@@ -6,6 +6,7 @@
 //!
 //! 不落库：resume 回到会话创建时的目录（tools-more.md D23）。
 
+use rust_cli_kernel_api::admission::Refusal;
 use rust_cli_kernel_api::env::{EnvPath, WorkspaceRef};
 use rust_cli_kernel_api::env_files::PathStyle;
 use rust_cli_kernel_api::ids::CommandId;
@@ -56,9 +57,6 @@ impl Actor {
         root: EnvPath,
         record: Option<LocalCommandRecord>,
     ) -> Ack {
-        if self.busy() {
-            return rejected(BUSY);
-        }
         // 缺陷修复（工作线 F57）：以前按字符串 `==`，没有会话时 runtime 却不分大小写，Windows 上 `/cd c:\work` 回到
         // `C:\Work` 被当成换目录。两处统一用 kernel-api `env_path` 的键（规范化；Windows 上不分大小写）。
         let current = self.meta.workspace.root.as_str();
@@ -86,7 +84,7 @@ impl Actor {
                 }
             } else {
                 if let Err(reason) = self.commit_note(command, note, record).await {
-                    return rejected(reason);
+                    return rejected(Refusal::Failed, reason);
                 }
                 DirectoryOutcome::Moved
             }
@@ -157,9 +155,6 @@ impl Actor {
 
 /// `/cd` 的说明消息的来源标签。
 pub(crate) const NOTE_SOURCE: &str = "rust-cli/cd";
-
-/// 回合进行中改目录的拒绝文字。
-const BUSY: &str = "A turn is in progress — the working directory can only change while the session is idle. Wait for the turn to finish (or interrupt it), then retry.";
 
 #[cfg(test)]
 #[path = "workspace_tests.rs"]

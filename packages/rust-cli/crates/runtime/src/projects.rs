@@ -13,17 +13,14 @@ use rust_cli_kernel_api::panels::{
     ProjectSession, ProjectSessions, SessionActivity, SessionPresence,
 };
 use rust_cli_kernel_api::peers::PeerStatus;
-use rust_cli_kernel_api::session_api::{Command, CommandEnvelope, SessionView};
-use rust_cli_kernel_api::store::{SessionQuery, SessionRecord};
+use rust_cli_kernel_api::session_api::{Command, CommandEnvelope, EndReason, SessionView};
+use rust_cli_kernel_api::store::{SessionQuery, SessionRecord, StoreError};
 
 use super::workspace_sessions::{activity, last_reply};
 use super::*;
 
 /// 盘符 `C:` 的长度。
 const DRIVE_LEN: usize = rust_cli_base::path::DRIVE_PREFIX_LEN;
-
-/// 打开着的会话拒绝删除时的文字（tui-manage.md §10.6）。
-const OPEN_SESSION: &str = "The session is open in this window.";
 
 /// 路径的上一层（按字符串，两种分隔符都认）；已经是根时为 None。
 fn parent(path: &str) -> Option<&str> {
@@ -80,7 +77,11 @@ fn absolute(path: &str) -> bool {
 
 /// 目录现在的 git 分支（tui-panels.md §2.1、D11）：从目录向上找 `.git`；是文件时按 `gitdir:` 找；读 `HEAD` 的
 /// `ref: refs/heads/<名字>`。只经执行环境的 `stat` / `read_file`，不跑 git。UNC 路径不读（同 workspace-trust.md §2.1）。
-async fn branch(files: &dyn Files, environment: &EnvironmentId, root: &EnvPath) -> Option<String> {
+pub(crate) async fn branch(
+    files: &dyn Files,
+    environment: &EnvironmentId,
+    root: &EnvPath,
+) -> Option<String> {
     let workspace = WorkspaceRef {
         environment: environment.clone(),
         root: root.clone(),
@@ -179,7 +180,7 @@ impl LocalKernel {
 
     /// 打开着的会话（不在会话表里时为 None）。加载中、关闭中的先等它稳定（session-lifecycle.md §3.3.1，F33）：
     /// 关闭中的 actor 不再接命令，关完之后才能直接读写存储。
-    async fn open(&self, session: &SessionId) -> Option<Arc<Session>> {
+    pub(crate) async fn open(&self, session: &SessionId) -> Option<Arc<Session>> {
         self.settled(session).await
     }
 
@@ -266,18 +267,22 @@ impl LocalKernel {
         session: &SessionId,
         title: String,
     ) -> Result<(), KernelError> {
-        if let Some(open) = self.open(session).await {
-            let envelope = CommandEnvelope {
-                id: self.ports.ids.command(),
-                command: Command::Rename { title },
-            };
-            return match open.send(envelope).await {
-                rust_cli_kernel_api::session_api::Ack::Rejected { reason } => {
-                    Err(KernelError::Failed { message: reason })
-                }
-                _ => Ok(()),
-            };
-        }
+        let _slot = match self.claim(session).await {
+            table::Claim::Load(slot) => slot,
+            table::Claim::Open(open) => {
+                let envelope = CommandEnvelope {
+                    id: self.ports.ids.command(),
+                    command: Command::Rename { title },
+                };
+                return match open.send(envelope).await {
+                    rust_cli_kernel_api::session_api::Ack::Rejected { reason, .. }
+                    | rust_cli_kernel_api::session_api::Ack::OutcomeUnknown { reason } => {
+                        Err(KernelError::Failed { message: reason })
+                    }
+                    _ => Ok(()),
+                };
+            }
+        };
         self.ports
             .store
             .rename(session, &title)
@@ -285,18 +290,66 @@ impl LocalKernel {
             .map_err(KernelError::from)
     }
 
-    /// 打开着的会话不能删（它的 actor 还会提交）；否则存储软删除。
+    /// 删除（docs/specs/rust-cli/session-facts.md §5）：占住会话表的条目再软删除。打开着的先关掉（中止在跑的回合、不再
+    /// 记录它，同退出；执行环境忘掉它的后台命令），关完再占；删除期间打开它的调用等着条目放开，冷加载看到 NotFound。
+    ///
+    /// 修改（v5 重做 KERNEL-B）：以前打开着的会话拒绝删除（`The session is open in this window.`），v5 要能删打开着的
+    /// 会话（02 §6 的 `session.delete`）。占住条目再删是为了两个竞态：关闭之后 actor 不再提交（草稿的首条输入不会在删除
+    /// 之后落库）；关闭之后、软删除之前不会有人在这个会话上起新的 actor。TUI 不删现在的会话（它在界面上挡，tui-manage.md
+    /// §10 的 ⌃d），行为不变。云端的会话库以前就是先关再删（会话策略的 `DeleteOpen::CloseFirst`）；本机也这样之后两种部署
+    /// 不再不同，这一项策略随之去掉（architecture.md §3）。已删除的会话再删一次由会话库自己处理（幂等），这里不先问。
     pub(crate) async fn delete(&self, session: &SessionId) -> Result<(), KernelError> {
-        if self.open(session).await.is_some() {
-            return Err(KernelError::Failed {
-                message: OPEN_SESSION.to_owned(),
-            });
+        let mut closed = false;
+        let _held = loop {
+            match self.claim(session).await {
+                crate::table::Claim::Open(open) => {
+                    open.close(EndReason::Other).await;
+                    closed = true;
+                }
+                crate::table::Claim::Load(held) => break held,
+            }
+        };
+        match self.ports.store.delete(session).await {
+            // 关掉的是草稿：它没有落库（session-facts.md §4），关掉就是删掉。
+            Err(StoreError::NotFound { .. }) if closed => Ok(()),
+            result => result.map_err(KernelError::from),
         }
-        self.ports
-            .store
-            .delete(session)
-            .await
-            .map_err(KernelError::from)
+    }
+
+    /// 回退文件的预览（session-lifecycle.md §10.53）：打开着的问它的 actor（与回退同一份 checkpoint 清单），否则冷加载，按存储给的消息与
+    /// checkpoint 算（同打开之后 actor 的起始状态）；不启动 actor、不跑 SessionStart。
+    pub(crate) async fn preview(
+        &self,
+        session: &SessionId,
+        target: &rust_cli_kernel_api::ids::MessageId,
+    ) -> Result<Option<rust_cli_kernel_api::rewind_preview::RewindPreview>, KernelError> {
+        if let Some(open) = self.open(session).await {
+            return open.rewind_preview(target).await;
+        }
+        let loaded = self.ports.store.load(session).await?;
+        Ok(rust_cli_session::rewind_preview(
+            self.ports.artifacts.as_ref(),
+            self.ports.environments.as_ref(),
+            &loaded.meta.workspace,
+            &loaded.messages,
+            &loaded.checkpoints,
+            target,
+        )
+        .await)
+    }
+
+    /// 一个回合的文件 diff（session-lifecycle.md §10.45）：打开着的问它的 actor，否则冷加载，按存储给的消息、回合记录与 checkpoint 算（同打开之后
+    /// actor 的起始状态）；不启动 actor、不跑 SessionStart。
+    pub(crate) async fn file_diffs(
+        &self,
+        session: &SessionId,
+        turn: &rust_cli_kernel_api::ids::TurnId,
+    ) -> Result<Vec<rust_cli_kernel_api::session_api::TurnFileDiff>, KernelError> {
+        if let Some(open) = self.open(session).await {
+            return open.turn_file_diffs(turn).await;
+        }
+        let loaded = self.ports.store.load(session).await?;
+        Ok(rust_cli_session::turn_file_diffs(self.ports.artifacts.as_ref(), &loaded, turn).await)
     }
 
     /// 只读快照：打开着的问 actor，否则冷加载（不启动 actor、不跑 SessionStart）。
@@ -305,21 +358,86 @@ impl LocalKernel {
             return open.view().await;
         }
         let loaded = self.ports.store.load(session).await?;
+        Ok(self.cold_view(session, loaded).await)
+    }
+
+    /// 前端冷读只读最后一段的视图（node-store.md §5.6）：打开着的问 actor（整段，子代理读库，同以前）；否则只读最后 `records` 条存储消息（补到回合开头），
+    /// 视图的组法同 [`Self::snapshot`]。
+    pub(crate) async fn tail(
+        &self,
+        session: &SessionId,
+        records: usize,
+    ) -> Result<rust_cli_kernel_api::session_api::SessionTail, KernelError> {
+        if let Some(open) = self.open(session).await {
+            let view = open.view().await?;
+            // 库里没有这个会话（没有独立记录的子会话）时没有子代理（同前端冷读以前的读法）
+            let subagents = match self.ports.store.subagents(session).await {
+                Err(rust_cli_kernel_api::store::StoreError::NotFound { .. }) => Vec::new(),
+                read => read?,
+            };
+            return Ok(rust_cli_kernel_api::session_api::SessionTail {
+                view,
+                subagents,
+                earlier: false,
+            });
+        }
+        let span = rust_cli_kernel_api::store::HistorySpan::Before {
+            floor: None,
+            records,
+        };
+        let range = self.ports.store.range(session, span).await?;
+        Ok(rust_cli_kernel_api::session_api::SessionTail {
+            view: self.cold_view(session, range.loaded).await,
+            subagents: range.subagents,
+            earlier: range.earlier,
+        })
+    }
+
+    /// 冷加载的结果组成视图：模型与模式的缺省、上下文用量、任务清单（整段与范围读同一个组法）。
+    async fn cold_view(
+        &self,
+        session: &SessionId,
+        loaded: rust_cli_kernel_api::store::LoadedSession,
+    ) -> SessionView {
         let execution = loaded.mode.map_or_else(
             || self.defaults.mode.into(),
             |mode| rust_cli_kernel_api::permission::ExecutionState::from_parts(mode, loaded.plan),
         );
-        Ok(SessionView {
+        let selection = loaded
+            .model
+            .unwrap_or_else(|| self.defaults.selection.current());
+        SessionView {
             plan: execution.plan,
+            // 修 bug（PROJ-GAPS-2，§10.49）：以前冷快照不算上下文用量，由它建的投影首个快照没有窗口与已用 token。打开之后会话 actor 按
+            // 模型侧的历史与会话的模型经同一个压缩模块算（`context_occupancy`），这里用同样的两样，所以冷读与打开之后同值。
+            context_usage: self.compactor.context_usage(&loaded.messages, &selection),
+            // 修 bug（RUST-SESSION，session-lifecycle.md §10.1、§10.13）：以前冷快照丢了回合记录，前端冷读出的行都不属于任何
+            // 回合，与活会话的行对不上。回合记录与消息同一次读出，原样带上。
+            turns: loaded.turns,
+            // 输入记录同样随快照（§10.14）：冷读的行与活会话带同样的附件。
+            inputs: loaded.inputs,
+            // 修 bug（ROW-SOURCE，§10.30）：输入的消息与它的命令也要随快照，否则冷读的用户行给不出与活会话相同的命令。
+            sources: loaded.sources,
+            // 修 bug（PROJ-GAPS，§10.33）：工具结果的输出头部也要随快照，否则由冷快照建的投影只有给模型的文字。
+            output_heads: loaded.output_heads,
+            // 修 bug（TOOL-TIME，§10.37）：工具调用的起止也要随快照，否则由冷快照建的投影的工具行没有时刻（子代理的子会话只经冷快照建）。
+            tool_times: loaded.tool_times,
+            // ExitPlanMode 拿给用户批准的计划（PROJ-FACTS，§10.43）：由冷快照建的投影里，计划行与活会话同样带计划文字。
+            plans: loaded.plans,
+            // 撤销过文件改动的回合（session-lifecycle.md §10.54）：与打开着的会话 actor 同一个换法
+            reverted: rust_cli_session::reverted_prompts(&loaded.reverted),
+            // 修 bug（SMALL-6，agents.md §7.2，K-S9）：以前冷快照不带任务清单，冷读的 `state.plan` 一直是空的。与打开之后会话 actor 的
+            // 视图同一个函数读清单文件，所以冷读与活会话同值。
+            tasks: self.agents.task_list(session).await,
             ..SessionView::new(
                 loaded.meta, // 显示用的历史：压缩点之前只供显示的消息接上模型侧的历史（工作线 F102，compact.md §5.1）。
-                [loaded.earlier, loaded.messages].concat(),
-                loaded
-                    .model
-                    .unwrap_or_else(|| self.defaults.selection.current()),
+                // 缺陷修复（MEM-V5，performance.md §13）：以前 `concat` 把整份历史（带工具的全文）复制一份，打开长会话时与读出的那份同时在内存里；
+                // 两段都是这里拥有的，接上即可
+                loaded.earlier.into_iter().chain(loaded.messages).collect(),
+                selection,
                 execution.mode,
             )
-        })
+        }
     }
 }
 

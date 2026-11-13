@@ -131,6 +131,136 @@ async fn boundary_and_summary_become_one_node_summary_message() {
     }
 }
 
+/// Node 压缩时另写的时间线记录（compact.md §6，重做线 EXP-DEFECTS-5）：摘要之前一条 timeline_event 的 assistant，带 `context_compaction` 的
+/// timeline part 与带 `timelineStatus` 的 compaction part；三个 part 共用一个 operationId，`tail_start_id` 是压缩时最后一条对话消息。
+/// Node 的 v4 冷读只从这条记录合成压缩标记；以前 rust 不写，回到 Node 之后时间线上没有压缩标记。冷读的消息不变（它没有内容）。
+#[tokio::test]
+async fn a_compaction_also_writes_the_node_timeline_record() {
+    let t = TestStore::new();
+    started(&t, "sess_1").await;
+    for fact in [
+        user("msg_u1", "first"),
+        assistant("msg_a1", vec![text("one")], None),
+        user("msg_u2", "second"),
+        assistant("msg_a2", vec![text("two")], None),
+    ] {
+        t.store
+            .commit(&sid(), batch(None, vec![fact]))
+            .await
+            .unwrap();
+    }
+    let facts = vec![
+        appended(boundary(Some(("msg_a2", "msg_a2")))),
+        appended(summary()),
+        appended(file_attachment()),
+    ];
+    t.store.commit(&sid(), batch(None, facts)).await.unwrap();
+
+    let rows = t.rows("select id, data from message where session_id = 'sess_1' order by sequence");
+    let ids: Vec<&str> = rows.iter().map(|row| row[0].as_str().unwrap()).collect();
+    let timeline_id = ids[4];
+    assert_eq!(&ids[..4], ["msg_u1", "msg_a1", "msg_u2", "msg_a2"]);
+    assert_eq!(&ids[5..], ["msg_s", "msg_f"]);
+    let info: Value = serde_json::from_str(rows[4][1].as_str().unwrap()).unwrap();
+    assert_eq!(info["role"], "assistant");
+    assert_eq!(info["parentID"], "msg_a2");
+    assert_eq!(info["finish"], "completed");
+    assert_eq!(
+        info["semantics"],
+        json!({"origin": "system", "kind": "timeline_event", "uiVisibility": "visible",
+            "providerVisibility": "hidden", "transcriptVisibility": "visible"})
+    );
+    // part 的 id 在列里，不在 data 里
+    let parts = json_rows(
+        &t,
+        &format!(
+            "select json_set(data, '$.id', id) from part where message_id = '{timeline_id}' order by sequence"
+        ),
+    );
+    let [timeline, compaction] = parts.as_slice() else {
+        panic!("{parts:?}");
+    };
+    let operation = timeline["operationId"].as_str().unwrap();
+    assert!(operation.starts_with("cmp_"), "{operation}");
+    assert_eq!(timeline["type"], "timeline");
+    assert_eq!(
+        (
+            &timeline["timelineType"],
+            &timeline["display"],
+            &timeline["status"]
+        ),
+        (
+            &json!("context_compaction"),
+            &json!("separator"),
+            &json!("completed")
+        )
+    );
+    assert_eq!(
+        (
+            &timeline["trigger"],
+            &timeline["phase"],
+            &timeline["compactReason"]
+        ),
+        (
+            &json!("manual"),
+            &json!("standalone_turn"),
+            &json!("user_requested")
+        )
+    );
+    assert_eq!(
+        (
+            &timeline["boundaryId"],
+            &timeline["summaryMessageId"],
+            &timeline["preCompactTokenCount"]
+        ),
+        (&json!("msg_b"), &json!("msg_s"), &json!(1234))
+    );
+    assert_eq!(compaction["type"], "compaction");
+    assert_eq!(
+        timeline["id"].as_str().unwrap(),
+        format!("{}_timeline", compaction["id"].as_str().unwrap())
+    );
+    assert_eq!(compaction["operationId"], operation);
+    assert_eq!(
+        (
+            &compaction["timelineStatus"],
+            &compaction["timelineDisplay"],
+            &compaction["replace"],
+            &compaction["auto"]
+        ),
+        (
+            &json!("completed"),
+            &json!("separator"),
+            &json!(true),
+            &json!(false)
+        )
+    );
+    assert_eq!(
+        (
+            &compaction["boundaryId"],
+            &compaction["summaryMessageId"],
+            &compaction["tail_start_id"]
+        ),
+        (&json!("msg_b"), &json!("msg_s"), &json!("msg_a2"))
+    );
+    assert!(compaction.get("compactBoundary").is_none());
+    // 摘要的 compaction part：同一个 operationId 与 tail_start_id；边界不变（行数按写时间线之前算）
+    let summary_part = json_rows(
+        &t,
+        "select data from part where message_id = 'msg_s' and json_extract(data, '$.type') = 'compaction'",
+    )
+    .remove(0);
+    assert_eq!(summary_part["operationId"], operation);
+    assert_eq!(summary_part["tail_start_id"], "msg_a2");
+    assert_eq!(summary_part["compactBoundary"]["summarizedMessageCount"], 3);
+
+    let loaded = t.store.load(&sid()).await.unwrap();
+    let ids: Vec<&str> = loaded.messages.iter().map(|m| m.id().as_str()).collect();
+    assert_eq!(ids, ["msg_b", "msg_s", "msg_a2", "msg_f"]);
+    let earlier: Vec<&str> = loaded.earlier.iter().map(|m| m.id().as_str()).collect();
+    assert_eq!(earlier, ["msg_u1", "msg_a1", "msg_u2"]);
+}
+
 #[tokio::test]
 async fn a_tool_result_tail_maps_to_its_assistant_row() {
     let t = TestStore::new();

@@ -54,6 +54,8 @@ pub enum Request {
     Replies(Vec<String>),
     /// 这个会话算看过（§1.2）。
     Seen(String),
-    /// ⇥ 选的分组（`puffin-tui/cockpit.json`）。
-    RememberGrouping(bool),
+    /// 任务列表的偏好变了（⇥ 选的分组、设置里 ← 打开任务列表的开关）：runner 按 `App` 里的两个值整份写
+    /// `puffin-tui/cockpit.json`（tui-cockpit.md §3.6）。
+    /// 任务列表的偏好改了（哪一样，写不成时说它，`preferences.rs`）：整份写 `cockpit.json`。
+    RememberCockpit(crate::ui::preferences::Pref),
 }

@@ -34,6 +34,26 @@ pub(crate) enum Item {
     Flush(oneshot::Sender<()>),
 }
 
+/// 生命周期与正常情况记成 info / warn 的依赖库（logging.md §3）：它们的 info、warn 当作 debug，发布构建不落盘；error
+/// 照原级别。rmcp 是 ext 的 MCP 会话层：连接的失败由 ext 自己记，它每条连接的 info 与回 `-32601` 时的 warn 不进生产日志。
+const QUIET_LIBRARIES: &[&str] = &["rmcp"];
+
+/// 写进日志的级别：[`QUIET_LIBRARIES`] 的 info、warn 是 debug，其余照原级别。
+fn written_level(metadata: &Metadata<'_>) -> Level {
+    let level = *metadata.level();
+    let target = metadata.target();
+    let quiet = QUIET_LIBRARIES.iter().any(|library| {
+        target
+            .strip_prefix(library)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+    });
+    if quiet && (level == Level::INFO || level == Level::WARN) {
+        Level::DEBUG
+    } else {
+        level
+    }
+}
+
 /// 开发构建写 debug，发布构建写 info（logging.md §3）。
 pub(crate) fn default_level() -> LevelFilter {
     if cfg!(debug_assertions) {
@@ -112,7 +132,7 @@ impl Subscriber for FileSubscriber {
     }
 
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        metadata.is_event() && *metadata.level() <= self.max
+        metadata.is_event() && written_level(metadata) <= self.max
     }
 
     fn max_level_hint(&self) -> Option<LevelFilter> {
@@ -131,7 +151,11 @@ impl Subscriber for FileSubscriber {
         let metadata = event.metadata();
         let mut fields = Fields::default();
         event.record(&mut fields);
-        let line = fields.line(self.clock.now_ms(), *metadata.level(), metadata.target());
+        let line = fields.line(
+            self.clock.now_ms(),
+            written_level(metadata),
+            metadata.target(),
+        );
         if self.sender.try_send(Item::Line(line)).is_err() {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }

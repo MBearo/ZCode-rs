@@ -19,10 +19,12 @@
 use std::collections::HashMap;
 
 use rust_cli_base::secret::RedactedString;
+use rust_cli_kernel_api::external_accounts::AccountGrants;
 use rust_cli_kernel_api::model::ModelError;
 use serde_json::{Map, Value, json};
 
 use rust_cli_base::js::string::trim as js_trim;
+use rust_cli_base::js::uri::encode_uri_component;
 
 use crate::credentials::Credentials;
 use crate::personal::PersonalAccount;
@@ -33,6 +35,10 @@ use rust_cli_base::account::Family;
 
 pub(crate) const INDIVIDUAL_CODING_PLAN: &str = "individual-coding-plan";
 pub(crate) const TEAM_CODING_PLAN: &str = "team-coding-plan";
+/// 闲时与高速卡的账号模式：凭据只在这一轮的执行材料里，不是套餐的凭据（platform.md §12.2）。
+pub(crate) const PER_TURN_MODES: [&str; 2] = ["off-peak", "highspeed"];
+/// 这一轮没有执行材料时的错误码（Node 的 `ModelRequestAuthMissing`）。
+pub(crate) const MODEL_REQUEST_AUTH_MISSING: &str = "model_request_auth_missing";
 /// bigmodel 旧版本可能把它误写进 OAuth access token（App 的防御）。
 pub(crate) const ZCODE_JWT_KEY: &str = "zcodejwttoken";
 
@@ -62,19 +68,6 @@ pub(crate) fn oauth_key(family: &str) -> &'static str {
     } else {
         "oauth:bigmodel:access_token"
     }
-}
-
-/// JS `encodeURIComponent`：保留 `A-Z a-z 0-9 - _ . ! ~ * ' ( )`，其余按 UTF-8 百分号编码。
-pub(crate) fn encode_uri_component(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
-            out.push(char::from(byte));
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
 }
 
 /// 独立 CLI 支持的账号 provider（个人 Coding Plan）。
@@ -212,6 +205,24 @@ pub(crate) fn overlay(builtin: &Value, view: &AccountView<'_>) -> AccountLayer {
         providers,
         states: Map::new(),
     }
+}
+
+/// 外部账号层的一份写成解析器的账号 overlay（platform.md §12.2）：每个 provider 的 `access.entitled` 与模型白名单
+/// （`builtinModelIds` 整个替换），当前连接进 `states`。没有给出的账号 provider 由解析器按不授权处理。
+pub(crate) fn external_overlay(grants: &AccountGrants) -> AccountLayer {
+    let mut providers = Map::new();
+    let mut states = Map::new();
+    for (id, grant) in grants {
+        let mut layer = json!({"access": {"type": "zhipu-account", "entitled": grant.entitled}});
+        if let Some(models) = &grant.models {
+            layer["builtinModelIds"] = json!(models);
+        }
+        providers.insert(id.clone(), layer);
+        if let Some(current) = grant.current {
+            states.insert(id.clone(), json!({ "current": current }));
+        }
+    }
+    AccountLayer { providers, states }
 }
 
 /// `oauth:<family>:user_info` 的 profile id（App `OAuthCredentialRepo.loadUserProfile` 的 `id`，platform.md §9.8）。

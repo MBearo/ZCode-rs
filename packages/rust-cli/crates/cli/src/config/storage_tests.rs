@@ -8,16 +8,17 @@ fn object(value: Value) -> Map<String, Value> {
     value.as_object().cloned().unwrap()
 }
 
-fn layers<'a>(user: &'a Map<String, Value>, projects: &'a [Map<String, Value>]) -> Vec<Layer<'a>> {
+/// 用户级与之后的层（`--settings`）。项目文件读进来时已经不带存储键（config.md §1.1，投影见 `files_tests.rs`）。
+fn layers<'a>(user: &'a Map<String, Value>, later: &'a [Map<String, Value>]) -> Vec<Layer<'a>> {
     std::iter::once(Layer {
         source: RuleSource::UserSettings,
         object: user,
         path: "user",
     })
-    .chain(projects.iter().map(|object| Layer {
-        source: RuleSource::ProjectSettings,
+    .chain(later.iter().map(|object| Layer {
+        source: RuleSource::CliArg,
         object,
-        path: "project",
+        path: "--settings",
     }))
     .collect()
 }
@@ -32,7 +33,7 @@ fn env(pairs: &[(&str, &str)]) -> rust_cli_base::secret::EnvSnapshot {
 #[test]
 fn the_storage_dir_follows_the_layers_and_the_environment() {
     let user = object(json!({"storage": {"dir": "~/u"}}));
-    let projects = [object(json!({"storage": {"dir": "p"}}))];
+    let later = [object(json!({"storage": {"dir": "p"}}))];
     let dir = |layers: &[Layer<'_>], env: &rust_cli_base::secret::EnvSnapshot| {
         StorageLayers::from_layers(layers, env).dir
     };
@@ -46,7 +47,7 @@ fn the_storage_dir_follows_the_layers_and_the_environment() {
     );
     assert_eq!(
         dir(
-            &layers(&user, &projects),
+            &layers(&user, &later),
             &rust_cli_base::secret::EnvSnapshot::default()
         )
         .as_deref(),
@@ -54,12 +55,12 @@ fn the_storage_dir_follows_the_layers_and_the_environment() {
     );
     let set = env(&[("ZCODE_STORAGE_DIR", "/srv/zcode")]);
     assert_eq!(
-        dir(&layers(&user, &projects), &set).as_deref(),
+        dir(&layers(&user, &later), &set).as_deref(),
         Some("/srv/zcode")
     );
     // Node 的 merge 跳过空值：空的环境变量不覆盖配置文件。
     let blank = env(&[("ZCODE_STORAGE_DIR", "")]);
-    assert_eq!(dir(&layers(&user, &projects), &blank).as_deref(), Some("p"));
+    assert_eq!(dir(&layers(&user, &later), &blank).as_deref(), Some("p"));
     let empty = Map::new();
     assert_eq!(
         dir(
@@ -73,7 +74,7 @@ fn the_storage_dir_follows_the_layers_and_the_environment() {
 #[test]
 fn the_session_db_path_follows_the_layers_and_the_last_env_name() {
     let user = object(json!({"storage": {"sessionDbPath": "~/u.sqlite"}}));
-    let projects = [object(json!({"storage": {"sessionDbPath": "p.sqlite"}}))];
+    let later = [object(json!({"storage": {"sessionDbPath": "p.sqlite"}}))];
     let db = |layers: &[Layer<'_>], env: &rust_cli_base::secret::EnvSnapshot| {
         StorageLayers::from_layers(layers, env).session_db_path
     };
@@ -87,7 +88,7 @@ fn the_session_db_path_follows_the_layers_and_the_last_env_name() {
     );
     assert_eq!(
         db(
-            &layers(&user, &projects),
+            &layers(&user, &later),
             &rust_cli_base::secret::EnvSnapshot::default()
         )
         .as_deref(),
@@ -99,7 +100,7 @@ fn the_session_db_path_follows_the_layers_and_the_last_env_name() {
         ("ZCODE_SESSION_DB", "/b.sqlite"),
     ]);
     assert_eq!(
-        db(&layers(&user, &projects), &both).as_deref(),
+        db(&layers(&user, &later), &both).as_deref(),
         Some("/b.sqlite")
     );
     let reversed = env(&[
@@ -107,9 +108,9 @@ fn the_session_db_path_follows_the_layers_and_the_last_env_name() {
         ("ZCODE_SESSION_DB_PATH", "/a.sqlite"),
     ]);
     assert_eq!(
-        db(&layers(&user, &projects), &reversed).as_deref(),
+        db(&layers(&user, &later), &reversed).as_deref(),
         Some("/a.sqlite")
     );
-    let settings = StorageLayers::from_layers(&layers(&user, &projects), &both);
+    let settings = StorageLayers::from_layers(&layers(&user, &later), &both);
     assert_eq!(settings.settings().session_db_path, Some("/b.sqlite"));
 }

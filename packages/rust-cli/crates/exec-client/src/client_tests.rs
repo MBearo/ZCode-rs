@@ -64,7 +64,8 @@ async fn a_call_is_answered_and_its_reply_is_acked() {
         let hello = peer.handshake("exec-1", Capabilities::ports()).await;
         assert_eq!(hello.epoch, 1);
         assert_eq!(hello.client_instance, "client-1");
-        assert_eq!(hello.capabilities, Capabilities::ports());
+        // 端口的名字与认得的新流项（v5r-mcp3 的 `mcp_reply_lost`，remote-exec.md §18.3）。
+        assert_eq!(hello.capabilities, Capabilities::client());
         assert_eq!(hello.heartbeat_ms, Some(30_000));
         let (header, _) = peer.request().await;
         assert_eq!(header.call, 1);

@@ -7,11 +7,11 @@
 //! 整层在板上（`pick::layer`），板下面一行是按键提示（Puffin 状态栏的槽，第 3 列起）。
 //!
 //! 与旧画法的不同（tui-kit.md §6 登记）：没有顶上的强调色 `─` 线、`› ` 指针与底色条、`1.` 的序号（数字键照旧直选）、绿色
-//! 的 ` ✔`（改为 fg3 的 `current`）；`/mode` 每个模式一行（名字、说明），名字不按模式着色；窗口最多 7 行（`/theme` 9 行）。
+//! 的 ` ✔`（改为 fg3 的 `current`；`/model` 2026-11-12 起是名字前面紧贴的 ok 色 `✓`）；`/mode` 每个模式一行（名字、说明），名字不按模式着色；窗口最多 7 行（`/theme` 9 行）。
 use rust_cli_tui_kit::app::element::Element;
 use rust_cli_tui_kit::app::widgets::model_picker::effort_bars_said;
 use rust_cli_tui_kit::render::width::string_width;
-use rust_cli_tui_kit::render::{Span, StyledLine};
+use rust_cli_tui_kit::render::{Span, Style, StyledLine};
 
 use super::{ListView, Purpose};
 use crate::ui::i18n::Lang;
@@ -22,11 +22,44 @@ use crate::ui::pick::{self, WINDOW, chosen, desc_style, name_style, pad, row};
 pub const THEME_WINDOW: usize = 9;
 /// 名字列最宽算到这么多格（再多的名字被说明顶出去）。
 const NAME_MAX: usize = 40;
-/// 窄于这么多列时模型列表没有 provider 列（Puffin `PICKER_NARROW`）。
+/// 窄于这么多列时模型列表的 provider 列至多屏宽的三分之一（以前照 Puffin `PICKER_NARROW` 整列不写）。
 const PICKER_NARROW: usize = 64;
 /// provider 名最多这么多格。Puffin 的 `PROVIDER_MAX` 是 20；旧界面放宽到 40（tui-kit.md §6）：团队套餐的名字
 /// （`BigModel Team Plan · 团队 A`）截到 20 格后各团队一模一样，选不出要的团队。
 const PROVIDER_MAX: usize = 40;
+/// 窄于 [`PICKER_NARROW`] 时 provider 列至多屏宽的几分之一。
+const NARROW_PROVIDER_SHARE: usize = 3;
+/// 在用的模型名前面紧贴的记号与它后面的空格：画在 provider 列末尾的格子里，不多占列。
+pub const CURRENT_MARK: &str = "✓ ";
+
+/// 模型选择器的 provider 列（`/model` 与设置页的缺省模型共用，tui-kit.md §6「`/model` 的供应商」）：返回（名字至多几格，
+/// 列宽）。列总在；窄于 [`PICKER_NARROW`] 时名字至多屏宽的 [`NARROW_PROVIDER_SHARE`] 分之一；列宽是名字再空三格。
+pub fn provider_column(widest: usize, width: usize) -> (usize, usize) {
+    let cap = if width < PICKER_NARROW {
+        PROVIDER_MAX.min(width / NARROW_PROVIDER_SHARE)
+    } else {
+        PROVIDER_MAX
+    };
+    (cap, widest.min(cap) + 3)
+}
+
+/// provider 列的一格（模型的一行开头）：在用的模型在列末尾的两格里写 ok 色的 [`CURRENT_MARK`]。
+pub fn provider_cell(
+    name: &str,
+    width: usize,
+    current: bool,
+    ok: rust_cli_tui_kit::render::Color,
+    fg3: Style,
+) -> Vec<Span> {
+    if current {
+        vec![
+            Span::new(pad(name, width - string_width(CURRENT_MARK)), fg3),
+            Span::new(CURRENT_MARK, Style::fg(ok)),
+        ]
+    } else {
+        vec![Span::new(pad(name, width), fg3)]
+    }
+}
 
 /// 名字一列、说明一列的一行（Puffin `/mode`、`/export`、`/theme` 的行）：名字补到 `name_width`，`tag` 是 fg3 的
 /// `   current` / `   on` 一类的尾巴。
@@ -56,8 +89,10 @@ pub struct ModelRow<'a> {
 }
 
 /// 模型选择器的行（Puffin `picker_rows`）：选中的周围最多 `window` 行的模型，然后是档位行（kit `effort_bars_said`：档位的名字
-/// 换了 `efforts.2` tick 之后从板上淡入）。`widest_provider` 是整个目录里最宽的 provider 名；`current` 是 `current` 一词；
-/// `effort` 是档位行的标签。
+/// 换了 `efforts.2` tick 之后从板上淡入）。`widest_provider` 是整个目录里最宽的 provider 名；`effort` 是档位行的标签。
+///
+/// 2026-11-12 起（用户要求）：provider 一列总在，窄时至多屏宽的三分之一（“太窄了就不显示供应商了……一定要显示供应商的名字，
+/// 不然怎么选”）；在用的模型不在行尾写 `current`，名字前面紧贴 ok 色的 `✓`，画在 provider 一列末尾的两格里，不多占列。
 #[allow(clippy::too_many_arguments, reason = "Puffin 的选择器的全部输入")]
 pub fn model_rows(
     ink: &Ink,
@@ -71,12 +106,7 @@ pub fn model_rows(
     efforts: (&[String], Option<usize>, i64),
 ) -> Vec<Element> {
     let theme = &ink.theme;
-    let pw = if width < PICKER_NARROW {
-        0
-    } else {
-        widest_provider.min(PROVIDER_MAX) + 3
-    };
-    let nw = models.iter().map(|m| string_width(m.id)).max().unwrap_or(0) + 3;
+    let (cap, pw) = provider_column(widest_provider, width);
     let sel = selected.min(models.len().saturating_sub(1));
     let (from, n) = pick::window(sel, models.len(), window);
     // Puffin 的 `more` 总在前面放 provider 列宽的空格（窄时是空段）。
@@ -93,36 +123,23 @@ pub fn model_rows(
     for i in from..from + n {
         let m = &models[i];
         let group = i == from || models[i - 1].provider != m.provider;
-        let mut spans = Vec::new();
-        if pw > 0 {
-            let name = if group {
-                pick::clip(m.provider, PROVIDER_MAX)
-            } else {
-                String::new()
-            };
-            spans.push(Span::new(pad(&name, pw), theme.fg3));
-        }
+        let name = if group {
+            pick::clip(m.provider, cap)
+        } else {
+            String::new()
+        };
+        let mut spans = provider_cell(&name, pw, m.current, theme.ok, theme.fg3);
         if i == sel {
             spans.push(Span::new(m.id.to_owned(), chosen(ink)));
         } else {
             spans.extend(pick::matched(ink, m.id, filter));
-        }
-        if m.current {
-            spans.push(Span::plain(
-                " ".repeat(nw.saturating_sub(string_width(m.id))),
-            ));
-            spans.push(Span::new(words.current.to_owned(), theme.fg3));
         }
         rows.push(row(spans));
     }
     if from + n < models.len() {
         rows.push(more(format!("↓ {} more", models.len() - from - n)));
     }
-    let label = if pw == 0 {
-        format!("{} ", words.effort)
-    } else {
-        pad(words.effort, pw - 1)
-    };
+    let label = pad(words.effort, pw - 1);
     let mut effort = vec![Span::new(label, theme.fg3)];
     effort.extend(effort_bars_said(
         theme,
@@ -138,7 +155,6 @@ pub fn model_rows(
 /// 模型选择器里的词（中英文）。
 #[derive(Clone, Copy)]
 pub struct ModelWords<'a> {
-    pub current: &'a str,
     pub effort: &'a str,
     pub no_effort: &'a str,
 }
@@ -147,12 +163,10 @@ impl ModelWords<'static> {
     pub fn of(lang: Lang) -> Self {
         match lang {
             Lang::En => ModelWords {
-                current: "current",
                 effort: "Effort",
                 no_effort: "No effort setting for this model.",
             },
             Lang::Zh => ModelWords {
-                current: "当前",
                 effort: "推理档位",
                 no_effort: "这个模型没有推理档位。",
             },

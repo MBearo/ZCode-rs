@@ -4,14 +4,21 @@
 //! agent 类型（`Kernel::agent_definitions`，agents.md §8 的 PT 增量）。
 
 use rust_cli_agents::{AgentDefinition, AgentSource};
-use rust_cli_kernel_api::catalog::{AgentInfo, AgentOrigin, CatalogQuery, SessionCatalog};
-use rust_cli_kernel_api::env::WorkspaceRef;
+use rust_cli_ext::PluginSet;
+use rust_cli_kernel_api::catalog::{
+    AgentInfo, AgentOrigin, CatalogQuery, PluginInfo, PluginLoadError, SessionCatalog,
+};
+use rust_cli_kernel_api::env::{EnvPath, WorkspaceRef};
 use rust_cli_kernel_api::tool_names::TOOL_SEARCH;
 use rust_cli_kernel_api::tool_search::{model_order, search_applies, visible_tools};
 
 use crate::usage::UsageAnalyzer;
 
-pub(crate) async fn catalog(usage: &UsageAnalyzer, query: &CatalogQuery) -> SessionCatalog {
+pub(crate) async fn catalog(
+    usage: &UsageAnalyzer,
+    query: &CatalogQuery,
+    (additional, plugins): (&[EnvPath], &PluginSet),
+) -> SessionCatalog {
     let capabilities = usage.model.capabilities(&query.selection).await;
     let snapshot = usage.tools.snapshot(&query.session).tools;
     let mut tools = visible_tools(snapshot, capabilities.as_ref());
@@ -21,16 +28,17 @@ pub(crate) async fn catalog(usage: &UsageAnalyzer, query: &CatalogQuery) -> Sess
         tools.retain(|tool| tool.name() != TOOL_SEARCH);
     }
     tools.sort_by(|left, right| model_order(left.as_ref(), right.as_ref()));
+    // `-p` 的 system/init（headless.md §3.3）：会话起始的附加目录就是内核缺省（session-dirs.md §3.3）。
     let agents = usage
         .agents
-        .definitions(&query.workspace)
+        .definitions(&query.workspace, additional)
         .await
         .into_iter()
         .map(|agent| agent.agent_type)
         .collect();
     let skills = usage
         .skills
-        .skills(&query.workspace)
+        .skills(&query.workspace, additional)
         .await
         .iter()
         .filter(|skill| skill.user_invocable)
@@ -40,14 +48,38 @@ pub(crate) async fn catalog(usage: &UsageAnalyzer, query: &CatalogQuery) -> Sess
         tools: tools.iter().map(|tool| tool.name().to_owned()).collect(),
         agents,
         skills,
+        plugins: plugins
+            .plugins()
+            .iter()
+            .map(|plugin| PluginInfo {
+                name: plugin.name().to_owned(),
+                path: plugin.dir().to_owned(),
+                source: plugin.id().to_owned(),
+                version: plugin.version(),
+            })
+            .collect(),
+        plugin_errors: plugins
+            .errors()
+            .iter()
+            .map(|error| PluginLoadError {
+                plugin: error.plugin.clone(),
+                kind: error.kind.as_str().to_owned(),
+                message: error.message.clone(),
+                path: error.path.clone(),
+            })
+            .collect(),
     }
 }
 
-/// 工作区的 agent 类型，顺序同 agent 目录（与 [`catalog`] 的 `agents` 同一来源）。
-pub(crate) async fn agents(usage: &UsageAnalyzer, workspace: &WorkspaceRef) -> Vec<AgentInfo> {
+/// 工作区的 agent 类型，顺序同 agent 目录（与 [`catalog`] 的 `agents` 同一来源）；附加目录是内核缺省（不要会话）。
+pub(crate) async fn agents(
+    usage: &UsageAnalyzer,
+    workspace: &WorkspaceRef,
+    additional: &[EnvPath],
+) -> Vec<AgentInfo> {
     usage
         .agents
-        .definitions(workspace)
+        .definitions(workspace, additional)
         .await
         .iter()
         .map(agent_info)

@@ -1,15 +1,9 @@
-//! 远端机器的英文（设置的 Machines 段；照抄 Puffin `shell/kept/machine_words.rs`，两套界面不能互相依赖）。设置页同 Puffin
-//! 只有英文（tui-kit.md §4.3）。
+//! 远端机器的英文（照抄 Puffin `shell/kept/machine_words.rs`，两套界面不能互相依赖）。界面上的字经 `i18n_machines`（英文是
+//! 这里的，中文是它的译文）；设置的 Machines 段 2026-11-12 起也经它（tui-kit.md §4.5「语言」），这里只给它没有另写的英文。
 use rust_cli_base::names::{DOT_DIR, EXECUTOR_HOME, UNIX_EXECUTABLE};
 use rust_cli_kernel_api::metering::format_duration;
 
 use crate::machines::{ConnectStep, MachineFailure, MachineStatus};
-
-/// 列表的字在 kit 的 `machine_rows` 里（docs/specs/rust-cli/tui-kit.md §4.4 K4），这里原路径转出。
-pub use rust_cli_tui_kit::app::widgets::machine_rows::{
-    ADD, COULD_NOT_CONNECT, ENV_NOT_REFRESHED, NOT_CONNECTED, REMOTE_HOME,
-};
-pub const UNAVAILABLE: &str = "Remote machines aren't available here.";
 
 pub fn executor(version: &str) -> String {
     format!("executor {version}")
@@ -22,27 +16,6 @@ pub fn os_name(os: &str) -> String {
         "macos" => "macOS".to_owned(),
         "windows" => "Windows".to_owned(),
         other => other.to_owned(),
-    }
-}
-
-/// 列表与设置的段里行尾的状态词（就绪写延迟，另算）。
-pub fn state_word(status: &MachineStatus) -> &'static str {
-    match status {
-        MachineStatus::Ready => "connected",
-        MachineStatus::Connecting(step) => step_word(*step),
-        MachineStatus::Reconnecting { .. } => "reconnecting",
-        MachineStatus::Failed(_) => COULD_NOT_CONNECT,
-        MachineStatus::Disconnected => NOT_CONNECTED,
-    }
-}
-
-/// 第一次连接的这一步（F98、F100，remote-exec.md §21.3）。
-pub fn step_word(step: ConnectStep) -> &'static str {
-    match step {
-        ConnectStep::Checking => "checking",
-        ConnectStep::Downloading => "downloading the executor",
-        ConnectStep::Uploading { .. } => "uploading the executor",
-        ConnectStep::Handshaking => "handshaking",
     }
 }
 
@@ -78,11 +51,6 @@ pub fn action_word(status: &MachineStatus) -> &'static str {
 /// 字节数按 MiB 四舍五入、至少 1。
 fn megabytes(bytes: u64) -> u64 {
     ((bytes + (1 << 19)) >> 20).max(1)
-}
-
-/// 重连中的倒计时（F96）：`next try in 12s`；正在连时没有。
-pub fn next_try(left_ms: Option<u64>) -> Option<String> {
-    left_ms.map(|ms| format!("next try in {}", crate::ui::retry_status::countdown(ms)))
 }
 
 /// 列表里重连中的机器的第三行：最近一次的原因（F96）。

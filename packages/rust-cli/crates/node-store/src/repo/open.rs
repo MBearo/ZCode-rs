@@ -141,7 +141,7 @@ impl Runner<'_> {
         // 缺陷修复（修复线 F12，双进程迁移竞争）：原来按预检的 `kind == "upgrade"` 拒绝。预检在等写锁之前读库，等锁
         // 期间旧版 Node 可能已建表、补了它知道的迁移并提交，预检的结论过期，结果在已有业务表的库上直接补迁移。Node
         // 在 `migrateExclusive` 的事务里按当时的表决定备份（`createMigrationBackup`）；这里同样在事务里重新判定。
-        if !pending.is_empty() && self.has_data().map_err(|a| a.error)? {
+        if self.needs_backup(&pending).map_err(|a| a.error)? {
             let ids: Vec<&str> = pending.iter().map(|m| m.id).collect();
             return Err(StartupError::new(
                 "backup_required",
@@ -271,6 +271,32 @@ impl Runner<'_> {
     }
 
     /// 库里有账本以外的表（Node `inspectMigrationKind` 的 `hasDataTables`）。
+    /// Node `createMigrationBackup` 的判据：要补的迁移动到的表（`touchedTables`）有一张已经存在，Node 就先备份再补；一张都不存在时不备份
+    /// （全新库，或只建新表的迁移，例：0024 的库补 0025）。本工程没有实现备份，前一种拒绝（`backup_required`），后一种与 Node 一样直接补
+    /// （docs/specs/rust-cli/node-store.md §2）。
+    ///
+    /// 修改（STG-V5-SESSION）：以前按「库里有没有业务表」判，rust 自己建的、停在 0024 的库（TUI 与 `-p` 的用户）一升级到带 0025 的版本就
+    /// 打不开，而 Node 对同一个库不备份。
+    fn needs_backup(&self, pending: &[&Migration]) -> Result<bool, Attempt> {
+        for table in pending
+            .iter()
+            .flat_map(|migration| migration.touched_tables)
+        {
+            let exists: bool = self.sql(
+                self.conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)",
+                    [table],
+                    |r| r.get(0),
+                ),
+                "SQLite migration preflight failed",
+            )?;
+            if exists {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn has_data(&self) -> Result<bool, Attempt> {
         self.sql(
             self.conn.query_row(

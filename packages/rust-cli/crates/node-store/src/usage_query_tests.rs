@@ -63,7 +63,10 @@ async fn child(t: &TestStore, id: &str, parent: &str) {
     let mut child = meta(id, "/w", "");
     child.kind = SessionKind::Subagent;
     child.parent = Some(sid(parent));
-    t.store.create(child).await.unwrap();
+    t.store
+        .create(child, crate::tests::batch(None, vec![]))
+        .await
+        .unwrap();
 }
 
 /// 两个会话、一个子代理子会话、一个已删除和一个没有消息的会话（今天是第 10 天，1970-01-11）。

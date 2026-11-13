@@ -1,5 +1,5 @@
 // 改写自 apps/zcode-host/crates/tui/src/ui/mouse.rs（feat/rs 79b6691c55）：去掉子代理、任务面板、后台任务、
-// 背景标志的目标；点击网址不打开浏览器（tui 不起进程，docs/specs/rust-cli/tui.md §9）。
+// 背景标志的目标。2026-11-12 起单击回答里的链接打开它（tui-select.md §10）：界面发 `Action::OpenLink`，入口起进程。
 //! 鼠标（docs/specs/rust-tui.md §8.7、rust-cli/tui-select.md §2、§3）：每一帧绘制时记下可点击区域（[`Hits`]），
 //! 鼠标事件只按上一帧的这份记录处理。transcript 的选区两端按（块的键，块内第几行，列）记录，追加新内容时不漂移；
 //! 全屏视图（独立页面、详细视图、会话面板、`/usage`）的选区按屏幕坐标记（[`ScreenSelection`]）。选中的文字在绘制时
@@ -51,6 +51,9 @@ pub enum Target {
     Task(usize),
     /// 驾驶舱的第 i 个代理：点它选中，点选中的等于 ⏎（tui-cockpit.md §3.1）。
     Cockpit(usize),
+    /// 底部栈里的网址（输入框上方那一句，tui-select.md §10「别处的网址也能点」）：单击打开。正文里的链接不是区域，按
+    /// [`Hits::links`]。
+    Link(String),
 }
 
 /// 上一帧的可点击区域与 transcript 的可见行。
@@ -71,6 +74,16 @@ pub struct Hits {
     /// 全屏视图这一帧的屏幕行（双击选词用）与软折行的续行（屏幕行号 → 记号，tui-select.md §2.3）。
     pub screen_rows: Vec<String>,
     pub soft: Vec<(u16, rust_cli_tui_kit::render::Continuation)>,
+    /// 正文里看得见的链接（tui-select.md §10）：每一段一项，跨软折行的链接有几段。
+    pub links: Vec<Link>,
+}
+
+/// 正文里一段带 OSC 8 目标的链接：屏幕上的一行几格、目标与它所在的块。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Link {
+    pub rect: Rect,
+    pub url: String,
+    pub key: u64,
 }
 
 /// 选区的一端：（块的键，块内第几行，显示列）。
@@ -168,10 +181,22 @@ impl App {
             .map(|(_, target)| target.clone())
     }
 
-    /// 屏幕位置所在的、可以点击展开的块：位置在块的文字上（空白处不算），那里也没有别的可点击目标。
+    /// 屏幕位置所在的、能点的链接（tui-select.md §10）：远程 shell 与入口没给打开方式时没有（`links_open`）。
+    fn link_at(&self, x: u16, y: u16) -> Option<&Link> {
+        if !self.links_open {
+            return None;
+        }
+        self.pointer
+            .hits
+            .links
+            .iter()
+            .find(|link| contains(link.rect, x, y))
+    }
+
+    /// 屏幕位置所在的、可以点击展开的块：位置在块的文字上（空白处不算），那里也没有别的可点击目标与链接（链接优先，§10）。
     fn block_at(&self, x: u16, y: u16) -> Option<u64> {
         let t = self.pointer.hits.transcript;
-        if !contains(t, x, y) || self.target_at(x, y).is_some() {
+        if !contains(t, x, y) || self.target_at(x, y).is_some() || self.link_at(x, y).is_some() {
             return None;
         }
         let ((key, _), text) = self.pointer.hits.rows.get(usize::from(y - t.y))?;
@@ -208,7 +233,7 @@ impl App {
                 self.drag(x, y);
                 None
             }
-            MouseEventKind::Up(MouseButton::Left) => self.release_left(x, y),
+            MouseEventKind::Up(MouseButton::Left) => self.release_left(x, y, mouse.modifiers),
             MouseEventKind::Down(MouseButton::Right) => {
                 self.right_click();
                 None
@@ -448,13 +473,15 @@ impl App {
         }
     }
 
-    fn release_left(&mut self, x: u16, y: u16) -> Option<Action> {
+    fn release_left(&mut self, x: u16, y: u16, modifiers: KeyModifiers) -> Option<Action> {
         // 输入框的选区松开时不自动复制（打字可以直接替换它）。
         if self.pointer.composer_drag.take().is_some() {
             return None;
         }
         if let Some(target) = self.pointer.press.take() {
-            return (self.target_at(x, y) == Some(target.clone()))
+            // 网址：按住修饰键时是终端自己开（同正文的链接，§10），两边不开两次。
+            let own = !matches!(target, Target::Link(_)) || modifiers.is_empty();
+            return (own && self.target_at(x, y) == Some(target.clone()))
                 .then(|| self.activate(target))
                 .flatten();
         }
@@ -469,7 +496,17 @@ impl App {
             // 没有拖动：清掉选区；点在可以展开的块的文字上时展开 / 收起这个块（§8.2）。双击、三击的
             // 第二下起是选词、选行，不再切换。
             self.pointer.selection = None;
-            if self.pointer.click.is_some_and(|c| c.count == 1)
+            let first = self.pointer.click.is_some_and(|c| c.count == 1);
+            // 修 bug（2026-11-12，用户：“超链接 hover 上去之后有点反应，应该点一下就打开网页”）：以前界面从不读链接的 OSC 8
+            // 目标，单击交给界面后什么都不做，只有终端自己的 Ctrl / Cmd + 点击能开。照 Puffin：没有拖动的第一下、没按修饰键
+            // 时打开（按着修饰键是终端自己开，两边不开两次），链接优先于块（tui-select.md §10）。
+            if first
+                && modifiers.is_empty()
+                && let Some(link) = self.link_at(x, y)
+            {
+                return Some(Action::OpenLink(link.url.clone()));
+            }
+            if first
                 && let Some(key) = self.block_at(x, y)
                 && !self.port.expanded_cells.remove(&key)
             {
@@ -547,8 +584,11 @@ impl App {
                 }
                 None
             }
-            // 槽只在草稿空着时有这个提示；点它同按 ←。
-            Target::OpenCockpit => self.dispatch(key(KeyCode::Left), now),
+            // 槽只在草稿空着时有这个提示；点它是明确的动作，直接打开，不经 ← 的手势（tui-cockpit.md §3.5）。
+            Target::OpenCockpit => {
+                self.keys.cockpit.fired(now);
+                self.open_cockpit()
+            }
             Target::Tasks(kind) => {
                 self.click_tasks(kind);
                 None
@@ -565,6 +605,7 @@ impl App {
                 list.choice = index;
                 None
             }
+            Target::Link(url) => self.links_open.then_some(Action::OpenLink(url)),
         }
     }
 }
@@ -576,4 +617,12 @@ mod paint;
 
 pub use hover::Hover;
 
-pub use paint::{draw_copied, paint_hover, paint_screen, select};
+pub use paint::{draw_copied, links_of, paint_hover, paint_screen, select};
+
+#[cfg(test)]
+#[path = "link_click_tests.rs"]
+mod link_tests;
+
+#[cfg(test)]
+#[path = "link_anywhere_tests.rs"]
+mod link_anywhere_tests;

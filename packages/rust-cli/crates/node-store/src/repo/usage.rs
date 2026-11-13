@@ -1,496 +1,517 @@
-//! Node 用量表的原文 SQL（`apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/usage.ts`：
+//! Node 用量表的 ORM 操作（`apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/usage.ts`：
 //! `recordModelUsage`、`upsertTurnUsage`、`upsertToolUsage`、`pruneUsage`，docs/specs/rust-cli/usage.md §2）。
 //!
-//! 只有 SQL 与参数绑定；取值规则在 `crate::usage`。所有函数都在存储事务里调用。用量写入的 savepoint 也在这里（F138；
-//! 写失败时回不回退、记不记日志是 `crate::usage::observe` 的规则）。
+//! 只有模型写入与聚合；取值规则在 `crate::usage`。所有函数都在存储事务里调用。
+use crate::{
+    entities::{model_usage, tool_usage, turn_usage},
+    orm::Db,
+};
 use anyhow::Result;
-use rusqlite::{Connection, params};
+use rusqlite::Connection;
+use sea_orm::sea_query::{Alias, Expr, Func, OnConflict};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
 
-/// Node `USAGE_RETENTION_DAYS`。
-pub const RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
-
-/// 一个用量事实写入之前：开 savepoint（usage.md §2.5，工作线 F77）。
-pub fn savepoint(conn: &Connection) -> Result<()> {
-    Ok(conn.execute_batch("savepoint rust_cli_usage")?)
-}
-
-/// 写成了：并进外面的事务。
-pub fn release(conn: &Connection) -> Result<()> {
-    Ok(conn.execute_batch("release rust_cli_usage")?)
-}
-
-/// 写失败：只回退这个 savepoint。SQLite 已经自己回滚了整个事务时 savepoint 不在了，这一步失败。
-pub fn roll_back(conn: &Connection) -> Result<()> {
-    Ok(conn.execute_batch("rollback to rust_cli_usage; release rust_cli_usage")?)
-}
-
-/// `model_usage` 的一行（列按 Node 插入的顺序）。
-#[derive(Debug, Clone, Default)]
-pub struct ModelRow {
-    pub id: String,
-    pub logical_request_id: String,
-    pub attempt_index: i64,
-    pub session_id: String,
-    pub turn_id: Option<String>,
-    pub trace_id: Option<String>,
-    pub span_id: Option<String>,
-    pub assistant_message_id: Option<String>,
-    pub parent_user_message_id: Option<String>,
-    pub query_source: String,
-    pub provider_id: String,
-    pub model_id: String,
-    pub variant: Option<String>,
-    pub agent: Option<String>,
-    pub mode: Option<String>,
-    pub task_type: Option<String>,
-    pub status: &'static str,
-    pub started_at: i64,
-    pub first_token_at: Option<i64>,
-    pub completed_at: Option<i64>,
-    pub duration_ms: Option<i64>,
-    pub time_to_first_token_ms: Option<i64>,
-    pub finish_reason: Option<&'static str>,
-    pub tool_call_count: i64,
-    pub input_tokens: i64,
-    pub output_tokens: i64,
-    pub reasoning_tokens: i64,
-    pub cache_creation_input_tokens: i64,
-    pub cache_read_input_tokens: i64,
-    pub provider_total_tokens: Option<i64>,
-    pub computed_total_tokens: i64,
-    pub retry_count: i64,
-    pub retryable: bool,
-    pub cancelled_by_user: bool,
-    pub context_exceeded: bool,
-    pub error_type: Option<String>,
-    pub error_code: Option<String>,
-    pub error_message: Option<String>,
-    pub raw_usage_json: Option<String>,
-    pub provider_metadata_json: Option<String>,
-}
+pub use rust_cli_node_records::rows::{ModelRow, ToolRow, TurnRow, TurnTotals};
 
 /// Node `recordModelUsage`（不含它之后的 `pruneUsage`，见 [`prune`]）。
 pub fn record_model(conn: &Connection, row: &ModelRow) -> Result<()> {
-    conn.prepare_cached(
-        "
-      insert into model_usage (
-        id,
-        logical_request_id,
-        attempt_index,
-        session_id,
-        turn_id,
-        trace_id,
-        span_id,
-        assistant_message_id,
-        parent_user_message_id,
-        query_source,
-        provider_id,
-        model_id,
-        variant,
-        agent,
-        mode,
-        task_type,
-        status,
-        started_at,
-        first_token_at,
-        completed_at,
-        duration_ms,
-        time_to_first_token_ms,
-        finish_reason,
-        tool_call_count,
-        input_tokens,
-        output_tokens,
-        reasoning_tokens,
-        cache_creation_input_tokens,
-        cache_read_input_tokens,
-        provider_total_tokens,
-        computed_total_tokens,
-        retry_count,
-        retryable,
-        cancelled_by_user,
-        context_exceeded,
-        error_type,
-        error_code,
-        error_message,
-        raw_usage_json,
-        provider_metadata_json
-      )
-      values (
-        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-      )
-      on conflict(id) do update set
-        logical_request_id = excluded.logical_request_id,
-        attempt_index = excluded.attempt_index,
-        session_id = excluded.session_id,
-        turn_id = excluded.turn_id,
-        trace_id = excluded.trace_id,
-        span_id = excluded.span_id,
-        assistant_message_id = excluded.assistant_message_id,
-        parent_user_message_id = excluded.parent_user_message_id,
-        query_source = excluded.query_source,
-        provider_id = excluded.provider_id,
-        model_id = excluded.model_id,
-        variant = excluded.variant,
-        agent = excluded.agent,
-        mode = excluded.mode,
-        task_type = excluded.task_type,
-        status = excluded.status,
-        started_at = excluded.started_at,
-        first_token_at = excluded.first_token_at,
-        completed_at = excluded.completed_at,
-        duration_ms = excluded.duration_ms,
-        time_to_first_token_ms = excluded.time_to_first_token_ms,
-        finish_reason = excluded.finish_reason,
-        tool_call_count = excluded.tool_call_count,
-        input_tokens = excluded.input_tokens,
-        output_tokens = excluded.output_tokens,
-        reasoning_tokens = excluded.reasoning_tokens,
-        cache_creation_input_tokens = excluded.cache_creation_input_tokens,
-        cache_read_input_tokens = excluded.cache_read_input_tokens,
-        provider_total_tokens = excluded.provider_total_tokens,
-        computed_total_tokens = excluded.computed_total_tokens,
-        retry_count = excluded.retry_count,
-        retryable = excluded.retryable,
-        cancelled_by_user = excluded.cancelled_by_user,
-        context_exceeded = excluded.context_exceeded,
-        error_type = excluded.error_type,
-        error_code = excluded.error_code,
-        error_message = excluded.error_message,
-        raw_usage_json = excluded.raw_usage_json,
-        provider_metadata_json = excluded.provider_metadata_json
-      ",
-    )?
-    .execute(params![
-        row.id,
-        row.logical_request_id,
-        row.attempt_index,
-        row.session_id,
-        row.turn_id,
-        row.trace_id,
-        row.span_id,
-        row.assistant_message_id,
-        row.parent_user_message_id,
-        row.query_source,
-        row.provider_id,
-        row.model_id,
-        row.variant,
-        row.agent,
-        row.mode,
-        row.task_type,
-        row.status,
-        row.started_at,
-        row.first_token_at,
-        row.completed_at,
-        row.duration_ms,
-        row.time_to_first_token_ms,
-        row.finish_reason,
-        row.tool_call_count,
-        row.input_tokens,
-        row.output_tokens,
-        row.reasoning_tokens,
-        row.cache_creation_input_tokens,
-        row.cache_read_input_tokens,
-        row.provider_total_tokens,
-        row.computed_total_tokens,
-        row.retry_count,
-        i64::from(row.retryable),
-        i64::from(row.cancelled_by_user),
-        i64::from(row.context_exceeded),
-        row.error_type,
-        row.error_code,
-        row.error_message,
-        row.raw_usage_json,
-        row.provider_metadata_json,
-    ])?;
+    model_usage::Entity::insert(model_usage::ActiveModel {
+        id: Set(row.id.clone()),
+        logical_request_id: Set(row.logical_request_id.clone()),
+        attempt_index: Set(row.attempt_index),
+        session_id: Set(row.session_id.clone()),
+        turn_id: Set(row.turn_id.clone()),
+        trace_id: Set(row.trace_id.clone()),
+        span_id: Set(row.span_id.clone()),
+        assistant_message_id: Set(row.assistant_message_id.clone()),
+        parent_user_message_id: Set(row.parent_user_message_id.clone()),
+        query_source: Set(row.query_source.clone()),
+        provider_id: Set(row.provider_id.clone()),
+        model_id: Set(row.model_id.clone()),
+        variant: Set(row.variant.clone()),
+        agent: Set(row.agent.clone()),
+        mode: Set(row.mode.clone()),
+        task_type: Set(row.task_type.clone()),
+        status: Set(row.status.to_owned()),
+        started_at: Set(row.started_at),
+        first_token_at: Set(row.first_token_at),
+        completed_at: Set(row.completed_at),
+        duration_ms: Set(row.duration_ms),
+        time_to_first_token_ms: Set(row.time_to_first_token_ms),
+        finish_reason: Set(row.finish_reason.map(str::to_owned)),
+        tool_call_count: Set(row.tool_call_count),
+        input_tokens: Set(row.input_tokens),
+        output_tokens: Set(row.output_tokens),
+        reasoning_tokens: Set(row.reasoning_tokens),
+        cache_creation_input_tokens: Set(row.cache_creation_input_tokens),
+        cache_read_input_tokens: Set(row.cache_read_input_tokens),
+        provider_total_tokens: Set(row.provider_total_tokens),
+        computed_total_tokens: Set(row.computed_total_tokens),
+        retry_count: Set(row.retry_count),
+        retryable: Set(i64::from(row.retryable)),
+        cancelled_by_user: Set(i64::from(row.cancelled_by_user)),
+        context_exceeded: Set(i64::from(row.context_exceeded)),
+        error_type: Set(row.error_type.clone()),
+        error_code: Set(row.error_code.clone()),
+        error_message: Set(row.error_message.clone()),
+        raw_usage_json: Set(row.raw_usage_json.clone()),
+        provider_metadata_json: Set(row.provider_metadata_json.clone()),
+    })
+    .on_conflict(
+        OnConflict::columns([model_usage::Column::Id])
+            .value(
+                model_usage::Column::LogicalRequestId,
+                Expr::col((
+                    Alias::new("excluded"),
+                    model_usage::Column::LogicalRequestId,
+                )),
+            )
+            .value(
+                model_usage::Column::AttemptIndex,
+                Expr::col((Alias::new("excluded"), model_usage::Column::AttemptIndex)),
+            )
+            .value(
+                model_usage::Column::SessionId,
+                Expr::col((Alias::new("excluded"), model_usage::Column::SessionId)),
+            )
+            .value(
+                model_usage::Column::TurnId,
+                Expr::col((Alias::new("excluded"), model_usage::Column::TurnId)),
+            )
+            .value(
+                model_usage::Column::TraceId,
+                Expr::col((Alias::new("excluded"), model_usage::Column::TraceId)),
+            )
+            .value(
+                model_usage::Column::SpanId,
+                Expr::col((Alias::new("excluded"), model_usage::Column::SpanId)),
+            )
+            .value(
+                model_usage::Column::AssistantMessageId,
+                Expr::col((
+                    Alias::new("excluded"),
+                    model_usage::Column::AssistantMessageId,
+                )),
+            )
+            .value(
+                model_usage::Column::ParentUserMessageId,
+                Expr::col((
+                    Alias::new("excluded"),
+                    model_usage::Column::ParentUserMessageId,
+                )),
+            )
+            .value(
+                model_usage::Column::QuerySource,
+                Expr::col((Alias::new("excluded"), model_usage::Column::QuerySource)),
+            )
+            .value(
+                model_usage::Column::ProviderId,
+                Expr::col((Alias::new("excluded"), model_usage::Column::ProviderId)),
+            )
+            .value(
+                model_usage::Column::ModelId,
+                Expr::col((Alias::new("excluded"), model_usage::Column::ModelId)),
+            )
+            .value(
+                model_usage::Column::Variant,
+                Expr::col((Alias::new("excluded"), model_usage::Column::Variant)),
+            )
+            .value(
+                model_usage::Column::Agent,
+                Expr::col((Alias::new("excluded"), model_usage::Column::Agent)),
+            )
+            .value(
+                model_usage::Column::Mode,
+                Expr::col((Alias::new("excluded"), model_usage::Column::Mode)),
+            )
+            .value(
+                model_usage::Column::TaskType,
+                Expr::col((Alias::new("excluded"), model_usage::Column::TaskType)),
+            )
+            .value(
+                model_usage::Column::Status,
+                Expr::col((Alias::new("excluded"), model_usage::Column::Status)),
+            )
+            .value(
+                model_usage::Column::StartedAt,
+                Expr::col((Alias::new("excluded"), model_usage::Column::StartedAt)),
+            )
+            .value(
+                model_usage::Column::FirstTokenAt,
+                Expr::col((Alias::new("excluded"), model_usage::Column::FirstTokenAt)),
+            )
+            .value(
+                model_usage::Column::CompletedAt,
+                Expr::col((Alias::new("excluded"), model_usage::Column::CompletedAt)),
+            )
+            .value(
+                model_usage::Column::DurationMs,
+                Expr::col((Alias::new("excluded"), model_usage::Column::DurationMs)),
+            )
+            .value(
+                model_usage::Column::TimeToFirstTokenMs,
+                Expr::col((
+                    Alias::new("excluded"),
+                    model_usage::Column::TimeToFirstTokenMs,
+                )),
+            )
+            .value(
+                model_usage::Column::FinishReason,
+                Expr::col((Alias::new("excluded"), model_usage::Column::FinishReason)),
+            )
+            .value(
+                model_usage::Column::ToolCallCount,
+                Expr::col((Alias::new("excluded"), model_usage::Column::ToolCallCount)),
+            )
+            .value(
+                model_usage::Column::InputTokens,
+                Expr::col((Alias::new("excluded"), model_usage::Column::InputTokens)),
+            )
+            .value(
+                model_usage::Column::OutputTokens,
+                Expr::col((Alias::new("excluded"), model_usage::Column::OutputTokens)),
+            )
+            .value(
+                model_usage::Column::ReasoningTokens,
+                Expr::col((Alias::new("excluded"), model_usage::Column::ReasoningTokens)),
+            )
+            .value(
+                model_usage::Column::CacheCreationInputTokens,
+                Expr::col((
+                    Alias::new("excluded"),
+                    model_usage::Column::CacheCreationInputTokens,
+                )),
+            )
+            .value(
+                model_usage::Column::CacheReadInputTokens,
+                Expr::col((
+                    Alias::new("excluded"),
+                    model_usage::Column::CacheReadInputTokens,
+                )),
+            )
+            .value(
+                model_usage::Column::ProviderTotalTokens,
+                Expr::col((
+                    Alias::new("excluded"),
+                    model_usage::Column::ProviderTotalTokens,
+                )),
+            )
+            .value(
+                model_usage::Column::ComputedTotalTokens,
+                Expr::col((
+                    Alias::new("excluded"),
+                    model_usage::Column::ComputedTotalTokens,
+                )),
+            )
+            .value(
+                model_usage::Column::RetryCount,
+                Expr::col((Alias::new("excluded"), model_usage::Column::RetryCount)),
+            )
+            .value(
+                model_usage::Column::Retryable,
+                Expr::col((Alias::new("excluded"), model_usage::Column::Retryable)),
+            )
+            .value(
+                model_usage::Column::CancelledByUser,
+                Expr::col((Alias::new("excluded"), model_usage::Column::CancelledByUser)),
+            )
+            .value(
+                model_usage::Column::ContextExceeded,
+                Expr::col((Alias::new("excluded"), model_usage::Column::ContextExceeded)),
+            )
+            .value(
+                model_usage::Column::ErrorType,
+                Expr::col((Alias::new("excluded"), model_usage::Column::ErrorType)),
+            )
+            .value(
+                model_usage::Column::ErrorCode,
+                Expr::col((Alias::new("excluded"), model_usage::Column::ErrorCode)),
+            )
+            .value(
+                model_usage::Column::ErrorMessage,
+                Expr::col((Alias::new("excluded"), model_usage::Column::ErrorMessage)),
+            )
+            .value(
+                model_usage::Column::RawUsageJson,
+                Expr::col((Alias::new("excluded"), model_usage::Column::RawUsageJson)),
+            )
+            .value(
+                model_usage::Column::ProviderMetadataJson,
+                Expr::col((
+                    Alias::new("excluded"),
+                    model_usage::Column::ProviderMetadataJson,
+                )),
+            )
+            .to_owned(),
+    )
+    .exec(&Db(conn))?;
     Ok(())
-}
-
-/// `tool_usage` 的一行（Node `toolUsageValues` 的顺序）。
-#[derive(Debug, Clone, Default)]
-pub struct ToolRow {
-    pub id: String,
-    pub session_id: String,
-    pub turn_id: Option<String>,
-    pub trace_id: Option<String>,
-    pub tool_call_id: String,
-    pub tool_name: String,
-    pub approval_status: Option<&'static str>,
-    pub status: &'static str,
-    pub started_at: i64,
-    pub first_output_at: Option<i64>,
-    pub completed_at: Option<i64>,
-    pub duration_ms: Option<i64>,
-    pub time_to_first_output_ms: Option<i64>,
-    pub output_bytes: i64,
-    pub cancelled_by_user: bool,
 }
 
 /// Node `upsertToolUsage`。本工程没有的列（副作用范围、只读、破坏性、退出码、stdout / stderr 字节、错误）
 /// 绑定 Node 在缺省时的值（usage.md §2.3、D6）。
 pub fn upsert_tool(conn: &Connection, row: &ToolRow) -> Result<()> {
-    conn.prepare_cached(
-        "
-      insert into tool_usage (
-        id,
-        session_id,
-        turn_id,
-        trace_id,
-        tool_call_id,
-        tool_name,
-        side_effect_scope,
-        read_only,
-        destructive,
-        approval_status,
-        status,
-        started_at,
-        first_output_at,
-        completed_at,
-        duration_ms,
-        time_to_first_output_ms,
-        exit_code,
-        output_bytes,
-        stdout_bytes,
-        stderr_bytes,
-        truncated,
-        retry_count,
-        retryable,
-        cancelled_by_user,
-        error_type,
-        error_code,
-        error_message
-      )
-      values (
-        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, ?, ?
-      )
-      on conflict(id) do update set
-        session_id = excluded.session_id,
-        turn_id = coalesce(excluded.turn_id, tool_usage.turn_id),
-        trace_id = coalesce(excluded.trace_id, tool_usage.trace_id),
-        tool_call_id = excluded.tool_call_id,
-        tool_name = case
-          when excluded.tool_name = 'unknown' then tool_usage.tool_name
-          else excluded.tool_name
-        end,
-        side_effect_scope = coalesce(excluded.side_effect_scope, tool_usage.side_effect_scope),
-        read_only = coalesce(excluded.read_only, tool_usage.read_only),
-        destructive = coalesce(excluded.destructive, tool_usage.destructive),
-        approval_status = coalesce(excluded.approval_status, tool_usage.approval_status),
-        status = case
-          when tool_usage.status in ('completed', 'error', 'cancelled') and excluded.status = 'running'
-            then tool_usage.status
-          else excluded.status
-        end,
-        started_at = min(tool_usage.started_at, excluded.started_at),
-        first_output_at = coalesce(tool_usage.first_output_at, excluded.first_output_at),
-        completed_at = coalesce(excluded.completed_at, tool_usage.completed_at),
-        duration_ms = coalesce(excluded.duration_ms, tool_usage.duration_ms),
-        time_to_first_output_ms = coalesce(excluded.time_to_first_output_ms, tool_usage.time_to_first_output_ms),
-        exit_code = coalesce(excluded.exit_code, tool_usage.exit_code),
-        output_bytes = max(tool_usage.output_bytes, excluded.output_bytes),
-        stdout_bytes = max(tool_usage.stdout_bytes, excluded.stdout_bytes),
-        stderr_bytes = max(tool_usage.stderr_bytes, excluded.stderr_bytes),
-        truncated = max(tool_usage.truncated, excluded.truncated),
-        retry_count = excluded.retry_count,
-        retryable = excluded.retryable,
-        cancelled_by_user = excluded.cancelled_by_user,
-        error_type = coalesce(excluded.error_type, tool_usage.error_type),
-        error_code = coalesce(excluded.error_code, tool_usage.error_code),
-        error_message = coalesce(excluded.error_message, tool_usage.error_message)
-      ",
-    )?
-    .execute(params![
-        row.id,
-        row.session_id,
-        row.turn_id,
-        row.trace_id,
-        row.tool_call_id,
-        row.tool_name,
-        None::<String>,
-        None::<i64>,
-        None::<i64>,
-        row.approval_status,
-        row.status,
-        row.started_at,
-        row.first_output_at,
-        row.completed_at,
-        row.duration_ms,
-        row.time_to_first_output_ms,
-        None::<i64>,
-        row.output_bytes,
-        0_i64,
-        0_i64,
-        0_i64,
-        0_i64,
-        0_i64,
-        i64::from(row.cancelled_by_user),
-        None::<String>,
-        None::<String>,
-        None::<String>,
-    ])?;
+    tool_usage::Entity::insert(tool_usage::ActiveModel {
+        id: Set(row.id.clone()),
+        session_id: Set(row.session_id.clone()),
+        turn_id: Set(row.turn_id.clone()),
+        trace_id: Set(row.trace_id.clone()),
+        tool_call_id: Set(row.tool_call_id.clone()),
+        tool_name: Set(row.tool_name.clone()),
+        side_effect_scope: Set(None::<String>),
+        read_only: Set(None::<i64>),
+        destructive: Set(None::<i64>),
+        approval_status: Set(row.approval_status.map(str::to_owned)),
+        status: Set(row.status .to_owned()),
+        started_at: Set(row.started_at),
+        first_output_at: Set(row.first_output_at),
+        completed_at: Set(row.completed_at),
+        duration_ms: Set(row.duration_ms),
+        time_to_first_output_ms: Set(row.time_to_first_output_ms),
+        exit_code: Set(None::<i64>),
+        output_bytes: Set(row.output_bytes),
+        stdout_bytes: Set(0_i64),
+        stderr_bytes: Set(0_i64),
+        truncated: Set(0_i64),
+        retry_count: Set(0_i64),
+        retryable: Set(0_i64),
+        cancelled_by_user: Set(i64::from(row.cancelled_by_user)),
+        error_type: Set(None::<String>),
+        error_code: Set(None::<String>),
+        error_message: Set(None::<String>),
+    }).on_conflict(OnConflict::columns([tool_usage::Column::Id])
+        .value(tool_usage::Column::SessionId, Expr::col((Alias::new("excluded"), tool_usage::Column::SessionId)))
+        .value(tool_usage::Column::TurnId, Expr::expr(Func::coalesce([Expr::col((Alias::new("excluded"), tool_usage::Column::TurnId)), Expr::col((tool_usage::Entity, tool_usage::Column::TurnId))])))
+        .value(tool_usage::Column::TraceId, Expr::expr(Func::coalesce([Expr::col((Alias::new("excluded"), tool_usage::Column::TraceId)), Expr::col((tool_usage::Entity, tool_usage::Column::TraceId))])))
+        .value(tool_usage::Column::ToolCallId, Expr::col((Alias::new("excluded"), tool_usage::Column::ToolCallId)))
+        .value(tool_usage::Column::ToolName, Expr::cust("case when excluded.tool_name = 'unknown' then tool_usage.tool_name else excluded.tool_name end"))
+        .value(tool_usage::Column::SideEffectScope, Expr::expr(Func::coalesce([Expr::col((Alias::new("excluded"), tool_usage::Column::SideEffectScope)), Expr::col((tool_usage::Entity, tool_usage::Column::SideEffectScope))])))
+        .value(tool_usage::Column::ReadOnly, Expr::expr(Func::coalesce([Expr::col((Alias::new("excluded"), tool_usage::Column::ReadOnly)), Expr::col((tool_usage::Entity, tool_usage::Column::ReadOnly))])))
+        .value(tool_usage::Column::Destructive, Expr::expr(Func::coalesce([Expr::col((Alias::new("excluded"), tool_usage::Column::Destructive)), Expr::col((tool_usage::Entity, tool_usage::Column::Destructive))])))
+        .value(tool_usage::Column::ApprovalStatus, Expr::expr(Func::coalesce([Expr::col((Alias::new("excluded"), tool_usage::Column::ApprovalStatus)), Expr::col((tool_usage::Entity, tool_usage::Column::ApprovalStatus))])))
+        .value(tool_usage::Column::Status, Expr::cust("case when tool_usage.status in ('completed', 'error', 'cancelled') and excluded.status = 'running' then tool_usage.status else excluded.status end"))
+        .value(tool_usage::Column::StartedAt, Expr::expr(Func::cust(Alias::new("min")).args([Expr::col((tool_usage::Entity, tool_usage::Column::StartedAt)), Expr::col((Alias::new("excluded"), tool_usage::Column::StartedAt))])))
+        .value(tool_usage::Column::FirstOutputAt, Expr::expr(Func::coalesce([Expr::col((tool_usage::Entity, tool_usage::Column::FirstOutputAt)), Expr::col((Alias::new("excluded"), tool_usage::Column::FirstOutputAt))])))
+        .value(tool_usage::Column::CompletedAt, Expr::expr(Func::coalesce([Expr::col((Alias::new("excluded"), tool_usage::Column::CompletedAt)), Expr::col((tool_usage::Entity, tool_usage::Column::CompletedAt))])))
+        .value(tool_usage::Column::DurationMs, Expr::expr(Func::coalesce([Expr::col((Alias::new("excluded"), tool_usage::Column::DurationMs)), Expr::col((tool_usage::Entity, tool_usage::Column::DurationMs))])))
+        .value(tool_usage::Column::TimeToFirstOutputMs, Expr::expr(Func::coalesce([Expr::col((Alias::new("excluded"), tool_usage::Column::TimeToFirstOutputMs)), Expr::col((tool_usage::Entity, tool_usage::Column::TimeToFirstOutputMs))])))
+        .value(tool_usage::Column::ExitCode, Expr::expr(Func::coalesce([Expr::col((Alias::new("excluded"), tool_usage::Column::ExitCode)), Expr::col((tool_usage::Entity, tool_usage::Column::ExitCode))])))
+        .value(tool_usage::Column::OutputBytes, Expr::expr(Func::cust(Alias::new("max")).args([Expr::col((tool_usage::Entity, tool_usage::Column::OutputBytes)), Expr::col((Alias::new("excluded"), tool_usage::Column::OutputBytes))])))
+        .value(tool_usage::Column::StdoutBytes, Expr::expr(Func::cust(Alias::new("max")).args([Expr::col((tool_usage::Entity, tool_usage::Column::StdoutBytes)), Expr::col((Alias::new("excluded"), tool_usage::Column::StdoutBytes))])))
+        .value(tool_usage::Column::StderrBytes, Expr::expr(Func::cust(Alias::new("max")).args([Expr::col((tool_usage::Entity, tool_usage::Column::StderrBytes)), Expr::col((Alias::new("excluded"), tool_usage::Column::StderrBytes))])))
+        .value(tool_usage::Column::Truncated, Expr::expr(Func::cust(Alias::new("max")).args([Expr::col((tool_usage::Entity, tool_usage::Column::Truncated)), Expr::col((Alias::new("excluded"), tool_usage::Column::Truncated))])))
+        .value(tool_usage::Column::RetryCount, Expr::col((Alias::new("excluded"), tool_usage::Column::RetryCount)))
+        .value(tool_usage::Column::Retryable, Expr::col((Alias::new("excluded"), tool_usage::Column::Retryable)))
+        .value(tool_usage::Column::CancelledByUser, Expr::col((Alias::new("excluded"), tool_usage::Column::CancelledByUser)))
+        .value(tool_usage::Column::ErrorType, Expr::expr(Func::coalesce([Expr::col((Alias::new("excluded"), tool_usage::Column::ErrorType)), Expr::col((tool_usage::Entity, tool_usage::Column::ErrorType))])))
+        .value(tool_usage::Column::ErrorCode, Expr::expr(Func::coalesce([Expr::col((Alias::new("excluded"), tool_usage::Column::ErrorCode)), Expr::col((tool_usage::Entity, tool_usage::Column::ErrorCode))])))
+        .value(tool_usage::Column::ErrorMessage, Expr::expr(Func::coalesce([Expr::col((Alias::new("excluded"), tool_usage::Column::ErrorMessage)), Expr::col((tool_usage::Entity, tool_usage::Column::ErrorMessage))])))
+        .to_owned()).exec(&Db(conn))?;
     Ok(())
-}
-
-/// `turn_usage` 的一行（Node 插入的顺序）。
-#[derive(Debug, Clone, Default)]
-pub struct TurnRow {
-    pub session_id: String,
-    pub turn_id: String,
-    pub trace_id: Option<String>,
-    pub user_message_id: Option<String>,
-    pub status: &'static str,
-    pub started_at: i64,
-    pub first_model_start_at: Option<i64>,
-    pub first_token_at: Option<i64>,
-    pub completed_at: Option<i64>,
-    pub duration_ms: Option<i64>,
-    pub time_to_first_token_ms: Option<i64>,
-    pub model_request_count: i64,
-    pub model_retry_count: i64,
-    pub tool_call_count: i64,
-    pub tool_error_count: i64,
-    pub input_tokens: i64,
-    pub output_tokens: i64,
-    pub reasoning_tokens: i64,
-    pub cache_creation_input_tokens: i64,
-    pub cache_read_input_tokens: i64,
-    pub computed_total_tokens: i64,
-    pub cancelled_by_user: bool,
-    pub context_exceeded: bool,
 }
 
 /// Node `upsertTurnUsage`（`retryable`、错误列绑定缺省值，usage.md §2.4）。
 pub fn upsert_turn(conn: &Connection, row: &TurnRow) -> Result<()> {
-    conn.prepare_cached(
-        "
-      insert into turn_usage (
-        session_id,
-        turn_id,
-        trace_id,
-        user_message_id,
-        status,
-        started_at,
-        first_model_start_at,
-        first_token_at,
-        completed_at,
-        duration_ms,
-        time_to_first_token_ms,
-        model_request_count,
-        model_retry_count,
-        tool_call_count,
-        tool_error_count,
-        input_tokens,
-        output_tokens,
-        reasoning_tokens,
-        cache_creation_input_tokens,
-        cache_read_input_tokens,
-        computed_total_tokens,
-        retryable,
-        cancelled_by_user,
-        context_exceeded,
-        error_type,
-        error_code
-      )
-      values (
-        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, ?
-      )
-      on conflict(session_id, turn_id) do update set
-        trace_id = coalesce(excluded.trace_id, turn_usage.trace_id),
-        user_message_id = coalesce(excluded.user_message_id, turn_usage.user_message_id),
-        status = excluded.status,
-        started_at = min(turn_usage.started_at, excluded.started_at),
-        first_model_start_at = coalesce(turn_usage.first_model_start_at, excluded.first_model_start_at),
-        first_token_at = coalesce(turn_usage.first_token_at, excluded.first_token_at),
-        completed_at = coalesce(excluded.completed_at, turn_usage.completed_at),
-        duration_ms = coalesce(excluded.duration_ms, turn_usage.duration_ms),
-        time_to_first_token_ms = coalesce(excluded.time_to_first_token_ms, turn_usage.time_to_first_token_ms),
-        model_request_count = excluded.model_request_count,
-        model_retry_count = excluded.model_retry_count,
-        tool_call_count = excluded.tool_call_count,
-        tool_error_count = excluded.tool_error_count,
-        input_tokens = excluded.input_tokens,
-        output_tokens = excluded.output_tokens,
-        reasoning_tokens = excluded.reasoning_tokens,
-        cache_creation_input_tokens = excluded.cache_creation_input_tokens,
-        cache_read_input_tokens = excluded.cache_read_input_tokens,
-        computed_total_tokens = excluded.computed_total_tokens,
-        retryable = excluded.retryable,
-        cancelled_by_user = excluded.cancelled_by_user,
-        context_exceeded = excluded.context_exceeded,
-        error_type = coalesce(excluded.error_type, turn_usage.error_type),
-        error_code = coalesce(excluded.error_code, turn_usage.error_code)
-      ",
-    )?
-    .execute(params![
-        row.session_id,
-        row.turn_id,
-        row.trace_id,
-        row.user_message_id,
-        row.status,
-        row.started_at,
-        row.first_model_start_at,
-        row.first_token_at,
-        row.completed_at,
-        row.duration_ms,
-        row.time_to_first_token_ms,
-        row.model_request_count,
-        row.model_retry_count,
-        row.tool_call_count,
-        row.tool_error_count,
-        row.input_tokens,
-        row.output_tokens,
-        row.reasoning_tokens,
-        row.cache_creation_input_tokens,
-        row.cache_read_input_tokens,
-        row.computed_total_tokens,
-        0_i64,
-        i64::from(row.cancelled_by_user),
-        i64::from(row.context_exceeded),
-        None::<String>,
-        None::<String>,
-    ])?;
+    turn_usage::Entity::insert(turn_usage::ActiveModel {
+        session_id: Set(row.session_id.clone()),
+        turn_id: Set(row.turn_id.clone()),
+        trace_id: Set(row.trace_id.clone()),
+        user_message_id: Set(row.user_message_id.clone()),
+        status: Set(row.status.to_owned()),
+        started_at: Set(row.started_at),
+        first_model_start_at: Set(row.first_model_start_at),
+        first_token_at: Set(row.first_token_at),
+        completed_at: Set(row.completed_at),
+        duration_ms: Set(row.duration_ms),
+        time_to_first_token_ms: Set(row.time_to_first_token_ms),
+        model_request_count: Set(row.model_request_count),
+        model_retry_count: Set(row.model_retry_count),
+        tool_call_count: Set(row.tool_call_count),
+        tool_error_count: Set(row.tool_error_count),
+        input_tokens: Set(row.input_tokens),
+        output_tokens: Set(row.output_tokens),
+        reasoning_tokens: Set(row.reasoning_tokens),
+        cache_creation_input_tokens: Set(row.cache_creation_input_tokens),
+        cache_read_input_tokens: Set(row.cache_read_input_tokens),
+        computed_total_tokens: Set(row.computed_total_tokens),
+        retryable: Set(0_i64),
+        cancelled_by_user: Set(i64::from(row.cancelled_by_user)),
+        context_exceeded: Set(i64::from(row.context_exceeded)),
+        error_type: Set(None::<String>),
+        error_code: Set(None::<String>),
+    })
+    .on_conflict(
+        OnConflict::columns([turn_usage::Column::SessionId, turn_usage::Column::TurnId])
+            .value(
+                turn_usage::Column::TraceId,
+                Expr::expr(Func::coalesce([
+                    Expr::col((Alias::new("excluded"), turn_usage::Column::TraceId)),
+                    Expr::col((turn_usage::Entity, turn_usage::Column::TraceId)),
+                ])),
+            )
+            .value(
+                turn_usage::Column::UserMessageId,
+                Expr::expr(Func::coalesce([
+                    Expr::col((Alias::new("excluded"), turn_usage::Column::UserMessageId)),
+                    Expr::col((turn_usage::Entity, turn_usage::Column::UserMessageId)),
+                ])),
+            )
+            .value(
+                turn_usage::Column::Status,
+                Expr::col((Alias::new("excluded"), turn_usage::Column::Status)),
+            )
+            .value(
+                turn_usage::Column::StartedAt,
+                Expr::expr(Func::cust(Alias::new("min")).args([
+                    Expr::col((turn_usage::Entity, turn_usage::Column::StartedAt)),
+                    Expr::col((Alias::new("excluded"), turn_usage::Column::StartedAt)),
+                ])),
+            )
+            .value(
+                turn_usage::Column::FirstModelStartAt,
+                Expr::expr(Func::coalesce([
+                    Expr::col((turn_usage::Entity, turn_usage::Column::FirstModelStartAt)),
+                    Expr::col((
+                        Alias::new("excluded"),
+                        turn_usage::Column::FirstModelStartAt,
+                    )),
+                ])),
+            )
+            .value(
+                turn_usage::Column::FirstTokenAt,
+                Expr::expr(Func::coalesce([
+                    Expr::col((turn_usage::Entity, turn_usage::Column::FirstTokenAt)),
+                    Expr::col((Alias::new("excluded"), turn_usage::Column::FirstTokenAt)),
+                ])),
+            )
+            .value(
+                turn_usage::Column::CompletedAt,
+                Expr::expr(Func::coalesce([
+                    Expr::col((Alias::new("excluded"), turn_usage::Column::CompletedAt)),
+                    Expr::col((turn_usage::Entity, turn_usage::Column::CompletedAt)),
+                ])),
+            )
+            .value(
+                turn_usage::Column::DurationMs,
+                Expr::expr(Func::coalesce([
+                    Expr::col((Alias::new("excluded"), turn_usage::Column::DurationMs)),
+                    Expr::col((turn_usage::Entity, turn_usage::Column::DurationMs)),
+                ])),
+            )
+            .value(
+                turn_usage::Column::TimeToFirstTokenMs,
+                Expr::expr(Func::coalesce([
+                    Expr::col((
+                        Alias::new("excluded"),
+                        turn_usage::Column::TimeToFirstTokenMs,
+                    )),
+                    Expr::col((turn_usage::Entity, turn_usage::Column::TimeToFirstTokenMs)),
+                ])),
+            )
+            .value(
+                turn_usage::Column::ModelRequestCount,
+                Expr::col((
+                    Alias::new("excluded"),
+                    turn_usage::Column::ModelRequestCount,
+                )),
+            )
+            .value(
+                turn_usage::Column::ModelRetryCount,
+                Expr::col((Alias::new("excluded"), turn_usage::Column::ModelRetryCount)),
+            )
+            .value(
+                turn_usage::Column::ToolCallCount,
+                Expr::col((Alias::new("excluded"), turn_usage::Column::ToolCallCount)),
+            )
+            .value(
+                turn_usage::Column::ToolErrorCount,
+                Expr::col((Alias::new("excluded"), turn_usage::Column::ToolErrorCount)),
+            )
+            .value(
+                turn_usage::Column::InputTokens,
+                Expr::col((Alias::new("excluded"), turn_usage::Column::InputTokens)),
+            )
+            .value(
+                turn_usage::Column::OutputTokens,
+                Expr::col((Alias::new("excluded"), turn_usage::Column::OutputTokens)),
+            )
+            .value(
+                turn_usage::Column::ReasoningTokens,
+                Expr::col((Alias::new("excluded"), turn_usage::Column::ReasoningTokens)),
+            )
+            .value(
+                turn_usage::Column::CacheCreationInputTokens,
+                Expr::col((
+                    Alias::new("excluded"),
+                    turn_usage::Column::CacheCreationInputTokens,
+                )),
+            )
+            .value(
+                turn_usage::Column::CacheReadInputTokens,
+                Expr::col((
+                    Alias::new("excluded"),
+                    turn_usage::Column::CacheReadInputTokens,
+                )),
+            )
+            .value(
+                turn_usage::Column::ComputedTotalTokens,
+                Expr::col((
+                    Alias::new("excluded"),
+                    turn_usage::Column::ComputedTotalTokens,
+                )),
+            )
+            .value(
+                turn_usage::Column::Retryable,
+                Expr::col((Alias::new("excluded"), turn_usage::Column::Retryable)),
+            )
+            .value(
+                turn_usage::Column::CancelledByUser,
+                Expr::col((Alias::new("excluded"), turn_usage::Column::CancelledByUser)),
+            )
+            .value(
+                turn_usage::Column::ContextExceeded,
+                Expr::col((Alias::new("excluded"), turn_usage::Column::ContextExceeded)),
+            )
+            .value(
+                turn_usage::Column::ErrorType,
+                Expr::expr(Func::coalesce([
+                    Expr::col((Alias::new("excluded"), turn_usage::Column::ErrorType)),
+                    Expr::col((turn_usage::Entity, turn_usage::Column::ErrorType)),
+                ])),
+            )
+            .value(
+                turn_usage::Column::ErrorCode,
+                Expr::expr(Func::coalesce([
+                    Expr::col((Alias::new("excluded"), turn_usage::Column::ErrorCode)),
+                    Expr::col((turn_usage::Entity, turn_usage::Column::ErrorCode)),
+                ])),
+            )
+            .to_owned(),
+    )
+    .exec(&Db(conn))?;
     Ok(())
 }
 
 /// Node `pruneUsage` 的三条 delete（Node 自己再开一个 `begin immediate`；这里已在提交的事务里）。
 pub fn prune(conn: &Connection, before: i64) -> Result<()> {
-    conn.prepare_cached("delete from model_usage where started_at < ?")?
-        .execute([before])?;
-    conn.prepare_cached("delete from turn_usage where started_at < ?")?
-        .execute([before])?;
-    conn.prepare_cached("delete from tool_usage where started_at < ?")?
-        .execute([before])?;
+    model_usage::Entity::delete_many()
+        .filter(model_usage::Column::StartedAt.lt(before))
+        .exec(&Db(conn))?;
+    turn_usage::Entity::delete_many()
+        .filter(turn_usage::Column::StartedAt.lt(before))
+        .exec(&Db(conn))?;
+    tool_usage::Entity::delete_many()
+        .filter(tool_usage::Column::StartedAt.lt(before))
+        .exec(&Db(conn))?;
     Ok(())
-}
-
-/// 一轮已有的用量行的聚合（`turn_usage` 的计数与 token，usage.md §2.4）。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TurnTotals {
-    pub requests: i64,
-    pub retries: i64,
-    pub input: i64,
-    pub output: i64,
-    pub reasoning: i64,
-    pub cache_write: i64,
-    pub cache_read: i64,
-    pub total: i64,
-    pub first_start: Option<i64>,
-    pub first_token: Option<i64>,
-    pub context_exceeded: bool,
-    pub tools: i64,
-    pub tool_errors: i64,
 }
 
 /// 按 `(session_id, turn_id)` 聚合（索引 `model_usage_session_turn_idx`、`tool_usage_session_turn_idx`）。
 ///
-/// 模型请求只数主循环的（Node `querySourceForTask` 的三种来源）。修 bug（工作线 F73）：会话标题的行与首条输入同一轮
+/// 模型请求数主循环的（Node `querySourceForTask` 的三种来源）与压缩摘要的。修 bug（工作线 F73）：会话标题的行与首条输入同一轮
 /// （usage.md §2.1.1），以前按轮聚合会把它算进回合用量；Node 的回合用量只数回合自己的请求事件，标题有自己的事件列表。
+/// 修 bug（SMALL-FIXES，usage.md §2.1.2）：压缩摘要的请求在 Node 的回合事件列表里（自动、反应式压缩用回合的 trace 与事件），
+/// 回合用量数它；以前这里不数，压缩的 token 不进这一轮的合计。
 /// `+query_source` 不让 SQLite 改用来源的索引。
 pub fn turn_totals(conn: &Connection, session: &str, turn: &str) -> Result<TurnTotals> {
     // 查询里 `max(context_exceeded)` 那一列的序号（从 0 数）。
@@ -503,7 +524,7 @@ pub fn turn_totals(conn: &Connection, session: &str, turn: &str) -> Result<TurnT
                coalesce(sum(computed_total_tokens), 0), min(started_at), min(first_token_at),
                coalesce(max(context_exceeded), 0)
              from model_usage where session_id = ? and turn_id = ?
-              and +query_source in ('main_turn', 'subagent', 'workflow_child')",
+              and +query_source in ('main_turn', 'subagent', 'workflow_child', 'compact')",
         )?
         .query_row([session, turn], |r| {
             Ok(TurnTotals {
@@ -532,23 +553,21 @@ pub fn turn_totals(conn: &Connection, session: &str, turn: &str) -> Result<TurnT
 
 /// 这一轮已有的 `turn_usage.started_at`（主键查询）。
 pub fn turn_started(conn: &Connection, session: &str, turn: &str) -> Result<Option<i64>> {
-    use rusqlite::OptionalExtension;
-    Ok(conn
-        .prepare_cached("select started_at from turn_usage where session_id = ? and turn_id = ?")?
-        .query_row([session, turn], |r| r.get(0))
-        .optional()?)
+    Ok(
+        turn_usage::Entity::find_by_id((session.to_owned(), turn.to_owned()))
+            .one(&Db(conn))?
+            .map(|row| row.started_at),
+    )
 }
 
 /// 这条输入所在的轮次结束时是错误（`turn_usage.status = 'error'`，最近完成的一行）。没有这一行（还没结束、被中途
 /// 杀掉）时为 false。
 pub fn turn_failed(conn: &Connection, session: &str, user_message: &str) -> Result<bool> {
-    use rusqlite::OptionalExtension;
-    let status: Option<String> = conn
-        .prepare_cached(
-            "select status from turn_usage where session_id = ? and user_message_id = ? \
-             order by completed_at desc limit 1",
-        )?
-        .query_row([session, user_message], |r| r.get(0))
-        .optional()?;
+    let status = turn_usage::Entity::find()
+        .filter(turn_usage::Column::SessionId.eq(session))
+        .filter(turn_usage::Column::UserMessageId.eq(user_message))
+        .order_by_desc(turn_usage::Column::CompletedAt)
+        .one(&Db(conn))?
+        .map(|row| row.status);
     Ok(status.as_deref() == Some("error"))
 }

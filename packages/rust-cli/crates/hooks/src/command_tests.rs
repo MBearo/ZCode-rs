@@ -6,6 +6,8 @@ use rust_cli_kernel_api::env::CommandKind;
 use rust_cli_kernel_api::env_shell::CwdScope;
 use rust_cli_kernel_api::ids::{EnvironmentId, Generation, SessionId};
 
+use rust_cli_base::plugin::{PluginContext, PluginOption};
+
 use super::*;
 use crate::test_support::{Script, ScriptedEnv, script, workspace};
 
@@ -17,8 +19,9 @@ fn hook(command: &str) -> CommandHook {
         timeout: None,
         condition: None,
         background: false,
-        plugin_root: None,
+        plugin: None,
         deny_on_error: false,
+        status_message: None,
     }
 }
 
@@ -109,13 +112,13 @@ fn exec_form_expands_the_session_id() {
         ..hook("log")
     };
     assert_eq!(
-        command_line(&exec, "/w", Some("sess_1")),
-        "'log' 'sess_1' 'sess_1:sess_1'"
+        command_line(&exec, "/w", Some("sess_1")).as_deref(),
+        Ok("'log' 'sess_1' 'sess_1:sess_1'")
     );
     // 没有会话时原样留下。
     assert_eq!(
-        command_line(&exec, "/w", None),
-        "'log' '${ZCODE_SESSION_ID}' '${CLAUDE_SESSION_ID}:${CLAUDE_CODE_SESSION_ID}'"
+        command_line(&exec, "/w", None).as_deref(),
+        Ok("'log' '${ZCODE_SESSION_ID}' '${CLAUDE_SESSION_ID}:${CLAUDE_CODE_SESSION_ID}'")
     );
 }
 
@@ -170,12 +173,12 @@ fn exec_form_quotes_each_part() {
         ..hook("node")
     };
     assert_eq!(
-        command_line(&exec, "/w", None),
-        r"'node' '/w/a b.js' 'it'\''s'"
+        command_line(&exec, "/w", None).as_deref(),
+        Ok(r"'node' '/w/a b.js' 'it'\''s'")
     );
     assert_eq!(
-        command_line(&hook("echo $ZCODE_PROJECT_DIR"), "/w", None),
-        "echo $ZCODE_PROJECT_DIR"
+        command_line(&hook("echo $ZCODE_PROJECT_DIR"), "/w", None).as_deref(),
+        Ok("echo $ZCODE_PROJECT_DIR")
     );
     assert_eq!(
         task_id(&OperationId::new("op_1")),
@@ -187,28 +190,53 @@ fn exec_form_quotes_each_part() {
     );
 }
 
-/// 插件的 hook：命令与参数里的插件目录变量替换，环境变量两套名字都给（hooks.md §2.2 第 7 条）。
+fn kit_context(options: rust_cli_base::plugin::PluginOptions) -> Arc<PluginContext> {
+    Arc::new(PluginContext {
+        id: "kit@inline".to_owned(),
+        name: "kit".to_owned(),
+        root: "/Users/dev/plugins/kit".to_owned(),
+        data: Some("/Users/dev/.zcode/cli/plugins/data/kit@inline".to_owned()),
+        options,
+        declares_options: true,
+    })
+}
+
+/// 插件的 hook：命令与参数里的插件目录、数据目录变量替换，环境变量两套名字都给（hooks.md §2.2 第 3 条）。数据目录、id、
+/// 名字与配置值是 PLUG-P0 加的（ext.md §4.10），旧代码没有。
 #[tokio::test]
-async fn plugin_hooks_see_their_root() {
+async fn plugin_hooks_see_their_root_data_and_options() {
     let root = "/Users/dev/plugins/kit";
+    let data = "/Users/dev/.zcode/cli/plugins/data/kit@inline";
+    let options = std::collections::BTreeMap::from([
+        ("color".to_owned(), PluginOption::Plain("blue".to_owned())),
+        (
+            "token".to_owned(),
+            PluginOption::Secret(rust_cli_base::secret::RedactedString::new("s3cret")),
+        ),
+    ]);
     let shell = CommandHook {
-        plugin_root: Some(root.to_owned()),
-        ..hook("${CLAUDE_PLUGIN_ROOT}/a.sh ${ZCODE_PLUGIN_ROOT}")
+        plugin: Some(kit_context(options)),
+        ..hook("${CLAUDE_PLUGIN_ROOT}/a.sh ${ZCODE_PLUGIN_DATA}")
     };
     assert_eq!(
-        command_line(&shell, "/w", None),
-        "/Users/dev/plugins/kit/a.sh /Users/dev/plugins/kit"
+        command_line(&shell, "/w", None).as_deref(),
+        Ok("/Users/dev/plugins/kit/a.sh /Users/dev/.zcode/cli/plugins/data/kit@inline")
     );
     let exec = CommandHook {
-        args: Some(vec!["${CLAUDE_PLUGIN_ROOT}/b.js".to_owned()]),
+        args: Some(vec![
+            "${CLAUDE_PLUGIN_ROOT}/b.js".to_owned(),
+            "--color=${user_config.color}".to_owned(),
+        ]),
         ..shell.clone()
     };
     assert_eq!(
-        command_line(&exec, "/w", None),
-        "'/Users/dev/plugins/kit/a.sh /Users/dev/plugins/kit' '/Users/dev/plugins/kit/b.js'"
+        command_line(&exec, "/w", None).as_deref(),
+        Ok(
+            "'/Users/dev/plugins/kit/a.sh /Users/dev/.zcode/cli/plugins/data/kit@inline' '/Users/dev/plugins/kit/b.js' '--color=blue'"
+        )
     );
     let env = ScriptedEnv::with(&[(
-        "/Users/dev/plugins/kit/a.sh /Users/dev/plugins/kit",
+        "/Users/dev/plugins/kit/a.sh /Users/dev/.zcode/cli/plugins/data/kit@inline",
         script("", "", 0),
     )]);
     run_with(&env, &shell, 5_000, CancellationToken::new()).await;
@@ -218,6 +246,44 @@ async fn plugin_hooks_see_their_root() {
     for name in ["CLAUDE_PLUGIN_ROOT", "ZCODE_PLUGIN_ROOT"] {
         assert_eq!(io.env.get(name).map(String::as_str), Some(root), "{name}");
     }
+    for name in ["CLAUDE_PLUGIN_DATA", "ZCODE_PLUGIN_DATA"] {
+        assert_eq!(io.env.get(name).map(String::as_str), Some(data), "{name}");
+    }
+    assert_eq!(io.env["ZCODE_PLUGIN_ID"], "kit@inline");
+    assert_eq!(io.env["ZCODE_PLUGIN_NAME"], "kit");
+    assert_eq!(io.env["ZCODE_PLUGIN_OPTION_TOKEN"], "s3cret");
+    assert_eq!(
+        io.env[&format!("{}_COLOR", rust_cli_base::names::vars::CLAUDE_PLUGIN_OPTION)],
+        "blue"
+    );
+}
+
+/// shell 形式写了 `${user_config.*}`、exec 形式引用敏感键或没有值的键：这个 hook 不运行，结果是错误（ext.md §4.10）。
+#[tokio::test]
+async fn plugin_hooks_refuse_unsafe_option_references() {
+    let options = std::collections::BTreeMap::from([(
+        "token".to_owned(),
+        PluginOption::Secret(rust_cli_base::secret::RedactedString::new("s3cret")),
+    )]);
+    let shell = CommandHook {
+        plugin: Some(kit_context(options)),
+        ..hook("echo ${user_config.token}")
+    };
+    let env = ScriptedEnv::default();
+    let Raw::Failed(message) = run_with(&env, &shell, 1_000, CancellationToken::new()).await else {
+        panic!("the hook should fail");
+    };
+    assert!(message.contains("shell-form"), "{message}");
+    assert!(!message.contains("s3cret"), "{message}");
+    for arg in ["${user_config.token}", "${user_config.nope}"] {
+        let exec = CommandHook {
+            args: Some(vec![arg.to_owned()]),
+            ..shell.clone()
+        };
+        let line = command_line(&exec, "/w", None);
+        assert!(line.is_err(), "{arg}: {line:?}");
+    }
+    assert!(env.started().is_empty(), "nothing ran");
 }
 
 /// F11（R2-18）：hook 的 stdout 与 stderr 在内存里合计最多 8 MiB（hooks.md §5.1、D16），先到先留；旧代码全部攒下。

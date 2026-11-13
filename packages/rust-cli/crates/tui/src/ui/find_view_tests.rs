@@ -148,6 +148,9 @@ fn started() -> KernelEvent {
     KernelEvent::TurnStarted {
         turn: TurnId::new("t1"),
         command: None,
+        origin: rust_cli_kernel_api::session_api::TurnOrigin::Input,
+        started_at: 0,
+        works: Vec::new(),
     }
 }
 
@@ -156,6 +159,11 @@ fn finished() -> KernelEvent {
         turn: TurnId::new("t1"),
         outcome: TurnOutcome::Success,
         usage: None,
+        time: rust_cli_kernel_api::session_api::TurnTime {
+            ended_at: 0,
+            active_ms: 0,
+        },
+        files: Vec::new(),
     }
 }
 
@@ -169,6 +177,7 @@ fn conversation(screen: &mut Screen) {
         tool_use: ToolUseId::new("tu1"),
         name: "Bash".into(),
         input: json!({"command": "ls"}),
+        started_at: 0,
     });
     screen.event(KernelEvent::MessageDone {
         message: assistant(
@@ -189,6 +198,7 @@ fn conversation(screen: &mut Screen) {
             is_error: false,
             display: serde_json::Value::Null,
         },
+        cancelled: false,
     });
     screen.event(KernelEvent::MessageDone {
         message: Message::User(UserMessage {
@@ -337,7 +347,9 @@ fn streamed_text_adds_matches_without_moving_the_current_one() {
     let delta = |text: &str| KernelEvent::StreamDelta {
         turn: TurnId::new("t1"),
         response: 0,
+        message: rust_cli_kernel_api::ids::MessageId::new("msg_1"),
         index: 0,
+        tool_use: None,
         delta: BlockDelta::Text(text.into()),
     };
     screen.event(delta("first alpha\n\n"));

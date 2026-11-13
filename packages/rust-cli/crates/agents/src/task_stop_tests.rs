@@ -173,6 +173,13 @@ async fn the_main_thread_stops_a_command_of_its_subagent() {
         text(&stopped),
         r#"{"message":"Successfully stopped task: b1 (sleep 30)","task_id":"b1","task_type":"local_bash","command":"sleep 30"}"#
     );
+    // K-W1（session-lifecycle.md §10.28）：停了的命令没有终态通知，结果说明它结束了
+    assert_eq!(
+        rust_cli_kernel_api::background::BackgroundChange::of(&stopped),
+        Some(rust_cli_kernel_api::background::BackgroundChange::Stopped {
+            id: "b1".to_owned()
+        })
+    );
     assert!(shells.commands.lock().unwrap().is_empty());
     // 另一个会话（不在这个顶层会话里）看不到它。
     harness.set_machine(
@@ -361,7 +368,11 @@ async fn stopping_a_remote_command_names_its_machine() {
         text(&output),
         r#"{"message":"Successfully stopped task: b0000000r (sleep 100)","task_id":"b0000000r","task_type":"local_bash","command":"sleep 100","machine":"dev-a"}"#
     );
-    assert_eq!(output.display, json!({"machine": "dev-a"}));
+    // K-W1：停了的命令另带 `background`（session-lifecycle.md §10.28）
+    assert_eq!(
+        output.display,
+        json!({"machine": "dev-a", "background": {"change": "stopped", "id": "b0000000r"}})
+    );
 
     let mut local = harness(None);
     local.set_machine(
@@ -380,5 +391,8 @@ async fn stopping_a_remote_command_names_its_machine() {
         text(&output),
         r#"{"message":"Successfully stopped task: b0000000l (sleep 100)","task_id":"b0000000l","task_type":"local_bash","command":"sleep 100"}"#
     );
-    assert_eq!(output.display, serde_json::Value::Null);
+    assert_eq!(
+        output.display,
+        json!({"background": {"change": "stopped", "id": "b0000000l"}})
+    );
 }

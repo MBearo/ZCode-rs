@@ -14,6 +14,8 @@ pub enum Op {
     StatMany,
     ListDir,
     ReadText,
+    /// 文件末尾的字节（SMALL-4）。
+    ReadTail,
     PutFile,
     Glob,
     ListFiles,
@@ -66,7 +68,7 @@ pub enum OpKind {
 }
 
 impl Op {
-    pub const ALL: [Self; 41] = [
+    pub const ALL: [Self; 42] = [
         Self::Facts,
         Self::PathFacts,
         Self::ReadFile,
@@ -75,6 +77,7 @@ impl Op {
         Self::StatMany,
         Self::ListDir,
         Self::ReadText,
+        Self::ReadTail,
         Self::PutFile,
         Self::Glob,
         Self::ListFiles,
@@ -121,6 +124,7 @@ impl Op {
             Self::StatMany => "files.stat_many",
             Self::ListDir => "files.list_dir",
             Self::ReadText => "files.read_text",
+            Self::ReadTail => "files.read_tail",
             Self::PutFile => "files.put_file",
             Self::Glob => "search.glob",
             Self::ListFiles => "search.list_files",
@@ -171,6 +175,7 @@ impl Op {
             | Self::StatMany
             | Self::ListDir
             | Self::ReadText
+            | Self::ReadTail
             | Self::PutFile => Capability::Files,
             Self::Glob | Self::ListFiles | Self::Grep => Capability::Search,
             Self::StartCommand | Self::WatchCommand | Self::Cancel | Self::CloseSession => {
@@ -210,6 +215,7 @@ impl Op {
             | Self::StatMany
             | Self::ListDir
             | Self::ReadText
+            | Self::ReadTail
             | Self::Glob
             | Self::ListFiles
             | Self::Grep

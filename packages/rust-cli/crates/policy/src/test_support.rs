@@ -103,7 +103,9 @@ pub fn run_in<T>(
     let base = rules(entries);
     let rules = Rules {
         base: &base,
-        session: &[],
+        layer: &[],
+        allowed: &[],
+        stripped: None,
     };
     let root = paths.roots.first().map_or(CWD, String::as_str);
     let inputs = Inputs {

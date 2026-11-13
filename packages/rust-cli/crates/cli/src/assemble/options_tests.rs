@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use super::*;
 
 use rust_cli_base::hosts::BIGMODEL_ANTHROPIC;
@@ -110,24 +112,29 @@ fn stream_idle_follows_the_zcode_variables() {
 /// `ZCODE_ENABLE_TASKS=false` 关闭且优先；都没有时按模型。
 #[test]
 fn task_tools_follow_the_zcode_variables() {
-    assert_eq!(task_tools(&env(&[])), None);
+    let off = |pairs: &[(&str, &str)]| task_tools(&env(pairs), false);
+    assert_eq!(off(&[]), None);
+    assert_eq!(off(&[("ZCODE_ENABLE_TODO_TOOLS", "1")]), Some(true));
+    assert_eq!(off(&[("ZCODE_ENABLE_TODO_TOOLS", "0")]), None);
+    assert_eq!(off(&[("ZCODE_ENABLE_TASKS", "false")]), Some(false));
     assert_eq!(
-        task_tools(&env(&[("ZCODE_ENABLE_TODO_TOOLS", "1")])),
-        Some(true)
-    );
-    assert_eq!(task_tools(&env(&[("ZCODE_ENABLE_TODO_TOOLS", "0")])), None);
-    assert_eq!(
-        task_tools(&env(&[("ZCODE_ENABLE_TASKS", "false")])),
-        Some(false)
-    );
-    assert_eq!(
-        task_tools(&env(&[
+        off(&[
             ("ZCODE_ENABLE_TODO_TOOLS", "true"),
             ("ZCODE_ENABLE_TASKS", "0"),
-        ])),
+        ]),
         Some(false)
     );
-    assert_eq!(task_tools(&env(&[("ZCODE_ENABLE_TASKS", "1")])), None);
+    assert_eq!(off(&[("ZCODE_ENABLE_TASKS", "1")]), None);
+}
+
+/// 宿主的启动选项（App，agents.md §7.1，SMALL-6）：打开，与模型无关；`ZCODE_ENABLE_TASKS=false` 仍然优先。
+#[test]
+fn the_host_opt_in_turns_task_tools_on_unless_tasks_are_disabled() {
+    assert_eq!(task_tools(&env(&[]), true), Some(true));
+    assert_eq!(
+        task_tools(&env(&[("ZCODE_ENABLE_TASKS", "false")]), true),
+        Some(false)
+    );
 }
 
 /// 两个只给测试用的声明（model.md §6）：接受时按真值读。
@@ -166,6 +173,25 @@ fn the_assumed_base_url_is_a_test_declaration() {
     assert_eq!(assumed_base_url(TestDeclarations::Ignored, &snapshot), None);
 }
 
+/// 假的系统凭据库文件（CRED-V2，platform.md §13.8）：只在接受测试声明时读，空白当没设；release 构建设了也走本机的凭据库。
+#[test]
+fn the_keyring_file_is_a_test_declaration() {
+    let snapshot = env(&[("_ZCODE_ASSUME_KEYRING_FILE", "/tmp/keys.json")]);
+    assert_eq!(
+        assumed_keyring_file(TestDeclarations::Accepted, &snapshot),
+        Some(PathBuf::from("/tmp/keys.json"))
+    );
+    let blank = env(&[("_ZCODE_ASSUME_KEYRING_FILE", " ")]);
+    assert_eq!(
+        assumed_keyring_file(TestDeclarations::Accepted, &blank),
+        None
+    );
+    assert_eq!(
+        assumed_keyring_file(TestDeclarations::Ignored, &snapshot),
+        None
+    );
+}
+
 /// 工作线 F52b（用户决定 2026-10-22）：不接受测试声明（release 构建）时设了也不生效。
 #[test]
 fn ignored_declarations_are_not_read() {
@@ -174,7 +200,6 @@ fn ignored_declarations_are_not_read() {
         ("_ZCODE_ASSUME_TOOL_SEARCH", "1"),
         ("_ZCODE_ASSUME_MONITOR_OFF", "1"),
         ("_ZCODE_ASSUME_LOOPBACK_EXECUTOR", "1"),
-        ("_ZCODE_ASSUME_RULE_MODEL", rust_cli_base::models::GLM_5_3),
     ]);
     assert_eq!(
         assumptions(TestDeclarations::Ignored, &declared),
@@ -303,4 +328,31 @@ fn the_ssh_entry_is_read_only_when_declarations_are_accepted() {
     );
     assert_eq!(ssh_assumption(TestDeclarations::Ignored, &vars), None);
     assert_eq!(ssh_assumption(TestDeclarations::Accepted, &env(&[])), None);
+}
+
+/// `ZCODE_MODEL_RETRY_MAX_RETRIES`（provider-errors.md §4）：照 Node 的 `parseNonNegativeInteger`——去空白、十进制（可带小数与指数，
+/// 取整数部分）、非负且有限才算；否则不用它（缺省 10）。以前不读，E2E 用 `0` 关重试时 rust 仍重试 10 次。
+#[test]
+fn the_model_retry_cap_reads_like_node() {
+    let read = |value: &str| model_retries(&env(&[("ZCODE_MODEL_RETRY_MAX_RETRIES", value)]));
+    assert_eq!(read("0"), Some(0));
+    assert_eq!(read(" 3 "), Some(3));
+    assert_eq!(read("2.9"), Some(2));
+    assert_eq!(read("1e1"), Some(10));
+    for ignored in ["", "  ", "-1", "abc", "inf", "NaN"] {
+        assert_eq!(read(ignored), None, "{ignored:?}");
+    }
+    assert_eq!(model_retries(&env(&[])), None);
+}
+
+/// `ZCODE_DISABLE_NONSTREAMING_FALLBACK`（provider-errors.md §3.6）：开关的真值才关掉非流式回退。
+#[test]
+fn the_nonstreaming_fallback_switch_is_a_flag() {
+    let read = |value: &str| {
+        nonstreaming_fallback_disabled(&env(&[("ZCODE_DISABLE_NONSTREAMING_FALLBACK", value)]))
+    };
+    assert!(read("1"));
+    assert!(read("true"));
+    assert!(!read("0"));
+    assert!(!nonstreaming_fallback_disabled(&env(&[])));
 }

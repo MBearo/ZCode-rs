@@ -17,7 +17,7 @@
 //    的校验和相同；一边持 `begin immediate`（模拟长迁移）1 s 时另一边打开全新 / 已是 WAL 但未迁移的库，等到
 //    释放后成功（两个方向）。
 //
-// 用法：node scripts/rust-cli/node-interop-race.mjs [--node-root <装好依赖的检出>]
+// 用法：HOME=<临时目录> CARGO_HOME=… RUSTUP_HOME=… node scripts/rust-cli/node-interop-race.mjs [--node-root <装好依赖的检出>]
 // 也由 node-interop-check.mjs 调用（`checkRace(ctx)`）。
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
@@ -27,6 +27,7 @@ import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual, promisify } from "node:util";
+import { refuseRealHome } from "./node-interop-home.mjs";
 import { ensureTypeScript, nodeRootFromArgs, repoRoot as root } from "./node-root.mjs";
 
 const run = promisify(execFile);
@@ -41,6 +42,11 @@ const PAUSE_MS = 2;
 const SHORT_HOLD_MS = 1000;
 const LONG_HOLD_MS = 6500;
 const MIGRATION_HOLD_MS = 1000;
+/**
+ * Node `SQLITE_MIGRATIONS` 的个数；rust-cli 的 `MIGRATIONS` 照它（node-store.md §2）。staging 加了第 25 个
+ * （`0025_session_permanent_deletion`，重做线 EXP-DEFECTS-5 跟上）。
+ */
+const NODE_MIGRATIONS = 25;
 /**
  * 迁移竞争里 Node 晚起跑的毫秒数。同时起跑时 Node（约 17 ms 补齐迁移）总比 rust-cli 的 debug 构建（约 35 ms）先
  * 拿到写锁；晚几毫秒起跑让 rust-cli 先迁移、Node 等它，两种先后都走到。
@@ -301,7 +307,7 @@ export async function checkRace(ctx) {
   };
   try {
     const { migrations } = await node.call("migrations").done();
-    expectEqual("Node has 24 migrations", migrations.length, 24);
+    expectEqual(`Node has ${NODE_MIGRATIONS} migrations`, migrations.length, NODE_MIGRATIONS);
 
     // a. 不同会话同时写。
     {
@@ -552,7 +558,7 @@ export async function checkRace(ctx) {
         );
         expectEqual(
           `d${i}: one side applies all migrations`,
-          [0, 24].includes(nodeOpen.applied),
+          [0, NODE_MIGRATIONS].includes(nodeOpen.applied),
           true,
         );
         expectEqual(`d${i}: the ledger`, ledger(dbOf(dir)), {
@@ -562,7 +568,7 @@ export async function checkRace(ctx) {
         });
         // 先补齐迁移的一边；Node 等过锁时标 `node waited`。各自从起跑到打开完成的毫秒数。
         winners.push(
-          `+${offset}ms ${nodeOpen.applied === 24 ? "node" : "rust"} migrated${nodeOpen.waited ? ", node waited" : ""} ` +
+          `+${offset}ms ${nodeOpen.applied === NODE_MIGRATIONS ? "node" : "rust"} migrated${nodeOpen.waited ? ", node waited" : ""} ` +
             `(node ${nodeOpen.end - nodeOpen.start} ms, rust ${rustOpen.elapsed} ms)`,
         );
       }
@@ -654,6 +660,8 @@ export async function checkRace(ctx) {
 
 const isMain = process.argv[1] && resolve(process.argv[1]) === import.meta.filename;
 if (isMain) {
+  // HOME 或 `ZCODE_*` 指向真实用户目录时什么都不做（node-store.md §6.1）
+  refuseRealHome("node-interop-race");
   const { nodeRoot, args } = nodeRootFromArgs(process.argv.slice(2));
   // 协调者本身不导入 TypeScript；这一步检查依赖（没有时提示并以 2 退出），与其他互操作脚本一致。
   ensureTypeScript(import.meta.filename, nodeRoot, args);

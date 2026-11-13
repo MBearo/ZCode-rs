@@ -1,12 +1,13 @@
 // 复制自 rust/crates/kit/src/js.rs（feat/rs 79b6691c55）。
 //! 与 JavaScript 语义一致的文本工具（docs/specs/rust-host-cli-boundary.md §3.1）：移植 Node 逻辑时
 //! CLI 与 Host 都要用的 `String.prototype.trim` / UTF-16 长度、`JSON.stringify` 与
-//! `Date.prototype.toISOString`、`Number.prototype.toString(36)`。
+//! `Date.prototype.toISOString`、`Number.prototype.toString(36)`、`encodeURIComponent` / `decodeURIComponent`。
 
 pub mod date;
 pub mod json;
 pub(crate) mod radix;
 pub mod string;
+pub mod uri;
 
 pub use date::iso_timestamp;
 pub use radix::base36;

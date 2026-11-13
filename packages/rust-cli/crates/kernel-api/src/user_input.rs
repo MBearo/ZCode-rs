@@ -33,11 +33,38 @@ pub enum BashRun {
     Interrupted,
 }
 
+/// 用户附上的媒体与上传的文件给模型的样子（docs/specs/rust-cli/session-lifecycle.md §10.41）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AttachedMedia {
+    /// 进这条输入的用户消息、排在正文之后的块：本机的媒体、上传的非图片的块（PDF、占位文字）、上传的图片（最后）。
+    pub content: Vec<ContentBlock>,
+    /// 随这条输入提交的 attachment：上传的文字。
+    pub attachments: Vec<InputAttachment>,
+}
+
 #[async_trait]
 pub trait UserInputs: Send + Sync {
     /// 普通输入里的 `@` 提及 → attachment，顺序见 tui-input.md §1.1。读文件经 Read 工具（同一个 readFileState），
     /// 判决链的规则拒绝的、不存在的、不是文本的跳过。
     async fn mentions(&self, input: &str, context: ToolUseContext) -> Vec<InputAttachment>;
+
+    /// 用户附上的文件 → attachment（docs/specs/rust-cli/session-lifecycle.md §10.14）：每个文件按 `@` 提及整个文件的规则读
+    /// （同一个 Read 工具、同一份 readFileState、同一套 deny 规则），按给出的顺序；读不出的跳过。媒体文件不在这里读（[`Self::media`]）。
+    async fn attached(
+        &self,
+        files: &[crate::input_extras::AttachedFile],
+        context: ToolUseContext,
+    ) -> Vec<InputAttachment>;
+
+    /// 用户附上的媒体文件（[`crate::input_extras::AttachedFile::is_media`]）与上传的文件 → 给模型的块与 attachment（§10.41）：
+    /// 图片照 Node 缩放，PDF 是 document，视频与读不出的是占位文字，上传的文字是提醒。本机文件经判决链的 deny 规则与主 env 读，
+    /// 拒绝的、不存在的跳过；上传的 Artifact 找不到的跳过。
+    async fn media(
+        &self,
+        files: &[crate::input_extras::AttachedFile],
+        uploads: &[crate::input_extras::UploadedFile],
+        context: ToolUseContext,
+    ) -> AttachedMedia;
 
     /// bash 模式：经 Bash 工具执行（不经判决链与 hooks，不用 sandbox；同一个 shell 状态与 cwd）。
     /// 取消令牌是本回合的中止信号。
@@ -56,6 +83,23 @@ pub struct NoUserInputs;
 impl UserInputs for NoUserInputs {
     async fn mentions(&self, _input: &str, _context: ToolUseContext) -> Vec<InputAttachment> {
         Vec::new()
+    }
+
+    async fn attached(
+        &self,
+        _files: &[crate::input_extras::AttachedFile],
+        _context: ToolUseContext,
+    ) -> Vec<InputAttachment> {
+        Vec::new()
+    }
+
+    async fn media(
+        &self,
+        _files: &[crate::input_extras::AttachedFile],
+        _uploads: &[crate::input_extras::UploadedFile],
+        _context: ToolUseContext,
+    ) -> AttachedMedia {
+        AttachedMedia::default()
     }
 
     async fn bash(

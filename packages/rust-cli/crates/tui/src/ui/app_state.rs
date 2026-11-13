@@ -64,6 +64,8 @@ pub struct KeyState {
     /// 终端分辨得出增强按键（修复线 F104，tui-input.md §11.1.1）：进界面时键盘增强的查询结论，由 `Screen` 带进来；
     /// 决定立即发送的提示写 ctrl+enter 还是 ctrl+x ctrl+s。
     pub keyboard_enhanced: bool,
+    /// ← 打开任务列表的手势（tui-cockpit.md §3.5）。
+    pub cockpit: super::cockpit_gesture::CockpitGesture,
 }
 
 /// 当前会话的快照（runner 按请求序号写入）：离开会话时清空。

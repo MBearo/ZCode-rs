@@ -13,6 +13,10 @@ workspace = true
 [lib]
 doctest = false
 
+[features]
+# 测试替身（内存里的系统凭据库，platform.md §13.8）：cli 的进程内测试用。
+testing = []
+
 [dependencies]
 # option_map.rs 复制自 rust/crates/shared，内部错误沿用 anyhow；对外的错误类型用 thiserror。
 anyhow.workspace = true
@@ -20,6 +24,8 @@ async-trait.workspace = true
 base64.workspace = true
 # 团队列表与各项目的权益同时查询（join_all，不起任务，platform.md §9.2）。
 futures-util.workspace = true
+# MCP 远程服务器的 OAuth：PKCE、授权地址、换令牌与刷新（docs/specs/rust-cli/ext.md §3.12.12，README §3.2.1）。
+oauth2.workspace = true
 regress.workspace = true
 ring.workspace = true
 rust-cli-base.workspace = true
@@ -28,6 +34,7 @@ rust-cli-kernel-api.workspace = true
 # 项目令牌与 CLI OAuth 登录的请求（docs/specs/rust-cli/platform.md §5.4、§5.6）。
 rust-cli-net.workspace = true
 rust-cli-paths.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true

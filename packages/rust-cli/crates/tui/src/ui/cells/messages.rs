@@ -88,8 +88,8 @@ pub fn agent(text: &str, streaming: bool, ctx: &Ctx<'_>) -> Vec<StyledLine> {
     }
     // 流式中增量排版，只重排开放的末尾（修复线 F6，审查 R5-5；tui-kit.md §3.5）。
     match ctx.markdown.filter(|_| streaming) {
-        Some(memo) => memo.answer(text, None, ctx.width, ctx.ink),
-        None => markdown::answer(text, ctx.width, ctx.ink),
+        Some(memo) => memo.answer(text, None, ctx.width, ctx.ink, ctx.lang),
+        None => markdown::answer(text, ctx.width, ctx.ink, ctx.lang),
     }
 }
 
@@ -225,7 +225,7 @@ pub fn interrupted(ctx: &Ctx<'_>) -> Vec<StyledLine> {
 /// 启动头（docs/specs/rust-cli/tui.md §7.3）是 Colophon：一行空行，`ZCode`（Z 是 brand 色）与 fg3 的版本——npm 上有更新的版本
 /// （`newer`）时行尾接 fg2 的 `   X is out · ` 与 brand 的 `zcode update`——、fg2 的目录。恢复的会话（`resumed`，与它的标题）
 /// 接着是粗体的标题与 fg3 的 `started Thu 1 Jan, 00:00`；否则有话要说时才有第 4 行起，bypassPermissions 时是
-/// `permissions: Full access`（err）。最后一行空行。
+/// `permissions: Full access`（模式的墨，同状态栏）。最后一行空行。
 pub fn header(
     mode: PermissionMode,
     newer: Option<&str>,
@@ -288,9 +288,14 @@ fn header_row4(mode: PermissionMode, ctx: &Ctx<'_>) -> Vec<Span> {
         Lang::En => "permissions: ",
         Lang::Zh => "权限：",
     };
+    // 修 bug（2026-11-12，用户：“表意一样，颜色不一样，要统一”）：以前这里是 err 的红色，状态栏的同一个模式是 code 的琥珀色。
+    // 模式的墨只有一处定义（`footer::bar_mode_style`），这里照它画。
     vec![
         Span::new(label, theme.fg3),
-        Span::new(words::full_access(ctx.lang), Style::fg(theme.err)),
+        Span::new(
+            words::full_access(ctx.lang),
+            crate::ui::footer::bar_mode_style(mode, theme),
+        ),
     ]
 }
 

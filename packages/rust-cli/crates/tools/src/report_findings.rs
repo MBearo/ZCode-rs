@@ -4,6 +4,8 @@
 //! 只是条数。描述与 schema 在 `prompts/tools/`。
 
 use async_trait::async_trait;
+use rust_cli_kernel_api::classifier::ClassifierInput;
+use rust_cli_kernel_api::permission::PermissionDecision;
 use rust_cli_kernel_api::tool::{
     PromptContext, Tool, ToolError, ToolOutput, ToolProgress, ToolUseContext,
 };
@@ -48,6 +50,10 @@ fn summary(count: usize) -> String {
 
 #[async_trait]
 impl Tool for ReportFindingsTool {
+    fn classifier_input(&self, input: &Value) -> ClassifierInput {
+        crate::classifier_input::report_findings(input)
+    }
+
     fn name(&self) -> &str {
         NAME
     }
@@ -74,6 +80,17 @@ impl Tool for ReportFindingsTool {
 
     fn max_result_size_chars(&self) -> Option<usize> {
         Some(MAX_RESULT_CHARS)
+    }
+
+    /// 没有专属的权限检查，放行（tools-more.md §12）。修复：以前用缺省的 Passthrough，dontAsk 下被拒，模型报不出发现。
+    async fn check_permissions(
+        &self,
+        _input: &Value,
+        _context: &ToolUseContext,
+    ) -> PermissionDecision {
+        PermissionDecision::Allow {
+            updated_input: None,
+        }
     }
 
     async fn call(
@@ -135,5 +152,18 @@ mod tests {
             assert_eq!(output_text(&output), expected);
             assert_eq!(output.display["level"], json!("high"));
         }
+    }
+
+    /// 放行，不经询问（dontAsk 下也能报）。以前是 Passthrough，dontAsk 下被拒。
+    #[tokio::test]
+    async fn reporting_needs_no_permission() {
+        let context = Ctx::new(Arc::new(ScriptedInteractions::default())).build();
+        let decision = ReportFindingsTool::new()
+            .check_permissions(&json!({"findings": []}), &context)
+            .await;
+        assert!(
+            matches!(decision, PermissionDecision::Allow { .. }),
+            "{decision:?}"
+        );
     }
 }

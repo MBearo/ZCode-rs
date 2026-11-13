@@ -42,6 +42,12 @@ pub enum Choice {
     ExportCopy,
     /// `/export` 的存成文件（草稿变成 `/export <缺省文件名>`）。
     ExportFile,
+    /// `/add-dir` 确认框的一项（permission-updates.md §6.1）：用户给的参数、检查过的目录与选了什么。
+    Directory {
+        path: String,
+        directory: rust_cli_kernel_api::env::EnvPath,
+        answer: super::add_dir::DirectoryAnswer,
+    },
 }
 
 /// 列表是哪一个：决定画法（`list_draw.rs`）与跟着草稿的前缀（`draft_layer.rs`）；选中后做什么由 [`Choice`] 决定。
@@ -56,6 +62,8 @@ pub enum Purpose {
     Theme,
     /// `/export` 的两种方式（Puffin `export_rows`）。草稿正好是 `/export ` 时开着。
     Export,
+    /// `/add-dir` 的确认框（permission-updates.md §6.1）：自己拿键（不跟着草稿），esc 同「不加」。
+    AddDirectory,
 }
 
 /// 早已落定的淡入的 tick 数（同 Puffin 的 `LONG_AGO`）。
@@ -122,6 +130,13 @@ impl ListView {
         self.named = Some(named);
     }
 
+    /// 档位的名字还在淡入：`tick` 离 [`Self::note_level`] 记下的那一刻不到 `fade::TICKS`。
+    pub fn level_fading(&self, tick: i64) -> bool {
+        self.named
+            .as_ref()
+            .is_some_and(|(_, at)| tick - at < rust_cli_tui_kit::app::widgets::fade::TICKS)
+    }
+
     pub fn with_subtitle(mut self, subtitle: String) -> Self {
         self.subtitle = Some(subtitle);
         self
@@ -169,6 +184,7 @@ impl ListView {
     pub fn on_key(&mut self, key: KeyEvent) -> Outcome {
         let count = self.visible().len();
         let ctrl = keyboard::ctrl(&key);
+        let word_kill = keyboard::word_kill(&key);
         let step = |selected: usize, down: bool| super::pager::cycle(selected, count, down);
         match key.code {
             KeyCode::Esc => return Outcome::Closed,
@@ -199,6 +215,16 @@ impl ListView {
                     .visible()
                     .get(self.selected)
                     .map_or(Outcome::Pending, |item| Self::chosen(item));
+            }
+            // 按词删除（tui-input.md §5）：以前 ctrl / alt 加 ⌫ 只删一个字素，alt+d 打出 `d`。过滤只在末尾编辑，删后一个词
+            // 什么都不做。
+            _ if word_kill.is_some() => {
+                if let Some(filter) = self.filter.as_mut()
+                    && word_kill == Some(keyboard::WordKill::Left)
+                {
+                    crate::ui::line_edit::kill_word(filter);
+                    self.selected = 0;
+                }
             }
             KeyCode::Backspace => {
                 if let Some(filter) = self.filter.as_mut() {

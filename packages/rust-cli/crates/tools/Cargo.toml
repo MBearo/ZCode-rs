@@ -15,7 +15,11 @@ doctest = false
 
 [dependencies]
 async-trait.workspace = true
+# 上传的附件是 data URL：解出字节（attachment_media）。
+base64.workspace = true
 futures-util.workspace = true
+# 用户附上的图片发给模型之前的缩放与转码（attachment_image）。
+image.workspace = true
 regex.workspace = true
 rust-cli-base.workspace = true
 rust-cli-kernel-api.workspace = true
@@ -24,6 +28,8 @@ rust-cli-prompts.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }
+# 管线跑 hook 时交的取消令牌（pipeline_hooks 的 `run`）。
+tokio-util.workspace = true
 tracing.workspace = true
 # CronList 按显示宽度截断 prompt。
 unicode-width.workspace = true
@@ -33,4 +39,3 @@ url.workspace = true
 [dev-dependencies]
 rust-cli-kernel-api = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
-tokio-util.workspace = true

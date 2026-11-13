@@ -25,7 +25,10 @@ async fn saving_writes_the_file_and_projects_the_todo_rows() {
     let test = TestStore::new();
     let session = SessionId::new("sess_1");
     test.store
-        .create(meta("sess_1", "/work", ""))
+        .create(
+            meta("sess_1", "/work", ""),
+            crate::tests::batch(None, vec![]),
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -83,7 +86,10 @@ async fn a_node_todo_list_is_imported_and_kept() {
     let test = TestStore::new();
     let session = SessionId::new("sess_1");
     test.store
-        .create(meta("sess_1", "/work", ""))
+        .create(
+            meta("sess_1", "/work", ""),
+            crate::tests::batch(None, vec![]),
+        )
         .await
         .unwrap();
     test.connection()

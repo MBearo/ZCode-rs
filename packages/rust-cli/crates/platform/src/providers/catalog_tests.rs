@@ -11,9 +11,10 @@ use crate::providers::resolve::{AccountLayer, resolve};
 
 const PERSONAL: &str = include_str!("../../tests/fixtures/personal.json");
 const NODE_REGISTRY: &str = include_str!("../../tests/fixtures/node-registry.json");
+const NODE_PATCHES: &str = include_str!("../../tests/fixtures/node-patches.json");
 const ENTITLED: &str = "account:zai-individual-coding-plan";
 
-fn layer(builtin: &Value, entitled: &str) -> AccountLayer {
+fn layer(builtin: &Value, entitled: &dyn Fn(&str) -> bool) -> AccountLayer {
     let mut providers = Map::new();
     for rule in builtin["config"]["providerConfigRules"]["providerRules"]
         .as_array()
@@ -23,7 +24,7 @@ fn layer(builtin: &Value, entitled: &str) -> AccountLayer {
             let id = rule["providerId"].as_str().unwrap();
             providers.insert(
                 id.to_owned(),
-                json!({"access": {"type": "zhipu-account", "entitled": id == entitled}}),
+                json!({"access": {"type": "zhipu-account", "entitled": entitled(id)}}),
             );
         }
     }
@@ -36,7 +37,7 @@ fn layer(builtin: &Value, entitled: &str) -> AccountLayer {
 fn fixture_snapshot() -> Snapshot {
     let builtin: Value = serde_json::from_str(BUNDLED_BUILTIN).unwrap();
     let personal: Value = serde_json::from_str(PERSONAL).unwrap();
-    let account = layer(&builtin, ENTITLED);
+    let account = layer(&builtin, &|id| id == ENTITLED);
     snapshot(
         &resolve(&builtin["config"], &personal["config"], Some(&account)),
         &Default::default(),
@@ -55,9 +56,9 @@ fn executable_models_match_the_node_registry() {
                 "apiType": template.protocol,
                 "baseUrl": template.base_url,
                 "hidden": template.hidden,
-                "reasoningLevels": template.levels,
+                "reasoningLevels": template.options.levels,
                 "contextWindow": template.capabilities.context_window,
-                "maxOutputTokens": template.max_output_tokens,
+                "maxOutputTokens": template.options.max_output_tokens,
             })
         })
         .collect();
@@ -152,7 +153,7 @@ fn an_unusable_default_falls_back_to_the_first_model_like_node() {
         templates
             .iter()
             .find(|template| template.provider == "personal:responses")
-            .and_then(|template| template.levels.last().map(String::as_str))
+            .and_then(|template| template.options.levels.last().map(String::as_str))
     );
 }
 
@@ -170,11 +171,14 @@ fn option_maps_become_request_patches() {
             mode: "individual-coding-plan".to_owned(),
         }
     );
-    // 工作线 F121（model.md §11.1）：Anthropic 协议上的 GLM 不合并 reasoningLevel 的补丁（推理字段由卡片的形状写），输出
-    // 上限的补丁照常。
+    // MO-1（model-options.md §4.2）：Anthropic 协议上的 GLM 照常合并 reasoningLevel 的补丁（推理字段只照配置）。F121 到
+    // MO-1 之间这里是 `{}`：推理字段由借来的卡片写。
     assert_eq!(
         glm.patches(Some("high"), None).unwrap(),
-        vec![json!({}), json!({"max_tokens": 128000})]
+        vec![
+            json!({"thinking": {"type": "enabled"}, "output_config": {"effort": "high"}}),
+            json!({"max_tokens": 128000})
+        ]
     );
     let gateway = snapshot
         .find(&sel("personal:gateway", models::GLM_5))
@@ -283,5 +287,88 @@ fn listed_models_include_the_ones_that_cannot_run() {
             template.provider,
             template.model
         );
+    }
+}
+
+/// 补丁对拍的输入（同 `scripts/rust-cli/provider-patches-golden.mts`，model-options.md §12.1）：个人配置里每个内置模板一个
+/// provider（`personal:<templateId>`，套这个模板，沿用模板的 access 类型、补一个假 key），模板里的模型全部打开；账号层授权
+/// 全部账号 provider。这样内置配置的每个 provider、每个模板、每个模型都可执行。
+fn patch_fixture() -> Snapshot {
+    let builtin: Value = serde_json::from_str(BUNDLED_BUILTIN).unwrap();
+    let templates = builtin["config"]["providerConfigRules"]["templateRules"]
+        .as_array()
+        .unwrap();
+    let provider =
+        |template: &Value| format!("personal:{}", template["templateId"].as_str().unwrap());
+    let providers: Vec<Value> = templates
+        .iter()
+        .map(|template| {
+            let kind = template["config"]["access"]["type"]
+                .as_str()
+                .unwrap_or("api-key");
+            json!({
+                "providerId": provider(template),
+                "templateId": template["templateId"],
+                "enabled": true,
+                "config": {
+                    "group": "standard-personal",
+                    "access": {"type": kind, "apiKey": "sk-patches-fixture"},
+                },
+            })
+        })
+        .collect();
+    let enabled: Vec<Value> = templates
+        .iter()
+        .flat_map(|template| {
+            let models = template["config"]["builtinModelIds"].as_array().cloned().unwrap_or_default();
+            models.into_iter().map(move |model| {
+                json!({"providerId": provider(template), "modelId": model, "config": {"enabled": true}})
+            })
+        })
+        .collect();
+    let personal = json!({
+        "providerConfigRules": {"providerRules": providers},
+        "modelConfigRules": {"providerModelRules": enabled, "manualProviderModelRules": []},
+    });
+    let account = layer(&builtin, &|_| true);
+    snapshot(
+        &resolve(&builtin["config"], &personal, Some(&account)),
+        &Default::default(),
+    )
+}
+
+/// MO-1（model-options.md §6 最后一段、§12.1）：Host 与 rust 各算一份补丁，靠这份对拍保证相同——每个可执行模型的每一档，
+/// `Template::patches` 写出的两个补丁与 Node 的编译器求出的 `JSON.stringify` 原文逐字节相同，模型与档位的集合也相同。
+/// 修 bug：F121 时 Anthropic 协议的 GLM 的 reasoningLevel 补丁换成了 `{}`，与 Node 不同。
+#[test]
+fn option_map_patches_match_node() {
+    let text = rust_cli_base::js::json::stringify;
+    let ours: Vec<Value> = patch_fixture()
+        .templates
+        .iter()
+        .map(|template| {
+            let reasoning: Map<String, Value> = template
+                .options
+                .levels
+                .iter()
+                .map(|level| {
+                    let patches = template.patches(Some(level), None).unwrap();
+                    (level.clone(), Value::from(text(&patches[0])))
+                })
+                .collect();
+            let max = &template.patches(None, None).unwrap()[1];
+            json!({
+                "provider": template.provider,
+                "model": template.model,
+                "apiType": template.protocol,
+                "maxOutputTokens": text(max),
+                "reasoningLevel": reasoning,
+            })
+        })
+        .collect();
+    let node: Vec<Value> = serde_json::from_str(NODE_PATCHES).unwrap();
+    assert_eq!(ours.len(), node.len());
+    for (ours, node) in ours.iter().zip(&node) {
+        assert_eq!(ours, node);
     }
 }

@@ -4,9 +4,10 @@
 use rust_cli_tui_kit::render::width::string_width;
 use rust_cli_tui_kit::render::{Span, Style, StyledLine, attr};
 
-use super::{Grain, Point};
+use super::{Grain, Link, Point};
 use crate::ui::app::App;
 use crate::ui::frame::{overlay, pad};
+use crate::ui::geom::Rect;
 use crate::ui::layout;
 use crate::ui::selection::{Row, join};
 use crate::ui::transcript::Layout;
@@ -161,19 +162,68 @@ pub fn draw_copied(line: &mut StyledLine, app: &App, width: usize) {
 /// 悬停的反馈（tui-select.md §9）：鼠标移到的可点击区域换成更亮一档的底色；16 色终端加下划线。在每一帧记下全部可点击区域之后
 /// 调用。
 pub fn paint_hover(lines: &mut [StyledLine], app: &App, width: usize) {
-    let Some(rect) = app.hovered_region() else {
-        return;
-    };
-    let hover = app.ink.hover_bg();
-    let to = usize::from(rect.right()).min(width);
-    for row in rect.top()..rect.bottom() {
-        let Some(line) = lines.get_mut(usize::from(row)) else {
-            break;
-        };
-        pad(line, to);
-        *line = line.restyle_cells(usize::from(rect.x), to, |style| match hover {
-            Some(bg) => style.with_bg(bg),
-            None => style.with_attr(attr::UNDERLINE),
-        });
+    // 一条规则（tui-select.md §9.1）：能点的东西都铺同一种悬停，铺在点了会起作用的格上。
+    let mut rects: Vec<Rect> = app.hovered_region().into_iter().collect();
+    // 链接：这个链接的每一段（跨软折行时两段都铺）。
+    if let Some((url, key)) = app.hovered_link() {
+        rects.extend(
+            app.pointer
+                .hits
+                .links
+                .iter()
+                .filter(|link| link.url == url && link.key == key)
+                .map(|link| link.rect),
+        );
     }
+    // 可展开的块：它在正文里看得见的每一行。
+    if let Some(key) = app.hovered_block() {
+        let t = app.pointer.hits.transcript;
+        rects.extend(
+            app.pointer
+                .hits
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(_, ((owner, _), _))| *owner == key)
+                .map(|(index, _)| Rect::new(t.x, t.y + index as u16, t.width, 1)),
+        );
+    }
+    let hover = app.ink.hover_bg();
+    for rect in rects {
+        let to = usize::from(rect.right()).min(width);
+        for row in rect.top()..rect.bottom() {
+            let Some(line) = lines.get_mut(usize::from(row)) else {
+                break;
+            };
+            pad(line, to);
+            *line = line.restyle_cells(usize::from(rect.x), to, |style| match hover {
+                Some(bg) => style.with_bg(bg),
+                None => style.with_attr(attr::UNDERLINE),
+            });
+        }
+    }
+}
+
+/// 一行里带 OSC 8 目标的段（tui-select.md §10）：相邻的、目标相同的段并成一段；`y` 是它在屏幕上的行，`key` 是它的块。
+pub fn links_of(line: &StyledLine, y: u16, key: u64) -> Vec<Link> {
+    let mut out: Vec<Link> = Vec::new();
+    let mut col = 0usize;
+    for span in &line.spans {
+        let w = string_width(&span.text);
+        let url = &span.decor.link;
+        if !url.is_empty() {
+            match out.last_mut() {
+                Some(last) if last.url == *url && usize::from(last.rect.right()) == col => {
+                    last.rect.width += w as u16;
+                }
+                _ => out.push(Link {
+                    rect: Rect::new(col as u16, y, w as u16, 1),
+                    url: url.to_string(),
+                    key,
+                }),
+            }
+        }
+        col += w;
+    }
+    out
 }

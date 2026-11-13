@@ -33,7 +33,7 @@ fn texts(messages: &[Message]) -> Vec<String> {
         .collect()
 }
 
-/// 阻塞：不提交输入、不调模型，回合以 hook 的说明失败。
+/// 阻塞：不提交输入、不调模型，回合的结局是 `PromptBlocked`，带 hook 的说明（session-lifecycle.md §10.51；以前是 `Failed`）。
 #[tokio::test]
 async fn a_blocking_prompt_hook_keeps_the_input_out() {
     let model = Arc::new(ScriptedModel::new(vec![text_response(&["unused"])]));
@@ -53,7 +53,7 @@ async fn a_blocking_prompt_hook_keeps_the_input_out() {
     let seen = until(&mut events, finished).await;
     assert!(matches!(
         seen.last(),
-        Some(KernelEvent::TurnFinished { outcome: TurnOutcome::Failed { message }, .. })
+        Some(KernelEvent::TurnFinished { outcome: TurnOutcome::PromptBlocked { message }, .. })
             if message.starts_with("UserPromptSubmit operation blocked by hook:")
     ));
     assert!(built.session.view().await.unwrap().messages.is_empty());
@@ -138,8 +138,11 @@ async fn an_interrupt_during_the_prompt_hook_keeps_the_input() {
     })
     .await;
     let view = built.session.view().await.unwrap();
-    assert!(view.running && view.messages.is_empty());
-    built.session.send(envelope("c2", Command::Interrupt)).await;
+    assert!(view.running.is_some() && view.messages.is_empty());
+    built
+        .session
+        .send(envelope("c2", Command::Interrupt { target: None }))
+        .await;
     let seen = until(&mut events, finished).await;
     assert!(matches!(
         seen.last(),

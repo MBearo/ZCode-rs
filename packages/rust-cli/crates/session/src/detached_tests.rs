@@ -26,13 +26,19 @@ fn permission(tool_use: &str) -> InteractionRequest {
             content: Some("mytool build *".to_owned()),
         }],
         rule_seed: None,
-        asked_by: Some("general-purpose".to_owned()),
+        asked_by: Some(Box::new(rust_cli_kernel_api::testing::asked_by(
+            "general-purpose",
+        ))),
+        once: false,
     }
 }
 
 async fn hub() -> (Arc<DetachedAsks>, Arc<MemoryStore>) {
     let store = Arc::new(MemoryStore::default());
-    store.create(meta()).await.unwrap();
+    store
+        .create(meta(), rust_cli_kernel_api::testing::no_facts())
+        .await
+        .unwrap();
     let hub = Arc::new(DetachedAsks::new(
         store.clone(),
         Arc::new(SequentialIds::default()),
@@ -81,12 +87,32 @@ async fn answers_reach_the_asker_and_remember_rules() {
         Some(DetachedEvent::Asked { ask: ask.clone() })
     );
     let answer = Answer::from(PermissionAnswer::Allow {
-        remember: vec![PermissionRule {
-            tool: "Bash".to_owned(),
-            content: Some("mytool build *".to_owned()),
-        }],
+        remember: rust_cli_kernel_api::permission_updates::PermissionUpdate::always_allow(vec![
+            PermissionRule {
+                tool: "Bash".to_owned(),
+                content: Some("mytool build *".to_owned()),
+            },
+        ]),
     });
-    hub.resolve(&ask.interaction, answer.clone()).await.unwrap();
+    let blocked = hub
+        .resolve(&ask.interaction, answer.clone(), |_| async {
+            Err::<(), _>(rust_cli_kernel_api::session_api::KernelError::Failed {
+                message: "session is open".into(),
+            })
+        })
+        .await;
+    assert!(blocked.is_err());
+    assert!(
+        store
+            .project_rules(&meta().workspace)
+            .await
+            .unwrap()
+            .allow
+            .is_empty()
+    );
+    hub.resolve(&ask.interaction, answer.clone(), |_| async { Ok(()) })
+        .await
+        .unwrap();
     let answered = asking.await.unwrap().unwrap();
     assert_eq!(
         (answered.interaction, answered.answer),
@@ -110,7 +136,8 @@ async fn answers_reach_the_asker_and_remember_rules() {
     assert!(
         hub.resolve(
             &ask.interaction,
-            PermissionAnswer::Deny { feedback: None }.into()
+            PermissionAnswer::Deny { feedback: None }.into(),
+            |_| async { Ok(()) },
         )
         .await
         .is_err()
@@ -118,7 +145,8 @@ async fn answers_reach_the_asker_and_remember_rules() {
     assert!(
         hub.resolve(
             &InteractionId::new("nope"),
-            PermissionAnswer::Unavailable.into()
+            PermissionAnswer::Unavailable.into(),
+            |_| async { Ok(()) },
         )
         .await
         .is_err()
@@ -149,4 +177,38 @@ async fn cancelled_asks_are_withdrawn() {
             interaction: ask.interaction
         })
     );
+}
+
+/// hook 替答（hooks.md §6.1）：询问还在时解决它、订阅者收到 `Resolved`；之后用户的回答找不到它。没有这个询问时是“已回答”。
+#[tokio::test]
+async fn a_hook_answer_settles_a_closed_session_question_first() {
+    let (hub, _) = hub().await;
+    hub.closed(&session(), "Fix the build");
+    let mut events = hub.subscribe();
+    let asking = {
+        let hub = hub.clone();
+        tokio::spawn(async move { hub.ask(&session(), permission("tu1")).await })
+    };
+    let Some(DetachedEvent::Asked { ask }) = events.next().await else {
+        panic!("asked");
+    };
+    let allow = || {
+        Answer::Permission(PermissionAnswer::Allow {
+            remember: Vec::new(),
+        })
+    };
+    assert!(!hub.answer(&session(), &ToolUseId::new("tu2"), allow()));
+    assert!(hub.answer(&session(), &ToolUseId::new("tu1"), allow()));
+    let answered = asking.await.unwrap().unwrap();
+    assert_eq!(answered.answer, allow());
+    assert!(matches!(
+        events.next().await,
+        Some(DetachedEvent::Resolved { interaction }) if interaction == ask.interaction
+    ));
+    assert!(
+        hub.resolve(&ask.interaction, allow(), |_| async { Ok(()) })
+            .await
+            .is_err()
+    );
+    assert!(!hub.answer(&session(), &ToolUseId::new("tu1"), allow()));
 }

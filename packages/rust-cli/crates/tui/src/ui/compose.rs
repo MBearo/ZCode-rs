@@ -40,9 +40,10 @@ impl App {
         let width = self.composer_width;
         // 翻页：每次跟随时的正文高度减 1 行（Puffin）。
         let page = self.page_rows();
-        // 任何键都让等待第二次按下的提示失效（连按的键自己会重新判断）。
-        let double =
-            key.code == KeyCode::Esc || (ctrl && matches!(key.code, KeyCode::Char('c' | 'd')));
+        // 任何键都让等待第二次按下的提示失效（连按的键自己会重新判断；空草稿上的 ← 是任务列表的手势，tui-cockpit.md §3.5）。
+        let double = key.code == KeyCode::Esc
+            || (ctrl && matches!(key.code, KeyCode::Char('c' | 'd')))
+            || (key.code == KeyCode::Left && self.composer.area.is_empty());
         if !double {
             self.notice = self.notice.take().filter(|n| n.armed.is_none());
         }
@@ -51,10 +52,12 @@ impl App {
         }
         // 编辑前记撤销点：普通输入 1 秒内的连续按键算一步。
         let typed = keyboard::is_plain_text(&key);
+        let word_kill = keyboard::word_kill(&key);
         let edits = typed
+            || word_kill.is_some()
             || matches!(key.code, KeyCode::Backspace | KeyCode::Delete)
-            || (ctrl && matches!(key.code, KeyCode::Char('k' | 'u' | 'w' | 'y' | 'd' | 'j')))
-            || (alt && matches!(key.code, KeyCode::Char('d' | 'y')));
+            || (ctrl && matches!(key.code, KeyCode::Char('k' | 'u' | 'y' | 'd' | 'j')))
+            || (alt && key.code == KeyCode::Char('y'));
         if edits {
             // 替换选区单独算一步撤销，不和前面的输入合并。
             let typed = typed && self.composer.area.selection().is_none();
@@ -74,6 +77,25 @@ impl App {
         }
         let area = &mut self.composer.area;
         let action = match key.code {
+            // 按词删除（tui-input.md §5）：ctrl+w、ctrl / alt 加 ⌫；alt+d、ctrl / alt 加 delete。排在 ⌫ 与 delete 之前：
+            // 以前那两个分支不看修饰键，ctrl+⌫ 只删一个字符。
+            _ if word_kill == Some(keyboard::WordKill::Left) => {
+                area.kill_word();
+                None
+            }
+            _ if word_kill == Some(keyboard::WordKill::Right) => {
+                area.kill_word_forward();
+                None
+            }
+            // 按词移动：alt+← / →、ctrl+← / →（以前 ctrl+← / → 只移一个字符，输入框为空时 ctrl+← 打开驾驶舱）。
+            _ if keyboard::word_move(&key) == Some(false) => {
+                area.word_left();
+                None
+            }
+            _ if keyboard::word_move(&key) == Some(true) => {
+                area.word_right();
+                None
+            }
             // 行尾的 `\` 加 enter：换行。
             KeyCode::Enter if area.text()[..area.cursor()].ends_with('\\') => {
                 area.checkpoint(now, false);
@@ -153,16 +175,8 @@ impl App {
                 area.kill_to_start();
                 None
             }
-            KeyCode::Char('w') if ctrl => {
-                area.kill_word();
-                None
-            }
             KeyCode::Char('y') if ctrl => {
                 area.yank();
-                None
-            }
-            KeyCode::Char('d') if alt => {
-                area.kill_word_forward();
                 None
             }
             KeyCode::Char('y') if alt => {
@@ -174,14 +188,6 @@ impl App {
                 None
             }
             KeyCode::Char('f') if alt => {
-                area.word_right();
-                None
-            }
-            KeyCode::Left if alt => {
-                area.word_left();
-                None
-            }
-            KeyCode::Right if alt => {
                 area.word_right();
                 None
             }
@@ -198,7 +204,7 @@ impl App {
                 None
             }
             // 循环到完全访问时先弹确认框（tui.md §7.8，工作线 F87）。
-            KeyCode::BackTab => return self.switch_mode(next_mode(self.view.mode()), false),
+            KeyCode::BackTab => return self.switch_mode(next_mode(self.view.mode())),
             KeyCode::Char(c) if text => {
                 area.insert(c);
                 None
@@ -211,8 +217,15 @@ impl App {
                 area.delete();
                 None
             }
-            // 输入框为空时 ← 打开驾驶舱（tui-cockpit.md §3.1；以前是所有文件夹的会话列表）。
-            KeyCode::Left if area.is_empty() => return self.open_cockpit(),
+            // 输入框为空时 ← 打开任务列表（tui-cockpit.md §3.1；以前是所有文件夹的会话列表），经手势（§3.5）；`!` 模式里不打开
+            // （§3.4，以前会打开）；设置关掉了它时不打开、也不经手势（§3.6）。
+            KeyCode::Left
+                if area.is_empty()
+                    && self.cockpit_left_arrow
+                    && self.composer.mode != super::composer::InputMode::Bash =>
+            {
+                return self.left_on_empty(now);
+            }
             KeyCode::Left => {
                 area.left();
                 None

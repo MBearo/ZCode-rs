@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use rust_cli_base::proto::{http, mime};
+use rust_cli_kernel_api::classifier::ClassifierInput;
 use rust_cli_kernel_api::clock::Clock;
 use rust_cli_kernel_api::default_model::DefaultModel;
 use rust_cli_kernel_api::env_web::FetchUrl;
@@ -34,6 +35,9 @@ const MAX_RETRY_AFTER_DIGITS: usize = 6;
 
 /// WebFetch 的结果落盘上限（字符）：与通用的 `tool::DEFAULT_MAX_RESULT_CHARS` 不同，是这个工具自己的值（F122）。
 const MAX_RESULT_CHARS: usize = 50_000;
+
+/// 取页面的 User-Agent（tools-more.md §4.2）：与 Node 版 WebFetch 同一个值（版本号是那边写死的，不跟本工程的版本）。
+const USER_AGENT: &str = "ZCode-WebFetch/0.1 (+https://zcode.ai; coding-agent-cli)";
 
 pub const NAME: &str = tool_names::WEB_FETCH;
 
@@ -144,11 +148,15 @@ async fn fetch(context: &ToolUseContext, start: Url) -> Result<Fetched, ToolErro
     for _ in 0..=MAX_REDIRECTS {
         let request = FetchUrl {
             url: url.to_string(),
-            headers: vec![(
-                // 小写，同 net 的写法（HTTP 不分大小写，线上字节不变，F58）。
-                http::header::ACCEPT.to_owned(),
-                "text/markdown, text/html, */*".to_owned(),
-            )],
+            headers: vec![
+                (
+                    // 小写，同 net 的写法（HTTP 不分大小写，线上字节不变，F58）。
+                    http::header::ACCEPT.to_owned(),
+                    "text/markdown, text/html, */*".to_owned(),
+                ),
+                // 修 bug（SMALL-6，R-WEBFETCH-UA）：以前不发 User-Agent，App 经代理取页面时站点与代理认不出来源（Node 每次都发）。
+                (http::header::USER_AGENT.to_owned(), USER_AGENT.to_owned()),
+            ],
             timeout_ms: TIMEOUT_MS,
             max_bytes: MAX_BYTES,
         };
@@ -210,6 +218,10 @@ async fn fetch(context: &ToolUseContext, start: Url) -> Result<Fetched, ToolErro
 
 #[async_trait]
 impl Tool for WebFetchTool {
+    fn classifier_input(&self, input: &Value) -> ClassifierInput {
+        crate::classifier_input::web_fetch(input)
+    }
+
     fn name(&self) -> &str {
         NAME
     }

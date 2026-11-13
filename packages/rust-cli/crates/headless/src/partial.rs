@@ -1,8 +1,12 @@
-//! `--include-partial-messages` 的 `stream_event`（docs/specs/rust-cli/headless.md §3.7）：由内核的流增量合成
-//! Anthropic 的流事件。内核的增量里没有消息 ID、用量与 tool_use 的 ID / 名字，这几项在消息完成时补（D10）。
+//! `--include-partial-messages` 的 `stream_event`（docs/specs/rust-cli/headless.md §3.7）：由内核的块开始与流增量合成
+//! Anthropic 的流事件。内核的事件里没有消息 ID 与用量，这两项不写或在消息完成时补（D10）。
+//!
+//! 修 bug（工作线 F147）：以前内核只转出增量，tool_use 的 ID 与名字要等消息完成，块的开始与完整输入那时才写，模型写一个大
+//! 文件的 Write 时几分钟没有一行。现在 tool_use 块开始就写 `content_block_start`，每个输入增量各写一个 `input_json_delta`。
 
 use std::collections::BTreeSet;
 
+use rust_cli_kernel_api::ids::ToolUseId;
 use rust_cli_kernel_api::message::{AssistantMessage, ContentBlock};
 use rust_cli_kernel_api::model::BlockDelta;
 use serde_json::{Value, json};
@@ -45,6 +49,15 @@ fn block_delta(index: usize, delta: Value) -> Value {
     json!({"type": "content_block_delta", "index": index, "delta": delta})
 }
 
+/// tool_use 块开始时的样子（同 Anthropic 流里的 `content_block_start`：`input` 是空对象）。
+fn tool_start(id: &ToolUseId, name: &str) -> Value {
+    json!({"type": "tool_use", "id": id.as_str(), "name": name, "input": {}})
+}
+
+fn input_delta(json: &str) -> Value {
+    json!({"type": "input_json_delta", "partial_json": json})
+}
+
 /// 消息完成时还没开始的块：开始，再一次给出全部内容。
 fn whole_block(index: usize, block: &ContentBlock) -> Vec<Value> {
     match block {
@@ -75,27 +88,39 @@ fn whole_block(index: usize, block: &ContentBlock) -> Vec<Value> {
             out
         }
         ContentBlock::ToolUse { id, name, input } => vec![
-            block_start(
-                index,
-                json!({"type": "tool_use", "id": id.as_str(), "name": name, "input": {}}),
-            ),
-            block_delta(
-                index,
-                json!({"type": "input_json_delta", "partial_json": input.to_string()}),
-            ),
+            block_start(index, tool_start(id, name)),
+            block_delta(index, input_delta(&input.to_string())),
         ],
         other => vec![block_start(index, crate::events::block(other))],
     }
 }
 
 impl Partial {
-    /// 一个流增量对应的事件。tool_use 的输入增量不写（等消息完成）。
-    pub(crate) fn delta(&mut self, model: &str, index: usize, delta: &BlockDelta) -> Vec<Value> {
-        let mut out = Vec::new();
-        if !self.started {
-            self.started = true;
-            out.push(message_start(model));
+    /// 这次响应的第一个事件之前写 `message_start`。
+    fn begin(&mut self, model: &str) -> Vec<Value> {
+        if self.started {
+            return Vec::new();
         }
+        self.started = true;
+        vec![message_start(model)]
+    }
+
+    /// 一个块开始了：tool_use 马上写 `content_block_start`（ID 与名字只在这里）。text、thinking 照旧在第一个增量时开始，
+    /// 别的块在消息完成时整块写。
+    pub(crate) fn start(&mut self, model: &str, index: usize, block: &ContentBlock) -> Vec<Value> {
+        let ContentBlock::ToolUse { id, name, .. } = block else {
+            return Vec::new();
+        };
+        let mut out = self.begin(model);
+        if self.blocks.insert(index) {
+            out.push(block_start(index, tool_start(id, name)));
+        }
+        out
+    }
+
+    /// 一个流增量对应的事件。tool_use 的输入增量写在块开始之后；没见到开始的不写，消息完成时整块写。
+    pub(crate) fn delta(&mut self, model: &str, index: usize, delta: &BlockDelta) -> Vec<Value> {
+        let mut out = self.begin(model);
         let (start, payload) = match delta {
             BlockDelta::Text(text) => (
                 json!({"type": "text", "text": ""}),
@@ -109,7 +134,12 @@ impl Partial {
                 json!({"type": "thinking", "thinking": "", "signature": ""}),
                 json!({"type": "signature_delta", "signature": signature}),
             ),
-            BlockDelta::InputJson(_) => return out,
+            BlockDelta::InputJson(json) => {
+                if self.blocks.contains(&index) {
+                    out.push(block_delta(index, input_delta(json)));
+                }
+                return out;
+            }
         };
         if self.blocks.insert(index) {
             out.push(block_start(index, start));

@@ -51,6 +51,15 @@ pub fn stringify(value: &Value) -> String {
     out
 }
 
+/// `JSON.stringify(value, null, 2)`：先按 JS 规则得到紧凑文本（键序、数字写法），再缩进两格。Node 写配置与插件存储的
+/// 文件都用这个形状（以前只在 platform，插件存储也要，挪到这里只定义一处）。
+pub fn pretty(value: &Value) -> String {
+    let compact = stringify(value);
+    serde_json::from_str::<Value>(&compact)
+        .and_then(|value| serde_json::to_string_pretty(&value))
+        .unwrap_or(compact)
+}
+
 /// Node `encodeJson`: `null` for JSON null, otherwise the JS text.
 pub fn encode(value: &Value) -> Option<String> {
     (!value.is_null()).then(|| stringify(value))

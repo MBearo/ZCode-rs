@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use rust_cli_ext::{Plugin, PluginAgentFile as ExtAgentFile, Plugins};
+use rust_cli_base::plugin::PluginContext;
+use rust_cli_ext::{Plugin, PluginAgentFile as ExtAgentFile, PluginSet, PluginSources};
 use rust_cli_kernel_api::env::{EnvFacts, EnvPath, WorkspaceRef};
 use rust_cli_kernel_api::ids::{CommandId, EnvironmentId};
 use rust_cli_kernel_api::message::Message;
@@ -32,36 +33,43 @@ fn workspace() -> WorkspaceRef {
 }
 
 #[test]
-fn plugin_parts_carry_the_plugin_name_and_root() {
-    let plugins = Plugins(vec![Plugin {
+fn plugin_parts_carry_the_plugin_context() {
+    let context = Arc::new(PluginContext {
+        id: "kit@inline".to_owned(),
         name: "kit".to_owned(),
-        dir: KIT.to_owned(),
-        manifest: json!({}),
-        skill_dirs: Vec::new(),
-        mcp_servers: Vec::new(),
-        agent_files: vec![ExtAgentFile {
-            path: format!("{KIT}/agents/team/lead.md"),
-            namespace: vec!["team".to_owned()],
+        root: KIT.to_owned(),
+        ..PluginContext::default()
+    });
+    let plugins = PluginSet::new(
+        vec![Plugin {
+            context: context.clone(),
+            manifest: json!({}),
+            agent_files: vec![ExtAgentFile {
+                path: format!("{KIT}/agents/team/lead.md"),
+                namespace: vec!["team".to_owned()],
+            }],
+            hooks: vec![
+                json!({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "a.sh"}]}]}}),
+            ],
+            ..Plugin::default()
         }],
-        hooks: vec![
-            json!({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "a.sh"}]}]}}),
-        ],
-    }]);
+        Vec::new(),
+        Vec::new(),
+    );
     let (agents, hooks) = plugin_parts(&plugins);
     assert_eq!(
         agents,
         [rust_cli_agents::PluginAgentFile {
-            plugin: "kit".to_owned(),
-            root: KIT.to_owned(),
+            plugin: context.clone(),
             path: format!("{KIT}/agents/team/lead.md"),
             namespace: vec!["team".to_owned()],
         }]
     );
     assert_eq!(hooks.len(), 1);
-    assert_eq!(hooks[0].root, KIT);
+    assert_eq!(hooks[0].context, context);
 }
 
-/// 插件 agent 经 `start_extensions` 进入主线程的 agent 清单（context 与 Agent 工具共用一个目录）。
+/// 插件 agent 在内核构造时进入主线程的 agent 清单（context 与 Agent 工具共用一个目录；插件在组装的第二段加载好，ext.md §4.0）。
 #[tokio::test]
 async fn plugin_agents_reach_the_agent_listing() {
     let env = MemoryEnvironment::new(EnvFacts {
@@ -77,12 +85,20 @@ async fn plugin_agents_reach_the_agent_listing() {
         &format!("{KIT}/agents/helper.md"),
         "---\ndescription: Plugin helper.\n---\nHelp.",
     );
+    let env = Arc::new(env);
+    let plugins = rust_cli_ext::plugins::load(
+        env.as_ref(),
+        &workspace(),
+        &[EnvPath::new(KIT)],
+        (&PluginSources::default(), &Default::default()),
+    )
+    .await;
     let store = Arc::new(MemoryStore::default());
     let model = Arc::new(ScriptedModel::new(vec![text_response(&["ok"])]));
     let kernel = LocalKernel::with_extensions(
         Ports {
             model,
-            environments: environments(Arc::new(env)),
+            environments: environments(env),
             store: store.clone(),
             artifacts: store,
             clock: Arc::new(FixedClock(1_000)),
@@ -95,23 +111,21 @@ async fn plugin_agents_reach_the_agent_listing() {
             search_tools: false,
             task_tools: None,
             limits: Default::default(),
+            additional_directories: Vec::new(),
         },
         ContextConfig::new(Surface::Print),
         CompactConfig::default(),
         Arc::new(MemoryTaskLists::default()),
         Extensions {
             config: ExtConfig {
-                plugin_dirs: vec![EnvPath::new(KIT)],
+                plugins: Arc::new(plugins),
                 workspace: Some(workspace()),
                 ..ExtConfig::default()
             },
-            cron_store: None,
-            peers: rust_cli_session::PeerDeps::off(),
-            streaming_input: false,
-            monitor: false,
+            ..Extensions::none()
         },
     );
-    kernel.start_extensions().await;
+    kernel.start_extensions();
     let id = kernel
         .create_session(CreateSession {
             id: None,
@@ -119,6 +133,9 @@ async fn plugin_agents_reach_the_agent_listing() {
             selection: selection(),
             mode: PermissionMode::Default,
             plan: false,
+            persistence: rust_cli_kernel_api::session_api::Persistence::Immediate,
+            additional_directories: Vec::new(),
+            preferences: Default::default(),
         })
         .await
         .unwrap();
@@ -129,8 +146,9 @@ async fn plugin_agents_reach_the_agent_listing() {
             id: CommandId::new("c1"),
             command: Command::Submit {
                 text: "hello".to_owned(),
-                attachments: Vec::new(),
+                extras: Default::default(),
                 delivery: Delivery::Queue,
+                target: None,
             },
         })
         .await;

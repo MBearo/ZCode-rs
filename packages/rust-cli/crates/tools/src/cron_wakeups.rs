@@ -206,4 +206,9 @@ impl CronSignals for CronBoard {
     async fn resume(&self, session: &SessionId, history: &[rust_cli_kernel_api::message::Message]) {
         self.restore(session, history);
     }
+
+    /// 还有以后会到期的任务（tools-more.md §16.8）：唤醒流等的就是这些时刻（`next_wake` 从头算），一份事实。
+    fn scheduled(&self, session: &SessionId) -> bool {
+        self.next_wake(session, 0).is_some()
+    }
 }

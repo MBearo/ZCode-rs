@@ -4,9 +4,11 @@
 use std::sync::Arc;
 
 use rust_cli_agents::PluginAgentFile;
-use rust_cli_ext::Plugins;
+use rust_cli_ext::PluginSet;
 use rust_cli_hooks::PluginHooks;
 use rust_cli_kernel_api::cron_store::CronStore;
+use rust_cli_kernel_api::frontend_prompt::FrontendPrompt;
+use rust_cli_kernel_api::mcp::McpAdmission;
 
 pub use rust_cli_ext::ExtConfig;
 
@@ -27,6 +29,20 @@ pub struct Extensions {
     /// Monitor 开着（工作线 F83，tools-more.md §19.1）：注册 Monitor，Bash 与 CronCreate 的描述随之变，Bash 拦前台的
     /// 长 `sleep`。产品缺省开，由入口给（只给测试用的变量关掉，Windows 上要有 Git Bash）；这里缺省关（测试与嵌入）。
     pub monitor: bool,
+    /// 输入账本（pg-store.md §4，kernel-api `input_journal`）：有持久账本的入口给会话库的那一个，其余是 `NoJournal`。
+    pub journal: Arc<dyn rust_cli_kernel_api::input_journal::InputJournal>,
+    /// 会话的策略（kernel-api `session_policy`）：入口按部署形态算一次，内核各处只读它。缺省是一个进程独占一个本机
+    /// 会话库时的行为。
+    pub policy: rust_cli_kernel_api::session_policy::SessionPolicy,
+    /// 工作区声明的 MCP 服务器的准入（App 形态，docs/specs/rust-cli/ext.md §3.1 与 18-mcp-trust.md §12.4）：入口按工作区给；None 时项目级
+    /// 服务器照常连（TUI、`-p`、测试）。
+    pub mcp_admission: Option<Arc<dyn McpAdmission>>,
+    /// 进程级的授权登记（OAuth，docs/specs/rust-cli/ext.md §3.12.6、§3.12.14）：入口为一个进程建一份（包着 platform 的授权端口），
+    /// 每套内核都给它；None 时不能 Sign in（v4 的 App、serve、测试）。
+    pub mcp_sign_ins: Option<Arc<rust_cli_ext::McpSignIns>>,
+    /// 前端层（docs/specs/rust-cli/context.md §15.5）：前端上下文段、`@` 插件的引用、引用与页面状态的写法。入口为每套内核装一份
+    /// （按它的插件集）；None 时（测试、嵌入）这些内容不发。
+    pub frontend_prompt: Option<Arc<dyn FrontendPrompt>>,
 }
 
 impl Extensions {
@@ -38,31 +54,35 @@ impl Extensions {
             peers: rust_cli_session::PeerDeps::off(),
             streaming_input: false,
             monitor: false,
+            journal: Arc::new(rust_cli_kernel_api::input_journal::NoJournal),
+            policy: rust_cli_kernel_api::session_policy::SessionPolicy::default(),
+            mcp_admission: None,
+            mcp_sign_ins: None,
+            frontend_prompt: None,
         }
     }
 }
 
-/// 插件里的 agent 文件与 hooks（ext.md §4）；hooks 里的坏项跳过并记警告（hooks.md D1）。
-pub(crate) fn plugin_parts(plugins: &Plugins) -> (Vec<PluginAgentFile>, Vec<PluginHooks>) {
+/// 插件里的 agent 文件与 hooks（ext.md §4）；hooks 里的坏项跳过并记警告（hooks.md D1）。内核构造时从这套内核的
+/// `PluginSet` 一次算出（ext.md §4.0），之后不变。
+pub(crate) fn plugin_parts(plugins: &PluginSet) -> (Vec<PluginAgentFile>, Vec<PluginHooks>) {
     let agents = plugins
-        .0
+        .plugins()
         .iter()
         .flat_map(|plugin| {
             plugin.agent_files.iter().map(|file| PluginAgentFile {
-                plugin: plugin.name.clone(),
-                root: plugin.dir.clone(),
+                plugin: plugin.context.clone(),
                 path: file.path.clone(),
                 namespace: file.namespace.clone(),
             })
         })
         .collect();
     let hooks = plugins
-        .0
+        .plugins()
         .iter()
         .filter(|plugin| !plugin.hooks.is_empty())
         .map(|plugin| {
-            let (hooks, warnings) =
-                PluginHooks::from_json(&plugin.name, &plugin.dir, &plugin.hooks);
+            let (hooks, warnings) = PluginHooks::from_json(plugin.context.clone(), &plugin.hooks);
             for warning in warnings {
                 tracing::warn!(warning, "plugin hooks");
             }

@@ -6,6 +6,7 @@
 
 use rust_cli_base::js::json::js_double;
 use rust_cli_base::js::string::trim as js_trim;
+use rust_cli_base::js::uri::encode_uri_component;
 use serde_json::{Value, json};
 
 use super::TokenError;
@@ -13,7 +14,6 @@ use super::http::{
     Auth, CUSTOMER_INFO_PATH, Fault, Http, ORGANIZATION_HEADER, PROJECT_HEADER, Reply,
     envelope_data,
 };
-use crate::account::encode_uri_component;
 use rust_cli_base::account::Family;
 
 const DEFAULT_ORGANIZATION_NAME: &str = "默认机构";

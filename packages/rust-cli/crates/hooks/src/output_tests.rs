@@ -142,7 +142,57 @@ fn event_specific_fields() {
     assert_eq!(
         request.permission_request,
         Some(PermissionRequestDecision::Deny {
-            message: Some("nope".to_owned())
+            message: Some("nope".to_owned()),
+            interrupt: false,
+        })
+    );
+    // hooks.md §6.2：deny 的 `interrupt`，allow 的 `updatedPermissions`（全部的种类，permission-updates.md §2.4）。
+    let interrupting = process(
+        &json(
+            json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest",
+            "decision": {"behavior": "deny", "message": "stop", "interrupt": true}}}),
+        ),
+        "c",
+        "PermissionRequest",
+    )
+    .unwrap();
+    assert_eq!(
+        interrupting.permission_request,
+        Some(PermissionRequestDecision::Deny {
+            message: Some("stop".to_owned()),
+            interrupt: true,
+        })
+    );
+    let granting = process(
+        &json(
+            json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest",
+            "decision": {"behavior": "allow", "updatedPermissions": [
+                {"type": "addRules", "behavior": "allow", "destination": "localSettings",
+                 "rules": [{"toolName": "Bash", "ruleContent": "npm test"}]},
+                {"type": "setMode", "mode": "acceptEdits", "destination": "session"}]}}}),
+        ),
+        "c",
+        "PermissionRequest",
+    )
+    .unwrap();
+    assert_eq!(
+        granting.permission_request,
+        Some(PermissionRequestDecision::Allow {
+            updated_input: None,
+            remember: vec![
+                rust_cli_kernel_api::permission_updates::PermissionUpdate::AddRules {
+                    place: rust_cli_kernel_api::permission_updates::UpdatePlace::Local,
+                    behavior: rust_cli_kernel_api::permission::RuleBehavior::Allow,
+                    rules: vec![rust_cli_kernel_api::permission::PermissionRule {
+                        tool: "Bash".to_owned(),
+                        content: Some("npm test".to_owned()),
+                    }],
+                },
+                rust_cli_kernel_api::permission_updates::PermissionUpdate::SetMode {
+                    place: rust_cli_kernel_api::permission_updates::UpdatePlace::Session,
+                    mode: rust_cli_kernel_api::permission::PermissionMode::AcceptEdits,
+                },
+            ],
         })
     );
     let wrong = process(

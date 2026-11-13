@@ -21,11 +21,16 @@ pub(crate) enum Action {
     Retry { exhausted: Exhausted },
     /// 过载：计入过载次数；第 3 次有 fallback 时换模型，否则 P0 按模型系列、P1 走 G（`Connect` 做）。
     Overload,
-    /// 账号或套餐的并发上限：最多重试 2 次（D5 暂定）。
+    /// 账号或套餐的并发上限：只有 Start Plan 主回合的准入短等重试 2 次，别的请求不重试（`Connect` 按请求判断，
+    /// provider-errors.md §5.3.2）。
     Capacity,
+    /// 登录失效：端点能续期时续期一次再发，否则不重试（`Connect` 看端点，§5.3.1）。
+    Renew,
     /// 截断：重试 1 次，之后走 G（D17 暂定）。
     Truncation,
-    /// G：用一次流式重发代替非流式重发（D3 暂定 (b)）。
+    /// 空回复：重试 1 次（退避，计入次数），之后交给调用方（provider-errors.md §3.7）。
+    Empty,
+    /// G：改用非流式请求重发一次，之后这次调用里的请求都是非流式（provider-errors.md §3.6；F113 是一次流式重发）。
     Resend,
     /// 不重试，交给调用方（终止、压缩都由 query 按错误做）。
     Fail,
@@ -57,7 +62,13 @@ pub(crate) fn dispose(
     };
     match (class, phase) {
         (Class::Overloaded, _) if foreground => Action::Overload,
-        (Class::Overloaded, _) => Action::Fail,
+        (Class::Overloaded, Phase::Head) => Action::Fail,
+        // 后台来源的流内过载不流式重试，直接改非流式（D19 改：F113 的 G 只是一次流式重发，那时按“不重试”）。
+        (Class::Overloaded, Phase::Stream) => Action::Resend,
+        // 流式请求的 404 改非流式重发：响应头里的 `x-should-retry` 管的是同样的请求再发不发，不管换成非流式。
+        (Class::NotFound, Phase::Head) => Action::Resend,
+        (Class::EmptyReply, _) => Action::Empty,
+        (Class::LoginExpired, _) => Action::Renew,
         _ if header == Some(true) => RETRY,
         _ if header == Some(false) => Action::Fail,
         (
@@ -71,11 +82,12 @@ pub(crate) fn dispose(
             exhausted: Exhausted::Resend,
         },
         (Class::Truncated, Phase::Stream) => Action::Truncation,
-        // 流里来的参数错误不走 G（D15 暂定）：同一份请求体再流式发一次改不了它。
+        // 流里来的参数错误不走 G（D15 暂定）：智谱表外的业务码也归参数错误，按 D1 不重试；要改非流式重发，先把它们分出来。
         (
             Class::TlsFailure
             | Class::AuthRejected
             | Class::AccessDenied
+            | Class::NotFound
             | Class::QuotaExhausted
             | Class::ContentBlocked
             | Class::ContextOverflow

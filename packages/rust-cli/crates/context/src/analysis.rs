@@ -6,7 +6,7 @@ use rust_cli_kernel_api::message::Message;
 use rust_cli_kernel_api::orchestration::{ContextRequest, OrchestrationError};
 
 use crate::render::since_boundary;
-use crate::system::{PromptFacts, sections};
+use crate::system::sections;
 use crate::{PromptAssembler, session_context};
 
 /// 一个已加载的规则文件（memory file）。`kind` 是 `User`、`Project` 等。
@@ -51,18 +51,8 @@ impl PromptAssembler {
     ) -> Result<Analysis, OrchestrationError> {
         let window = since_boundary(history);
         let listings = self.ports.listings.listings_for(request, window).await?;
-        let facts = PromptFacts {
-            surface: self.config.surface,
-            system_turns: crate::system::facts_system_turns(request),
-            tool_names: &request.tool_names,
-            has_skills: !listings.skills.is_empty(),
-            memory_dir: self.config.memory_dir.as_deref(),
-            output_style: self.config.output_style.as_ref(),
-            custom: self.config.custom_system_prompt.as_deref(),
-            append: self.config.append_system_prompt.as_deref(),
-        };
         let mut analysis = Analysis {
-            sections: sections(&facts),
+            sections: sections(&self.prompt_facts(request, &listings)),
             skills: listings.skills,
             mcp_instructions: self.ports.listings.mcp_instructions(request).await?,
             ..Analysis::default()
@@ -73,7 +63,7 @@ impl PromptAssembler {
         };
         let git = self.ports.git.as_ref();
         // `--system-prompt` 时没有 git 状态（与 `build` 相同，cli-args.md §4.2）。
-        if self.config.custom_system_prompt.is_none()
+        if request.prompt.system.custom.is_none()
             && let Some(git) =
                 session_context::git_section(git, &request.workspace, &env_facts, window).await
         {
@@ -81,14 +71,10 @@ impl PromptAssembler {
                 .sections
                 .push(PromptSection::new("Git status", git));
         }
-        let scope = self.scope(request, &env_facts);
-        let mut loaded = scope.startup(&env_facts.platform).await;
-        if let Some(dir) = &self.config.memory_dir
-            && let Some(memory) = scope.auto_memory(dir).await
-        {
-            loaded.push(memory);
-        }
-        analysis.memory_files = loaded
+        // 与 `build` 读的是同一组（启动时的层级加自动记忆）
+        analysis.memory_files = self
+            .load_rule_files(request, &env_facts)
+            .await
             .into_iter()
             .filter(|file| file.globs.is_none())
             .map(|file| MemoryFile {

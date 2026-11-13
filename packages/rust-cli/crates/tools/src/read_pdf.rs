@@ -6,6 +6,9 @@
 
 use std::future::Future;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+
 use rust_cli_base::js::string::is_space;
 use rust_cli_base::proto::mime;
 use rust_cli_kernel_api::env::{EnvError, EnvPath, ReadFile};
@@ -17,8 +20,8 @@ use serde_json::json;
 
 use crate::common::{env_failure, format_bytes, missing_file, stat};
 use crate::read_support::image_type;
+use crate::texts;
 use crate::web_fetch::SideModel;
-use crate::{base64, texts};
 use rust_cli_kernel_api::tool::failed;
 
 /// 一次最多取这么多页。
@@ -217,7 +220,7 @@ async fn whole(
             ToolResultContent::Document {
                 source: ImageSource::Base64 {
                     media_type: mime::PDF.to_owned(),
-                    data: base64::encode(&file.bytes),
+                    data: STANDARD.encode(&file.bytes),
                 },
             },
         ],
@@ -285,7 +288,7 @@ async fn extract(
     content.extend(pages.iter().map(|page| ToolResultContent::Image {
         source: ImageSource::Base64 {
             media_type: image_type(page).unwrap_or(mime::JPEG).to_owned(),
-            data: base64::encode(page),
+            data: STANDARD.encode(page),
         },
     }));
     Ok(ToolOutput {

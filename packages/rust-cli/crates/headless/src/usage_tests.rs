@@ -32,6 +32,7 @@ fn kernel(model: ScriptedModel) -> Arc<dyn Kernel> {
             search_tools: false,
             task_tools: None,
             limits: Default::default(),
+            additional_directories: Vec::new(),
         },
     ))
 }
@@ -51,6 +52,7 @@ fn options(prompt: &str, target: SessionTarget) -> PrintOptions {
         stop: tokio_util::sync::CancellationToken::new(),
         output: Output::default(),
         cancel: tokio_util::sync::CancellationToken::new(),
+        ids: crate::test_ids(),
     }
 }
 

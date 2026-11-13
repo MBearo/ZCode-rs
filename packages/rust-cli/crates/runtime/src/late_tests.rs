@@ -3,14 +3,16 @@
 use std::sync::Mutex;
 
 use rust_cli_base::models::GLM_5_3;
-use rust_cli_kernel_api::compaction::CompactProgress;
+use rust_cli_kernel_api::compaction::{CompactMeter, CompactProgress};
 use rust_cli_kernel_api::env::{EnvPath, WorkspaceRef};
 use rust_cli_kernel_api::ids::{EnvironmentId, SessionId};
 use rust_cli_kernel_api::message::CompactTrigger;
+use rust_cli_kernel_api::metering::{CallStatus, ModelCall};
+use rust_cli_kernel_api::model::QuerySource;
 
 use super::*;
 
-/// 只回答用量与“要压缩”的压缩器；带进度的自动压缩只说开始。
+/// 只回答用量与“要压缩”的压缩器；带进度的自动压缩只说开始；带计量的压缩只交一次计量。
 struct Fixed;
 
 #[async_trait]
@@ -47,20 +49,29 @@ impl Compactor for Fixed {
         Ok(AutoCompactOutcome::NotNeeded)
     }
 
-    async fn compact(
+    async fn compact_metered(
         &self,
         _request: CompactRequest,
         _cancel: CancellationToken,
+        meter: &dyn CompactMeter,
     ) -> Result<CompactResult, OrchestrationError> {
+        meter.metered(call()).await;
         Err(OrchestrationError::Failed {
             message: "not in this test".to_owned(),
         })
     }
 }
 
-/// 记下说过的开始。
+/// 记下说过的开始与交来的计量。
 #[derive(Default)]
-struct Started(Mutex<Vec<CompactTrigger>>);
+struct Started(Mutex<Vec<CompactTrigger>>, Mutex<Vec<ModelCall>>);
+
+#[async_trait]
+impl CompactMeter for Started {
+    async fn metered(&self, call: ModelCall) {
+        self.1.lock().unwrap().push(call);
+    }
+}
 
 #[async_trait]
 impl CompactProgress for Started {
@@ -88,7 +99,11 @@ fn request() -> CompactRequest {
         messages: Vec::new(),
         mode: None,
         agent: None,
+        root: None,
         initial_token_gap: None,
+        additional_directories: Vec::new(),
+        preferences: Default::default(),
+        prompt: Default::default(),
     }
 }
 
@@ -105,9 +120,13 @@ async fn an_unassembled_compactor_fails_instead_of_skipping() {
         .await;
     assert!(matches!(outcome, Err(OrchestrationError::Failed { .. })));
     assert!(
-        late.compact(request(), CancellationToken::new())
-            .await
-            .is_err()
+        late.compact_metered(
+            request(),
+            CancellationToken::new(),
+            &rust_cli_kernel_api::compaction::Unmetered
+        )
+        .await
+        .is_err()
     );
 }
 
@@ -115,7 +134,9 @@ async fn an_unassembled_compactor_fails_instead_of_skipping() {
 #[test]
 fn an_assembled_compactor_forwards_every_method() {
     let late = LateCompactor::default();
-    late.bind(Arc::new(Fixed));
+    // 强引用归组装方（内核的 `compactor` 字段）；句柄只存弱引用。
+    let owner: Arc<dyn Compactor> = Arc::new(Fixed);
+    late.bind(&owner);
     assert!(late.should_auto_compact(&[], &selection()));
     assert_eq!(late.context_usage(&[], &selection()), Some(occupancy()));
     // 阻塞线（compact.md §2.2）同样转发；没有转发时主循环看到的是缺省的“不拦”。
@@ -133,7 +154,9 @@ fn an_assembled_compactor_forwards_every_method() {
 #[tokio::test]
 async fn an_assembled_compactor_forwards_the_compaction_progress() {
     let late = LateCompactor::default();
-    late.bind(Arc::new(Fixed));
+    // 强引用归组装方（内核的 `compactor` 字段）；句柄只存弱引用。
+    let owner: Arc<dyn Compactor> = Arc::new(Fixed);
+    late.bind(&owner);
     let progress = Started::default();
     let outcome = late
         .auto_compact_with(
@@ -148,10 +171,53 @@ async fn an_assembled_compactor_forwards_the_compaction_progress() {
     assert_eq!(*progress.0.lock().unwrap(), [CompactTrigger::Auto]);
 }
 
+/// 丢掉的内核不释放（docs/issues/rust-cli-kernel-release/01-dropped-kernel-not-freed.md）：句柄以前强持有压缩器，与 agents
+/// 成环。现在只存弱引用；持有者释放之后不再转发，报错。
+#[tokio::test]
+async fn a_released_compactor_fails_instead_of_forwarding() {
+    let late = LateCompactor::default();
+    let owner: Arc<dyn Compactor> = Arc::new(Fixed);
+    late.bind(&owner);
+    drop(owner);
+    assert!(!late.should_auto_compact(&[], &selection()));
+    assert_eq!(late.context_usage(&[], &selection()), None);
+    assert!(
+        late.compact_metered(request(), CancellationToken::new(), &Started::default())
+            .await
+            .is_err()
+    );
+}
+
+/// 带计量的压缩也转发（usage.md §2.1.2）：不转发时走默认实现（转给 `compact`），反应式压缩的摘要请求没有用量行。
+#[tokio::test]
+async fn an_assembled_compactor_forwards_the_summary_metering() {
+    let late = LateCompactor::default();
+    let owner: Arc<dyn Compactor> = Arc::new(Fixed);
+    late.bind(&owner);
+    let meter = Started::default();
+    let compacted = late
+        .compact_metered(request(), CancellationToken::new(), &meter)
+        .await;
+    assert!(compacted.is_err());
+    assert_eq!(*meter.1.lock().unwrap(), [call()]);
+}
+
+fn call() -> ModelCall {
+    ModelCall::new(
+        rust_cli_kernel_api::ids::MessageId::new("msg_summary"),
+        QuerySource::Compact,
+        selection(),
+        1,
+        2,
+        CallStatus::Completed,
+    )
+}
+
 fn occupancy() -> rust_cli_kernel_api::compaction::ContextOccupancy {
     rust_cli_kernel_api::compaction::ContextOccupancy {
         used_tokens: 150_000,
         max_tokens: 180_000,
         compact_at: Some(160_000),
+        window: None,
     }
 }

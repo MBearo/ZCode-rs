@@ -227,22 +227,16 @@ fn models_have_one_row_each_and_arrows_change_the_effort() {
         ],
         "none".into(),
     );
-    // 档位行（Puffin 的 Steps）：窄于 64 列时没有 provider 列，标签 `Effort ` 后面是条与档位名。
-    let lines = text(&list, 60);
-    assert!(
-        lines.iter().any(|l| l == "   Effort  ▄▄ ▅▅ ▆▆  high"),
-        "{lines:?}"
-    );
+    // 供应商一列总在（用户要求 2026-11-12；以前窄于 64 列时没有），只在一组的第一行写出；在用的模型前面紧贴 `✓`，画在
+    // 供应商一列末尾的两格里（以前行尾写 `current`）。档位行的标签补到供应商一列的宽度（槽的 `←→ effort` 由 `pane.rs` 画）。
+    for width in [60, 80] {
+        let lines = text(&list, width);
+        assert_eq!(lines[0], format!("   Z.ai ✓ {GLM_5_ACCOUNT}"), "{width}");
+        assert_eq!(lines[1], format!("          {GLM_4_ACCOUNT}"), "{width}");
+        assert_eq!(lines[2], "   Effort ▄▄ ▅▅ ▆▆  high", "{width}");
+    }
     list.on_key(key(KeyCode::Left));
     let lines = text(&list, 60);
-    assert!(
-        lines.iter().any(|l| l == "   Effort  ▄▄ ▅▅ ▆▆  medium"),
-        "{lines:?}"
-    );
-    // 宽时有 provider 列（只在一组的第一行写出），当前模型后面 `current`（槽的 `←→ effort` 由 `pane.rs` 画）。
-    let lines = text(&list, 80);
-    assert_eq!(lines[0], format!("   Z.ai   {GLM_5_ACCOUNT}   current"));
-    assert_eq!(lines[1], format!("          {GLM_4_ACCOUNT}"));
     assert_eq!(lines[2], "   Effort ▄▄ ▅▅ ▆▆  medium");
     assert!(chose_model(
         list.on_key(key(KeyCode::Enter)),
@@ -255,6 +249,30 @@ fn models_have_one_row_each_and_arrows_change_the_effort() {
         GLM_4_ACCOUNT,
         "low"
     ));
+}
+
+/// 窄时供应商一列至多屏宽的三分之一，长的名字用 `…` 截断，模型名照样有地方（以前窄于 64 列时整列不写，分不出供应商）。
+#[test]
+fn a_narrow_model_list_still_names_the_provider() {
+    let model = |label: &str, provider: &str| Item {
+        label: label.into(),
+        description: provider.into(),
+        current: false,
+        value: model_choice("p", label),
+        levels: Vec::new(),
+        level: 0,
+        tag: String::new(),
+    };
+    let list = ListView::new(
+        Purpose::Model,
+        "Select model".into(),
+        vec![model(GLM_5_ACCOUNT, "BigModel Team Plan · Team A")],
+        "none".into(),
+    );
+    let lines = text(&list, 45);
+    // 45 ÷ 3 = 15 格：名字截到 15 格，再空三格。
+    assert!(lines[0].starts_with("   BigModel Team …   "), "{lines:?}");
+    assert!(lines[0].ends_with(GLM_5_ACCOUNT), "{lines:?}");
 }
 
 #[test]
@@ -303,7 +321,7 @@ fn models_are_searchable_and_digits_go_into_the_search() {
     assert!(
         lines
             .iter()
-            .any(|l| l == &format!("   {GLM_4_6_ACCOUNT}   current")),
+            .any(|l| l == &format!("   {}✓ {GLM_4_6_ACCOUNT}", " ".repeat(9))),
         "{lines:?}"
     );
     // 数字输入到搜索里，不直接选中。

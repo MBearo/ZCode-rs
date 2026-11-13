@@ -23,6 +23,13 @@ struct StatefulRead(Arc<FakeFileStates>);
 
 #[async_trait]
 impl Tool for StatefulRead {
+    fn classifier_input(
+        &self,
+        _input: &serde_json::Value,
+    ) -> rust_cli_kernel_api::classifier::ClassifierInput {
+        rust_cli_kernel_api::classifier::ClassifierInput::Skip
+    }
+
     fn name(&self) -> &str {
         "Read"
     }
@@ -72,6 +79,7 @@ async fn files_are_reread_after_the_state_is_cleared() {
             true,
             &CancellationToken::new(),
             None,
+            &crate::Unmetered,
         )
         .await
         .unwrap();

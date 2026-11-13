@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
+use rust_cli_kernel_api::clock::Ids;
 use rust_cli_kernel_api::env::WorkspaceRef;
 use rust_cli_kernel_api::ids::{CommandId, SessionId};
 use rust_cli_kernel_api::model::ModelSelection;
@@ -33,11 +34,38 @@ pub use context::markdown as context_markdown;
 pub use format::{InputFormat, OutputFormat, PrintFormat};
 pub use printer::{Output, Stamps};
 
+/// 要续写的会话不存在（`-r`，或 serve 的续用）。显示的文字是对照实现的原文，`-p` 照旧写到 stderr、退出码 1；
+/// serve 按类型认出它，回 `session_not_found`（multi-tenant.md §4.2）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionNotFound(pub String);
+
+impl std::fmt::Display for SessionNotFound {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "No conversation found with session ID: {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for SessionNotFound {}
+
+/// 解析一行 stream-json 输入（headless.md §4）：一条 user 消息的文字，或者应当忽略的一行（空行、不是 user 的消息）。
+/// 错误是对照实现写到 stderr 的原文。serve 的每一轮用它读那一行 user 消息（multi-tenant.md §4.2），规则与
+/// `--input-format stream-json` 相同。
+pub fn parse_user_line(line: &str) -> Result<Option<String>, String> {
+    match input::parse(line)? {
+        input::Line::Skip => Ok(None),
+        input::Line::Prompt(text) => Ok(Some(text)),
+    }
+}
+
 use drive::{Asked, Driver};
 use printer::Printer;
 
 /// 一次 `-p` 运行的参数。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PrintOptions {
     pub prompt: String,
     /// `--session-id`（docs/specs/rust-cli/cli-args.md §7）：新会话用这个 ID（入口已换成 `sess_<uuid>` 并查过不重复）。
@@ -56,6 +84,8 @@ pub struct PrintOptions {
     /// （`Interrupt`，输入与中断标记照常写）；没有取消时按 `Shutdown` 中止（SIGTERM / SIGHUP 不中止 query，
     /// 之后这个回合不再记录）。
     pub cancel: CancellationToken,
+    /// 会话命令的 id（入口的那一份 `Ids`，session-lifecycle.md §10.2）：以前按会话与消息数拼，下一个进程里会重复。
+    pub ids: Arc<dyn Ids>,
 }
 
 /// 提问发到哪个会话（docs/specs/rust-cli/session-lifecycle.md §1）。
@@ -108,6 +138,9 @@ pub(crate) async fn session_for(
             selection: options.selection.clone(),
             mode: options.mode,
             plan: false,
+            persistence: rust_cli_kernel_api::session_api::Persistence::Immediate,
+            additional_directories: Vec::new(),
+            preferences: Default::default(),
         })
         .await?;
     Ok(kernel.open_session(&id).await?)
@@ -142,7 +175,7 @@ pub(crate) async fn existing_session(
             let prefixed = SessionId::new(format!("sess_{id}"));
             match kernel.open_session(&prefixed).await {
                 Err(KernelError::NotFound { .. }) => {
-                    bail!("No conversation found with session ID: {id}")
+                    return Err(SessionNotFound(id.to_string()).into());
                 }
                 opened => opened?,
             }
@@ -154,7 +187,7 @@ pub(crate) async fn existing_session(
     }
     let ack = session
         .send(CommandEnvelope {
-            id: CommandId::new(format!("{id}:fork-session")),
+            id: options.ids.command(),
             command: Command::Fork { at: None },
         })
         .await;
@@ -211,7 +244,7 @@ pub async fn run(
     }
     let session = session_for(kernel.as_ref(), &options).await?;
     let result = match rename_command(&options.prompt) {
-        Some(command) => match rename(&session, command).await {
+        Some(command) => match rename(&session, options.ids.command(), command).await {
             Ok(text) => {
                 let id = session.id().as_str().to_owned();
                 local::finish(
@@ -233,6 +266,7 @@ pub async fn run(
                 printer: &mut printer,
                 stop: options.stop.clone(),
                 cancel: options.cancel.clone(),
+                ids: options.ids.clone(),
                 input_closed: true,
             };
             match driver.ask(options.prompt.clone()).await {
@@ -302,6 +336,7 @@ pub async fn run_stream(
             printer: &mut printer,
             stop: options.stop.clone(),
             cancel: options.cancel.clone(),
+            ids: options.ids.clone(),
             input_closed: false,
         };
         match driver.ask(prompt).await {
@@ -374,14 +409,15 @@ fn rename_command(prompt: &str) -> Option<Command> {
 
 /// 改名或起名，不开回合；返回回执的文本（`Session renamed to: …` 等）。起不出名字时是说明文字，
 /// 退出码仍是 0（当作命令的结果）。
-async fn rename(session: &Arc<dyn SessionHandle>, command: Command) -> Result<String> {
-    // 命令 ID 按事件序号区分：改名会发 `TitleChanged`，同一进程里再改名不会被当成重复命令。
-    let asked = session.view().await?.last_seq;
+async fn rename(
+    session: &Arc<dyn SessionHandle>,
+    id: CommandId,
+    command: Command,
+) -> Result<String> {
     let label = match &command {
         Command::Rename { title } => Some(title.clone()),
         _ => None,
     };
-    let id = CommandId::new(format!("{}:print-rename:{asked}", session.id()));
     Ok(
         match (session.send(CommandEnvelope { id, command }).await, label) {
             (Ack::Accepted { .. }, Some(title)) => format!("Session renamed to: {title}"),
@@ -391,10 +427,19 @@ async fn rename(session: &Arc<dyn SessionHandle>, command: Command) -> Result<St
                 },
                 None,
             ) => message,
-            (Ack::Rejected { reason }, None) => reason,
+            (Ack::Rejected { reason, .. } | Ack::OutcomeUnknown { reason }, None) => reason,
             (ack, _) => bail!("the session could not be renamed: {ack:?}"),
         },
     )
+}
+
+/// 测试里 `PrintOptions.ids` 的来源：整个测试进程一份。同一个内核上的几次 `run` 是几次提问，命令 id 不能重复（产品里是
+/// UUIDv7，session-lifecycle.md §10.2）；每次新建一份顺序 id 会给出同样的 `cmd_1`，会话的命令账本把第二次当成重放。
+#[cfg(test)]
+pub(crate) fn test_ids() -> Arc<dyn Ids> {
+    static IDS: std::sync::LazyLock<Arc<rust_cli_kernel_api::testing::SequentialIds>> =
+        std::sync::LazyLock::new(Default::default);
+    IDS.clone()
 }
 
 #[cfg(test)]

@@ -3,7 +3,8 @@
 //! 事件的 payload 固定；PreToolUse 的决定与判决链的先后见 hooks.md §6。hook 的消息与停止请求随
 //! [`ToolExecution`] 交给主循环。
 
-use rust_cli_kernel_api::hooks::{HookContext, HookEvent, HookEventName, HookOutcome};
+use rust_cli_kernel_api::hook_runs::{self, HookTool};
+use rust_cli_kernel_api::hooks::{HookContext, HookEvent, HookEventName, HookOutcome, HookRunner};
 use rust_cli_kernel_api::message::{Message, ToolResultContent};
 use rust_cli_kernel_api::orchestration::ToolExecution;
 use rust_cli_kernel_api::permission::PermissionRule;
@@ -34,6 +35,7 @@ impl HookMessages {
             before: self.before,
             after,
             prevent_continuation,
+            interrupt: false,
         }
     }
 }
@@ -57,6 +59,8 @@ pub(crate) async fn event(
             cwd: None,
             run: Some(context.run.clone()),
             selection,
+            // 子代理里的工具的 hook 属于启动它的顶层会话：prompt hook 的请求按它经宿主取凭据（21-request-auth.md §14）
+            root: context.root.clone(),
         },
         ..HookEvent::new(
             name,
@@ -65,6 +69,27 @@ pub(crate) async fn event(
             payload,
         )
     }
+}
+
+/// 跑一次工具事件的 hooks，把真的跑了的交给会话（hook 行的事实，hooks.md §14.3）：带这次调用与工具名（事件的 `tool_name`）。管线的
+/// 四个事件都经这里。
+pub(crate) async fn run(
+    hooks: &dyn HookRunner,
+    event: HookEvent,
+    context: &ToolUseContext,
+    cancel: tokio_util::sync::CancellationToken,
+) -> HookOutcome {
+    let name = event.name;
+    let tool = HookTool {
+        tool_use: context.tool_use.clone(),
+        name: event.payload["tool_name"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+    };
+    let outcome = hooks.run(event, cancel).await;
+    hook_runs::report(context.session_ops.as_ref(), name, Some(tool), &outcome).await;
+    outcome
 }
 
 pub(crate) fn pre_tool_use(tool: &str, input: &Value, context: &ToolUseContext) -> Value {
@@ -147,3 +172,7 @@ pub(crate) fn take_pre(messages: &mut HookMessages, outcome: &mut HookOutcome) {
     messages.before.append(&mut outcome.messages);
     messages.pre_stop.append(&mut outcome.after_result);
 }
+
+#[cfg(test)]
+#[path = "pipeline_report_tests.rs"]
+mod report_tests;

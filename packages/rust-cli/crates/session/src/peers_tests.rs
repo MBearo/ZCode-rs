@@ -355,7 +355,13 @@ async fn a_held_message_is_restored_when_the_session_reopens() {
     setup.store = Some(store.clone());
     {
         use rust_cli_kernel_api::store::SessionStore;
-        store.create(crate::test_support::meta()).await.unwrap();
+        store
+            .create(
+                crate::test_support::meta(),
+                rust_cli_kernel_api::testing::no_facts(),
+            )
+            .await
+            .unwrap();
     }
     let built = setup.build().await;
     let mut events = built.session.subscribe(None);
@@ -403,7 +409,7 @@ async fn receipts_wait_for_a_tool_boundary_when_they_do_not_wake() {
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     let view = built.session.view().await.unwrap();
     // `-p`（passive）：不开回合，留到下一个回合的工具边界。
-    assert!(!view.running);
+    assert!(view.running.is_none());
     assert!(user_texts(&view.messages).is_empty());
     assert_eq!(*port.acked.lock_unpoisoned(), [1]);
 }

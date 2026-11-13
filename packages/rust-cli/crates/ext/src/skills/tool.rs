@@ -6,7 +6,9 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use rust_cli_kernel_api::classifier::ClassifierInput;
 use rust_cli_kernel_api::clock::Ids;
+use rust_cli_kernel_api::env::{EnvPath, WorkspaceRef};
 use rust_cli_kernel_api::message::{
     ContentBlock, Message, ToolResultContent, UserMessage, UserOrigin,
 };
@@ -81,6 +83,10 @@ fn invalid(message: String, code: i32) -> Validation {
 
 #[async_trait]
 impl Tool for SkillTool {
+    fn classifier_input(&self, input: &Value) -> ClassifierInput {
+        ClassifierInput::first_of(input, &["skill"])
+    }
+
     fn name(&self) -> &str {
         NAME
     }
@@ -113,7 +119,8 @@ impl Tool for SkillTool {
         if raw.trim().is_empty() {
             return invalid(format!("Invalid skill format: {raw}"), INVALID_FORMAT);
         }
-        let skills = self.catalog.skills(&context.workspace).await;
+        let history = super::history_of(context).await;
+        let skills = self.catalog.skills_seen(place(context), &history).await;
         let Some(skill) = skills.iter().find(|skill| skill.name == name) else {
             let message = match closest(&name, &skills) {
                 Some(close) => format!("Unknown skill: {name}. Did you mean {close}?"),
@@ -139,7 +146,8 @@ impl Tool for SkillTool {
         context: &ToolUseContext,
     ) -> PermissionDecision {
         let (_, name) = requested(input);
-        match self.catalog.find(&context.workspace, &name).await {
+        let history = super::history_of(context).await;
+        match self.catalog.find(place(context), &history, &name).await {
             Some(skill) if skill.is_safe() => PermissionDecision::Allow {
                 updated_input: None,
             },
@@ -166,7 +174,9 @@ impl Tool for SkillTool {
         _progress: mpsc::Sender<ToolProgress>,
     ) -> Result<ToolCallOutput, ToolError> {
         let (_, name) = requested(&input);
-        let Some(skill) = self.catalog.find(&context.workspace, &name).await else {
+        let history = super::history_of(&context).await;
+        let found = self.catalog.find(place(&context), &history, &name).await;
+        let Some(skill) = found else {
             return Err(ToolError::Failed {
                 message: format!("Unknown skill: {name}"),
             });
@@ -205,6 +215,11 @@ impl SkillTool {
             new_messages: vec![message],
         }
     }
+}
+
+/// 找 skill 的地方：调用上下文的工作区与会话的附加工作目录（session-dirs.md §3.3）。
+fn place(context: &ToolUseContext) -> (&WorkspaceRef, &[EnvPath]) {
+    (&context.workspace, &context.additional_directories)
 }
 
 #[cfg(test)]

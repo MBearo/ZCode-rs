@@ -59,6 +59,16 @@ pub(super) async fn rules_change(dir: &str, workspace: &str, change: &str) -> Re
     )?)
 }
 
+/// `rules-facts <dir> <session> <Fact 列表的 JSON>`：hook 的权限更新与 `/add-dir` 的「记住」落在本机时提交的事实
+/// （docs/specs/rust-cli/permission-updates.md §2.3：替换、删除一类规则，记住、去掉目录），一批提交。
+pub(super) async fn rules_facts(dir: &str, session: &str, facts: &str) -> Result<()> {
+    let facts: Vec<Fact> = serde_json::from_str(facts)?;
+    store(dir)?
+        .commit(&SessionId::new(session), batch(None, facts))
+        .await?;
+    print(&json!({"ok": true}))
+}
+
 /// `mode <dir> <workspace>`：读项目的持久模式（本工程的模式名或 null）；
 /// `mode-set <dir> <session> <模式名>`：按会话所在项目写；
 /// `mode-exec <dir> <session> <模式名> <true|false>`：写会话的执行状态（权限模式 × plan，修复线 F20）。

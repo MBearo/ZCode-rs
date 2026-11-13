@@ -49,6 +49,16 @@ pub enum Credential {
     ApiKey(RedactedString),
 }
 
+/// 端点的接入方式：Provider 配置的 `access.type` 与账号的 `access.mode`，原样给出（docs/specs/rust-cli/model.md §5.4）。内核与模型
+/// 适配器不解释它，只交给入口注入的请求处理（model 的 `RequestGuard`）判定。固定端点（显式覆盖、测试）两项都为空。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EndpointAccess {
+    /// `access.type`（例如 `api-key`、`zhipu-account`）。
+    pub kind: String,
+    /// 账号的 `access.mode`；不是账号时为空。
+    pub mode: String,
+}
+
 /// 一次请求的端点。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelEndpoint {
@@ -71,6 +81,14 @@ pub struct ModelEndpoint {
     /// 凭据是每次请求现取的（官方账号模型）：服务端回 401 时，适配器带上这个端点再取一次（见
     /// [`EndpointQuery::rejected`]），换到新凭据后重发。
     pub renewable: bool,
+    /// 凭据来源给的不透明绑定（[`SuppliedAuth::binding`]，例如账号范围）：被拒再取时原样带回来源。只有注入的来源会给；
+    /// 平台层自己算的凭据与固定端点为 None。续期时与凭据一起换。
+    pub binding: Option<String>,
+    /// 这份凭据带着用户刚完成的一次性校验（[`SuppliedAuth::single_use`]）：用过一次即失效。模型适配器按厂商的规则解释这样的请求
+    /// 得到的空回复（docs/specs/rust-cli/provider-errors.md §3.7）。续期时与凭据一起换。
+    pub single_use: bool,
+    /// 这个端点的接入方式（[`EndpointAccess`]）。
+    pub access: EndpointAccess,
 }
 
 /// 一次取端点的查询（F129，审查 K1：以前是 `endpoint → endpoint_with_output_limit → endpoint_in` 三层伸缩的方法，
@@ -86,6 +104,14 @@ pub struct EndpointQuery<'a> {
     /// 发这次请求的会话（缺口 G8，docs/specs/rust-cli/app-protocol.md §5.2；子代理是子会话）：前端提供的请求头来源
     /// （例如经宿主取账号凭据）按它找到会话与工作区；平台层自己算凭据时不用它。
     pub session: Option<&'a crate::ids::SessionId>,
+    /// 这次请求属于的顶层会话（[`crate::model::RequestOptions::root`]）；None 是 `session` 自己。
+    pub root: Option<&'a crate::ids::SessionId>,
+    /// 模型服务刚拒绝了这次访问（不是凭据被拒）：端点给的事实。实现方只在凭据来自注入的来源时转给它（[`HeaderRequest::denied`]），
+    /// 由来源判定一份新的凭据能不能解决；否则直接失败（docs/specs/rust-cli/platform.md §5.3）。
+    pub denied: Option<&'a AccessDenial>,
+    /// 这一轮执行覆盖的凭据引用（[`crate::model::RequestOptions::execution`]，不透明）：账号模型的凭据向来源要时原样带上
+    /// （[`HeaderRequest::execution`]）。闲时、高速卡的凭据只有带着它才取得到（docs/specs/rust-cli/platform.md §12.2）。
+    pub execution: Option<&'a str>,
 }
 
 impl<'a> EndpointQuery<'a> {
@@ -96,8 +122,19 @@ impl<'a> EndpointQuery<'a> {
             rejected: None,
             output_limit: None,
             session: None,
+            root: None,
+            denied: None,
+            execution: None,
         }
     }
+}
+
+/// 模型服务拒绝访问的事实（中性分类 `AccessDenied`）：HTTP 状态与端点给的业务码，原样。内核与平台层不解释，来源据它判定
+/// 一份新的凭据能不能解决（例如宿主认出要用户重新完成一次请求校验，docs/specs/rust-cli/platform.md §5.3）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AccessDenial {
+    pub status: Option<u16>,
+    pub code: Option<String>,
 }
 
 /// 按选择解析端点。实现方是平台层；测试与显式覆盖（`ZCODE_MODEL_BASE_URL` / `ZCODE_API_KEY`）
@@ -111,6 +148,12 @@ pub trait ModelEndpoints: Send + Sync {
     /// 这个选择的模型能力（Node 的生效模型配置，docs/specs/rust-cli/model.md §11，修复线 F23）。不取凭据；
     /// 答不出（没有这个模型、测试替身）时为 None。
     async fn capabilities(&self, _selection: &ModelSelection) -> Option<ModelCapabilities> {
+        None
+    }
+
+    /// 这个选择可选的推理档位（`optionSpecs.reasoningLevel.values`，按配置顺序；docs/specs/rust-cli/model-options.md
+    /// §12.2）。不取凭据；答不出时为 None。
+    async fn reasoning_levels(&self, _selection: &ModelSelection) -> Option<Vec<String>> {
         None
     }
 }
@@ -223,8 +266,22 @@ pub struct HeaderRequest {
     pub mode: String,
     /// 发请求的会话（[`EndpointQuery::session`]）；没有时来源可以拒绝。
     pub session: Option<crate::ids::SessionId>,
-    /// 刚被模型服务拒绝（401）的凭据的 sha256（小写十六进制）；第一次请求为 None。
-    pub rejected_fingerprint: Option<String>,
+    /// 这次请求属于的顶层会话（[`EndpointQuery::root`]）；None 是 `session` 自己。
+    pub root: Option<crate::ids::SessionId>,
+    /// 刚被模型服务拒绝（401）的凭据；第一次请求为 None。
+    pub rejected: Option<RejectedCredential>,
+    /// 模型服务刚拒绝了这次访问（[`EndpointQuery::denied`]）；来源不能靠新的凭据解决时返回错误，调用方交出原来的拒绝。
+    pub denied: Option<AccessDenial>,
+    /// 这一轮执行覆盖的凭据引用（[`EndpointQuery::execution`]，不透明）：来源按它现取这一轮的凭据（例如宿主按卡号拼加速卡的凭据）。
+    pub execution: Option<String>,
+}
+
+/// 被模型服务拒绝（401）的凭据：key 的 sha256（小写十六进制）与来源当时给的绑定（[`SuppliedAuth::binding`]）。来源据绑定核对
+/// 「换新凭据之前账号没变」（docs/specs/rust-cli/platform.md §5.3）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RejectedCredential {
+    pub fingerprint: String,
+    pub binding: Option<String>,
 }
 
 /// 来源给出的凭据：key 写进 `Authorization: Bearer`（Anthropic 协议）或适配器的鉴权位置；`headers` 原样加在请求上。
@@ -232,6 +289,11 @@ pub struct HeaderRequest {
 pub struct SuppliedAuth {
     pub api_key: Option<RedactedString>,
     pub headers: Vec<(String, RedactedString)>,
+    /// 这份凭据的不透明绑定（例如宿主给的账号范围）：平台层放进端点（[`ModelEndpoint::binding`]），被拒再取时原样带回
+    /// [`HeaderRequest::rejected`]。内核与平台层不解释它。
+    pub binding: Option<String>,
+    /// 来源经用户的一次性校验才给出这份凭据（例如宿主要用户完成了一次请求校验）：平台层放进端点（[`ModelEndpoint::single_use`]）。
+    pub single_use: bool,
 }
 
 /// 账号模型每请求鉴权的来源。

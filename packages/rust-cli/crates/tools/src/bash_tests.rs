@@ -33,6 +33,8 @@ struct Scripted {
     released: Arc<Notify>,
     /// 为 true 时输出之后是 `Backgrounded`（到了超时、转到后台），之后没有终态。
     backgrounded: bool,
+    /// 为 true 时终态是超时（`timed_out`，退出码取 `exit_code`）。
+    timed_out: bool,
 }
 
 impl Scripted {
@@ -79,7 +81,7 @@ impl Commands for Scripted {
                 Outcome::Completed
             },
             exit_code: Some(self.exit_code),
-            timed_out: false,
+            timed_out: self.timed_out,
             cwd_reset: None,
             output_bytes: self.output.len() as u64,
             output_limit: self.output_limit.clone(),
@@ -639,3 +641,137 @@ mod timeout;
 
 #[path = "bash_remote_tests.rs"]
 mod remote;
+
+/// K-W1（session-lifecycle.md §10.28）：后台命令的结果说明起了哪一项后台工作，会话 actor 据此记下它的开始。
+#[tokio::test]
+async fn a_background_command_reports_its_launch_in_the_display() {
+    let env = Arc::new(Scripted {
+        hold: true,
+        ..Scripted::default()
+    });
+    let input = json!({"command": "sleep 9", "description": "Wait", "run_in_background": true});
+    let output = call(env, input, None).await.unwrap();
+    assert_eq!(
+        rust_cli_kernel_api::background::BackgroundChange::of(&output),
+        Some(
+            rust_cli_kernel_api::background::BackgroundChange::Launched {
+                id: output::task_id(&OperationId::new("op_1")).to_string(),
+                kind: rust_cli_kernel_api::manage::BackgroundKind::Shell,
+                description: "Wait".to_owned(),
+                child: None,
+            }
+        )
+    );
+}
+
+/// 失败、超时、输出文件超限被结束的大输出也给界面头部（PROJ-GAPS，shell-permissions.md §1.3.1；照 Node：截断了就给，不看退出码）：头部是同一份
+/// 输出、不含超时与超限的说明，给模型的文字与以前相同；没超过内联上限的失败不给（上面两条用例）。以前失败的结果只有给模型的文字。
+#[tokio::test]
+async fn a_large_failed_output_gives_the_head_to_the_interface() {
+    use rust_cli_kernel_api::command_output::CommandOutputHead;
+    let lines: String = (1..=5_000)
+        .map(|n| format!("progress-line-{n}\n"))
+        .collect();
+    let killed = "Command killed: output file exceeded 5GB";
+    for (command, exit_code, timed_out, output_limit, notice) in [
+        ("make", 2, false, None, None),
+        (
+            "sleep 100",
+            143,
+            true,
+            None,
+            Some("Command timed out after"),
+        ),
+        ("yes", 137, false, Some(killed.to_owned()), Some(killed)),
+    ] {
+        let env = Arc::new(Scripted {
+            output: lines.clone().into_bytes(),
+            exit_code,
+            timed_out,
+            output_limit,
+            ..Scripted::default()
+        });
+        let error = call(env, json!({"command": command}), None)
+            .await
+            .unwrap_err();
+        let ToolError::FailedWithDisplay { message, display } = error else {
+            panic!("{command}: {error:?}");
+        };
+        assert!(
+            message.starts_with(&format!("Exit code {exit_code}\n")),
+            "{command}: {}",
+            &message[..60]
+        );
+        if let Some(notice) = notice {
+            assert!(message.contains(notice), "{command}");
+        }
+        let output = ToolOutput {
+            display,
+            ..rust_cli_kernel_api::tool::text(String::new())
+        };
+        let head = CommandOutputHead::of(&output).expect("the head for the interface");
+        assert!(head.head.starts_with("progress-line-1\n"), "{command}");
+        assert!(
+            !head.head.contains("Command "),
+            "{command}: no notice in the head"
+        );
+        assert!(head.head.len() <= INLINE_LIMIT, "{command}");
+        assert_eq!(head.output_file, "/t/b.output", "{command}");
+    }
+}
+
+#[tokio::test]
+async fn a_finished_foreground_command_reports_no_launch() {
+    let output = call(
+        Arc::new(Scripted::default()),
+        json!({"command": "echo hi"}),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rust_cli_kernel_api::background::BackgroundChange::of(&output),
+        None
+    );
+}
+
+/// 修 bug（shell-permissions.md §1.3.1，SMALL-FIXES）：超过内联上限的成功结果给模型的是 `<persisted-output>`，界面另在 `display`
+/// 里拿输出的头部（去掉开头的空白行、在内联上限以内）与输出文件；没超过的不给。以前只有给模型的文字，v5 的结果行显示了包装与路径。
+#[tokio::test]
+async fn a_persisted_result_gives_the_head_to_the_interface() {
+    use rust_cli_kernel_api::command_output::CommandOutputHead;
+    let lines: String = (1..=5_000)
+        .map(|n| format!("progress-line-{n}\n"))
+        .collect();
+    let env = Arc::new(Scripted {
+        output: [b"\n\n".as_slice(), lines.as_bytes()].concat(),
+        ..Scripted::default()
+    });
+    let result = call(env, json!({"command": "seq"}), None).await.unwrap();
+    assert!(
+        text_of(&result).starts_with("<persisted-output>"),
+        "{}",
+        text_of(&result)
+    );
+    let head = CommandOutputHead::of(&result).expect("the head for the interface");
+    assert!(
+        head.head.starts_with("progress-line-1\n"),
+        "{:?}",
+        &head.head[..40]
+    );
+    assert!(head.head.len() <= INLINE_LIMIT);
+    assert!(!head.head.contains("progress-line-5000"));
+    assert_eq!(head.output_file, "/t/b.output");
+
+    let small = call(
+        Arc::new(Scripted {
+            output: b"hi\n".to_vec(),
+            ..Scripted::default()
+        }),
+        json!({"command": "echo hi"}),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(CommandOutputHead::of(&small), None);
+}

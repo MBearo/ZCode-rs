@@ -50,7 +50,7 @@ fn changing_the_shown_transcript_resets_the_reading_position_and_both_selections
 fn leaving_the_session_also_clears_its_snapshots() {
     let mut app = app();
     read_somewhere(&mut app);
-    let in_flight = app.snapshots.request_stats.begin(0);
+    let in_flight = app.snapshots.request_stats.begin();
     app.reset();
     assert_eq!(app.port.scroll, 0);
     assert_eq!(app.pointer.screen_selection, None);

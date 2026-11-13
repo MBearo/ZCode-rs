@@ -50,10 +50,25 @@ fn the_idempotency_table_forgets_the_oldest() {
         table.put(
             key(Some("s"), &format!("c{index}")),
             Ack::accepted("c", 0, None),
+            json!({"text": "same"}),
         );
     }
     assert!(table.get(&key(Some("s"), "c0")).is_none());
     assert!(table.get(&key(Some("s"), "c2")).is_some());
     assert!(new_session_id().as_str().starts_with("session_"));
     assert_eq!(new_session_id().as_str().len(), "session_".len() + 32);
+}
+
+#[test]
+fn command_identity_rejects_changed_content_without_replacing_the_original() {
+    let mut table = Remembered::default();
+    let k = key(Some("s"), "same-id");
+    table.put(
+        k.clone(),
+        Ack::accepted("same-id", 1, None),
+        json!({"text":"first"}),
+    );
+    assert!(table.matches(&k, &json!({"text":"first"})));
+    assert!(!table.matches(&k, &json!({"text":"changed"})));
+    assert_eq!(table.get(&k).unwrap().status, Status::Accepted);
 }

@@ -236,6 +236,7 @@ pub fn explain(lang: Lang, reason: &str) -> String {
         let zh = match rest {
             "the executor closed the connection" => "执行器关掉了连接",
             "the executor did not answer the handshake" => "执行器没有回应握手",
+            "the executor could not be reached in time" => "没有在期限内连到执行器",
             _ => return None,
         };
         Some((rest.to_owned(), zh.to_owned()))

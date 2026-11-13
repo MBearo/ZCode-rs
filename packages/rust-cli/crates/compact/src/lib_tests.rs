@@ -217,7 +217,11 @@ async fn manual_and_reactive_summarize_everything() {
         let runner = ScriptedRunner::new(vec![summary()]);
         let compaction = Compaction::new(ports(runner.clone(), no_tools()), config());
         compaction
-            .compact(request(one_round(10), trigger), CancellationToken::new())
+            .compact_metered(
+                request(one_round(10), trigger),
+                CancellationToken::new(),
+                &crate::Unmetered,
+            )
             .await
             .unwrap();
         assert_eq!(runner.requests().len(), 1, "{trigger:?}");
@@ -327,10 +331,27 @@ fn a_changed_threshold_applies_from_the_next_check() {
     );
 }
 
-/// 记下压缩器说的进度；说开始时记下已经发了几次摘要请求。
+/// 记下压缩器说的进度；说开始时记下已经发了几次摘要请求。也记下交来的计量（来源、状态、首字时刻与交出时已发的请求数）。
 struct Recorded {
     runner: Arc<ScriptedRunner>,
     said: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl rust_cli_kernel_api::compaction::CompactMeter for Recorded {
+    async fn metered(&self, call: rust_cli_kernel_api::metering::ModelCall) {
+        let sent = self.runner.requests().len();
+        self.said
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(format!(
+                "metered {} {:?} {:?} first {:?} after {sent} requests",
+                call.message.as_str(),
+                call.source,
+                call.status,
+                call.first_token_at_ms
+            ));
+    }
 }
 
 #[async_trait]
@@ -387,7 +408,13 @@ async fn auto_compaction_says_it_started_before_the_summary_request() {
         matches!(outcome, AutoCompactOutcome::Compacted { .. }),
         "{outcome:?}"
     );
-    assert_eq!(said, ["started Auto after 0 requests"]);
+    assert_eq!(
+        said,
+        [
+            "started Auto after 0 requests",
+            "metered summary_request_1 Compact Completed first None after 1 requests"
+        ]
+    );
 }
 
 /// 开始之后失败说失败（原因与结果里的相同）；没开始（熔断、分组不够）什么都不说。
@@ -406,6 +433,7 @@ async fn auto_compaction_says_it_failed_only_after_it_started() {
         said,
         [
             "started Auto after 0 requests".to_owned(),
+            "metered summary_request_1 Compact Completed first None after 1 requests".to_owned(),
             format!("failed Auto: {message}")
         ]
     );
@@ -417,4 +445,69 @@ async fn auto_compaction_says_it_failed_only_after_it_started() {
     };
     let (_, said) = progress_of(Vec::new(), history(70_000), open).await;
     assert!(said.is_empty(), "{said:?}");
+}
+
+/// 修 bug（usage.md §2.1.2）：每次摘要请求的计量都交给调用方，上下文超限的那次也交，首字时刻清空（同 Node 的摘要请求，回合的首字
+/// 仍是主循环的），排在压缩的结局之前。以前 `CollectSink` 把计量丢掉。
+#[tokio::test]
+async fn every_summary_request_is_metered_with_no_first_token() {
+    let (outcome, said) = progress_of(
+        vec![Reply::PromptTooLong(
+            "prompt is too long: 300 tokens > 200 maximum".to_owned(),
+        )],
+        history(70_000),
+        CompactTracking::default(),
+    )
+    .await;
+    let AutoCompactOutcome::Failed { message } = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(
+        said,
+        [
+            "started Auto after 0 requests".to_owned(),
+            "metered summary_request_1 Compact Error first None after 1 requests".to_owned(),
+            format!("failed Auto: {message}")
+        ]
+    );
+}
+
+/// 反应式压缩经 `compact_metered` 计量，开始不经它说（主循环自己说过）；`compact`（只剩手动 `/compact`）不计量。
+#[tokio::test]
+async fn reactive_compaction_meters_without_saying_it_started() {
+    let runner = ScriptedRunner::new(vec![summary()]);
+    let compaction = Compaction::new(ports(runner.clone(), no_tools()), config());
+    let meter = Recorded {
+        runner,
+        said: Mutex::default(),
+    };
+    let compacted = compaction
+        .compact_metered(
+            request(history(70_000), CompactTrigger::Reactive),
+            CancellationToken::new(),
+            &meter,
+        )
+        .await;
+    assert!(compacted.is_ok(), "{compacted:?}");
+    assert_eq!(
+        meter
+            .said
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner),
+        ["metered summary_request_1 Compact Completed first None after 1 requests"]
+    );
+    let manual = Compaction::new(
+        ports(ScriptedRunner::new(vec![summary()]), no_tools()),
+        config(),
+    );
+    assert!(
+        manual
+            .compact_metered(
+                request(history(70_000), CompactTrigger::Manual),
+                CancellationToken::new(),
+                &crate::Unmetered
+            )
+            .await
+            .is_ok()
+    );
 }

@@ -14,6 +14,10 @@ use super::rgb::Rgb;
 use super::scheme::{Ground, Scheme, ThemeChoice, ThemeMode};
 use super::schemes;
 
+/// Terminal 主题行内代码的色相（OKLCH）：青（同 work 的 190），与链接的 brand 蓝（237）分得开。2026-11-12 第一版是淡紫
+/// （285），用户不要紫色。
+const INLINE_CODE_HUE: f64 = 190.0;
+
 /// 代码块各语法角色的墨（docs/puffin-tui.md §4.2「回答的 Markdown」）；注释是 fg3 斜体，其余是正文。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Syntax {
@@ -70,10 +74,9 @@ pub struct Theme {
     /// 新增与删除的 diff 行的底色；plain 模式没有。
     pub add_bg: Option<Color>,
     pub del_bg: Option<Color>,
-    /// 回答里的行内代码：偏冷的灰，plain 模式是正文（docs/puffin-tui.md §4.2「回答的 Markdown」）。
+    /// 行内代码：字与它下面的底（docs/specs/rust-cli/tui-kit.md §3.5，2026-11-12 起）。rich：青色的字、同色调的淡底；
+    /// plain：青色的字、没有底。不写反引号。
     pub code_ink: Style,
-    /// 行内代码两边的反引号：code_ink 向背景混合一半，plain 模式是 dim。
-    pub tick: Style,
     /// 代码块的语法墨；plain 模式不用。
     pub syntax: Syntax,
     /// 主题自己涂地：[`Theme::fg`] 与 [`Theme::bg`] 填满每个没有颜色的格子与终端的边距
@@ -111,11 +114,27 @@ impl Theme {
         quiet: Style::DIM,
         add_bg: None,
         del_bg: None,
-        code_ink: Style::DEFAULT,
-        tick: Style::DIM,
+        code_ink: Style::fg(Color::CYAN),
         syntax: Syntax::PLAIN,
         paints: false,
     };
+
+    /// 行内代码的样式（tui-kit.md §3.5）：色相 `hue` 的字（深色背景 `L 0.82 C 0.09`、浅色 `L 0.48 C 0.12`）与它向背景
+    /// 混合（深色 85%、浅色 88%）的底。
+    ///
+    /// 修改原因（2026-11-12，用户：“inline code 的颜色太平淡了，重新设计一下颜色体系”）：以前照 Puffin 是 brand 色相、正文
+    /// 亮度、彩度 0.035 / 0.055 的“冷灰”，夹在半色调的反引号里，几乎就是正文；反引号去掉之后更分不出。现在字有自己的颜色，
+    /// 底给出一段代码的开头和结尾。
+    fn inline_code(hue: f64, bg: Rgb) -> Style {
+        let dark = bg.lightness() < 0.5;
+        let (l, c, ground) = if dark {
+            (0.82, 0.09, 0.85)
+        } else {
+            (0.48, 0.12, 0.88)
+        };
+        let ink = Rgb::oklch(l, c, hue);
+        Style::fg(ink.color()).with_bg(ink.mix(bg, ground).color())
+    }
 
     /// 报告了颜色、至少 256 色的终端上的 Terminal 主题。
     pub fn from(fg: Rgb, bg: Rgb) -> Theme {
@@ -123,9 +142,7 @@ impl Theme {
         // 强调色同亮度同彩度、只差色相；深色背景取更亮的一档。
         let (l, c) = if dark { (0.76, 0.13) } else { (0.56, 0.14) };
         let accent = |h: f64| Rgb::oklch(l, c, h).color();
-        // 行内代码：brand 的色相、正文的亮度、很低的彩度，读起来是偏冷的正文色。
-        // 浅色背景上低亮度的色要多一点彩度才看得出同样的冷暖。
-        let code_ink = Rgb::oklch(fg.lightness(), if dark { 0.035 } else { 0.055 }, 237.0);
+        let code_ink = Theme::inline_code(INLINE_CODE_HUE, bg);
         // 差异行的底色：强调色向背景混合，深色背景 86%、浅色 87%。
         let diff = if dark { 0.86 } else { 0.87 };
         Theme {
@@ -148,8 +165,7 @@ impl Theme {
             quiet: Style::fg(fg.mix(bg, 0.64).color()),
             add_bg: Some(Rgb::oklch(l, c, 150.0).mix(bg, diff).color()),
             del_bg: Some(Rgb::oklch(l, c, 25.0).mix(bg, diff).color()),
-            code_ink: Style::fg(code_ink.color()),
-            tick: Style::fg(code_ink.mix(bg, 0.5).color()),
+            code_ink,
             syntax: Syntax {
                 keyword: accent(300.0),
                 string: accent(150.0),
@@ -228,12 +244,8 @@ impl Theme {
         let r = s.roles;
         let brand = ink_at(r.brand, Theme::FLOOR_TEXT);
         let (ok, err) = (ink(r.ok), ink(r.err));
-        // 行内代码：brand 的色相、字的亮度、很低的彩度，与 Terminal 的算法相同。
-        let code_ink = Rgb::oklch(
-            fg.lightness(),
-            if dark_ground { 0.035 } else { 0.055 },
-            brand.to_oklch().2,
-        );
+        // 行内代码：配色自己 work 角色（青）的色相，亮度与彩度同 Terminal 的算法。
+        let code_ink = Theme::inline_code(ink(r.work).to_oklch().2, bg);
         let diff = if dark_ground { 0.86 } else { 0.87 };
         let y = s.syntax;
         Theme {
@@ -255,8 +267,7 @@ impl Theme {
             quiet: Style::fg(fg3.mix(bg, 0.25).color()),
             add_bg: Some(ok.mix(bg, diff).color()),
             del_bg: Some(err.mix(bg, diff).color()),
-            code_ink: Style::fg(code_ink.color()),
-            tick: Style::fg(code_ink.mix(bg, 0.5).color()),
+            code_ink,
             syntax: Syntax {
                 keyword: ink(y.keyword).color(),
                 string: ink(y.string).color(),

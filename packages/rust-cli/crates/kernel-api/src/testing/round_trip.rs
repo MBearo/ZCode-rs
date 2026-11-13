@@ -17,8 +17,8 @@ use crate::env::{
     WorkspaceRef, WriteFile, WriteReceipt,
 };
 use crate::env_files::{
-    DirEntry, FileStat, FileWritten, GlobFiles, GlobMatches, GrepOutcome, GrepSearch, ListDir,
-    PathFacts, PutFile, ReadText, StatFile, TextRead,
+    DirEntry, FileStat, FileTail, FileWritten, GlobFiles, GlobMatches, GrepOutcome, GrepSearch,
+    ListDir, PathFacts, PutFile, ReadTail, ReadText, StatFile, TextRead,
 };
 use crate::env_git::{GitStatus, GitStatusRequest};
 use crate::env_rewind::{RewindPlan, RewindPrepare, RewindStatus};
@@ -95,6 +95,14 @@ impl<E: Files> Files for RoundTripEnv<E> {
         request: ReadText,
     ) -> Result<TextRead, EnvError> {
         back(self.0.read_text(workspace, wire(request)).await)
+    }
+
+    async fn read_tail(
+        &self,
+        workspace: &WorkspaceRef,
+        request: ReadTail,
+    ) -> Result<FileTail, EnvError> {
+        back(self.0.read_tail(workspace, wire(request)).await)
     }
 
     async fn put_file(

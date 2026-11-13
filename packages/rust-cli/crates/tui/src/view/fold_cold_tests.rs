@@ -1,10 +1,12 @@
 //! 冷加载、补发与会话属性的折叠（docs/specs/rust-cli/tui.md §4.1、§4.2）。
 use rust_cli_kernel_api::env::{EnvPath, WorkspaceRef};
-use rust_cli_kernel_api::ids::{EnvironmentId, SessionId, TraceId};
+use rust_cli_kernel_api::ids::{EnvironmentId, SessionId, TraceId, TurnId};
 use rust_cli_kernel_api::message::ContentBlock;
 use rust_cli_kernel_api::model::ModelSelection;
 use rust_cli_kernel_api::permission::PermissionMode;
-use rust_cli_kernel_api::session_api::{KernelEvent, SequencedEvent, SessionView};
+use rust_cli_kernel_api::session_api::{
+    KernelEvent, Running, SequencedEvent, SessionView, TurnOrigin, TurnStart,
+};
 use rust_cli_kernel_api::store::{SessionKind, SessionMeta};
 
 use super::*;
@@ -24,7 +26,10 @@ fn model_mode_and_title_follow_the_kernel() {
     .push(KernelEvent::ModeChanged {
         mode: PermissionMode::Guarded,
     })
-    .push(KernelEvent::PlanChanged { enabled: true })
+    .push(KernelEvent::PlanChanged {
+        enabled: true,
+        by: None,
+    })
     .push(KernelEvent::TitleChanged {
         title: "Fix lint".into(),
     });
@@ -32,7 +37,10 @@ fn model_mode_and_title_follow_the_kernel() {
     // 修复线 F20：权限模式与 plan 开关各自折叠。
     assert_eq!(feed.view.mode(), PermissionMode::Guarded);
     assert!(feed.view.plan());
-    feed.push(KernelEvent::PlanChanged { enabled: false });
+    feed.push(KernelEvent::PlanChanged {
+        enabled: false,
+        by: None,
+    });
     assert_eq!(feed.view.mode(), PermissionMode::Guarded);
     assert!(!feed.view.plan());
     // 旧的单值 `ModeChanged{plan}` 按“打开 plan”折叠，权限模式不变。
@@ -121,7 +129,13 @@ fn a_cold_view_rebuilds_rows_with_tool_results() {
     // 快照时有回合在跑：显示运行中，之后的 TurnFinished 收尾这一行。
     let busy = Transcript::from_view(
         SessionView {
-            running: true,
+            running: Some(Running::Turn(TurnStart {
+                turn: TurnId::new("t1"),
+                command: None,
+                origin: TurnOrigin::Input,
+                started_at: 0,
+                works: Vec::new(),
+            })),
             ..snapshot
         },
         0,

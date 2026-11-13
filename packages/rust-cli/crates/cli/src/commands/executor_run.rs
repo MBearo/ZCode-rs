@@ -64,8 +64,10 @@ struct Executing {
 /// 按与 controller 相同的规则建本机的执行环境（`assemble::local_env`，F129：以前这里另写一份）与 MCP 的管道；另给 shell
 /// 的名字。
 async fn local_environment(facts: &ProcessFacts, find_and_grep: bool) -> Result<Executing> {
-    let egress = crate::assemble::setup::egress(facts).await?;
-    let local = crate::assemble::local_env(facts, &egress, (find_and_grep, true)).await;
+    let egress =
+        crate::assemble::setup::egress(facts, crate::assemble::setup::OnCaUnreadable::Exit).await?;
+    // 执行器不做 OAuth：令牌属于控制面（docs/specs/rust-cli/ext.md §3.12.8）。
+    let local = crate::assemble::local_env(facts, &egress, (find_and_grep, true), None).await;
     let shell = local
         .bash
         .as_ref()

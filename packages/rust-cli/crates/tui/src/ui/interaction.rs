@@ -54,13 +54,22 @@ pub struct Interaction {
 }
 
 impl Interaction {
-    pub fn new(id: InteractionId, _request: &InteractionRequest, now: Instant) -> Self {
+    pub fn new(id: InteractionId, request: &InteractionRequest, now: Instant) -> Self {
+        // MCP 表单的初值是 schema 的 `default`（interaction_form.rs）。
+        let (picks, own) = match request {
+            InteractionRequest::McpElicitation { elicitation, .. } => {
+                super::interaction_form::initial(elicitation)
+            }
+            _ => (BTreeMap::new(), BTreeMap::new()),
+        };
+        // 光标从第一页的初值起（打开时停在当前的值上）
+        let choice = landing(&picks, 0);
         Self {
             id,
-            choice: 0,
+            choice,
             page: 0,
-            picks: BTreeMap::new(),
-            own: BTreeMap::new(),
+            picks,
+            own,
             mode: PermissionMode::Default,
             seed: None,
             editing: false,
@@ -82,6 +91,15 @@ impl Interaction {
     pub fn armed(&self, now: Instant) -> bool {
         self.armedness(now) >= 1.0
     }
+}
+
+/// 到一页时光标停在哪：这一页已经选了的第一个（MCP 表单的初值），没有时是第一个回答。
+pub fn landing(picks: &BTreeMap<usize, Vec<usize>>, page: usize) -> usize {
+    picks
+        .get(&page)
+        .and_then(|picked| picked.first())
+        .copied()
+        .unwrap_or_default()
 }
 
 /// `at` 到 `now` 走过的 tick（33 ms 一个，向下取整）。

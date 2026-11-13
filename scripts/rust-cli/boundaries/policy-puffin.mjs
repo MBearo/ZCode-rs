@@ -60,8 +60,6 @@ export const PUFFIN_LITERAL_EXCEPTIONS = [
     files: [
       "crates/tui/src/ui/doorway_tests.rs",
       "crates/tui/src/ui/draft_layer_tests.rs",
-      "crates/tui/src/ui/status_bar_tests.rs",
-      "crates/tui/src/ui/usage_local_tests.rs",
     ],
     rules: ["model id"],
     reason: `${DEBT}。界面测试的样本：模型 ID 与含模型名的整行期望`,

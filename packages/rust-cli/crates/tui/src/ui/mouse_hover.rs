@@ -7,11 +7,12 @@ use super::{Target, contains};
 use crate::ui::app::App;
 use crate::ui::geom::Rect;
 
-/// 鼠标最后移到的位置，与移到那里时屏幕上那里的东西（没有时 `None`）。
+/// 鼠标最后移到的位置，与移到那里时屏幕上那里的东西（没有时 `None`）：可点击的目标、链接（目标与它的块）或块。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hover {
     at: (u16, u16),
     target: Option<Target>,
+    link: Option<(String, u64)>,
     block: Option<u64>,
 }
 
@@ -21,6 +22,7 @@ impl App {
         self.pointer.hover = Some(Hover {
             at: (x, y),
             target: self.target_at(x, y),
+            link: self.link_at(x, y).map(|link| (link.url.clone(), link.key)),
             block: self.block_at(x, y),
         });
     }
@@ -44,13 +46,21 @@ impl App {
         (hover.target.as_ref() == Some(target)).then_some(*rect)
     }
 
-    /// 去 dim 的块（§8.2）：鼠标停在还没展开的可展开块的文字上，块与移到那里时记下的相同。展开的块不再有悬停效果。
+    /// 悬停的链接（tui-select.md §10）：鼠标所在处的链接，与移到那里时记下的相同（同一个目标、同一个块）。
+    pub(super) fn hovered_link(&self) -> Option<(String, u64)> {
+        let hover = self.pointer.hover.as_ref()?;
+        let (x, y) = hover.at;
+        let link = self.link_at(x, y)?;
+        let now = (link.url.clone(), link.key);
+        (hover.link.as_ref() == Some(&now)).then_some(now)
+    }
+
+    /// 悬停的可展开块（§8.2、§9.1）：鼠标停在块的文字上，块与移到那里时记下的相同。收起的与展开的都算：展开的块点了会收起，
+    /// 也是能点的。修改原因（2026-11-12，用户：“所有能鼠标点击的，hover 上去都需要一个交互”）：以前展开的块没有悬停效果。
     pub fn hovered_block(&self) -> Option<u64> {
         let hover = self.pointer.hover.as_ref()?;
         let (x, y) = hover.at;
-        self.block_at(x, y)
-            .filter(|key| hover.block == Some(*key))
-            .filter(|key| !self.port.expanded_cells.contains(key))
+        self.block_at(x, y).filter(|key| hover.block == Some(*key))
     }
 }
 

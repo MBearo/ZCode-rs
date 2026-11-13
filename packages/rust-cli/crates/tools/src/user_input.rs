@@ -8,11 +8,12 @@ use async_trait::async_trait;
 use rust_cli_kernel_api::env::{EnvPath, ReadFile};
 use rust_cli_kernel_api::env_files::{FileKind, ListDir};
 use rust_cli_kernel_api::env_path;
+use rust_cli_kernel_api::input_extras::{AttachedFile, UploadedFile};
 use rust_cli_kernel_api::message::ToolResultContent;
 use rust_cli_kernel_api::orchestration::{PermissionGate, ToolRegistry};
 use rust_cli_kernel_api::permission::PermissionDecision;
 use rust_cli_kernel_api::tool::{Tool, ToolProgress, ToolUseContext};
-use rust_cli_kernel_api::user_input::{BashRun, InputAttachment, UserInputs};
+use rust_cli_kernel_api::user_input::{AttachedMedia, BashRun, InputAttachment, UserInputs};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -168,6 +169,52 @@ impl UserInputs for UserInputTools {
             }
         }
         out
+    }
+
+    async fn attached(
+        &self,
+        files: &[AttachedFile],
+        context: ToolUseContext,
+    ) -> Vec<InputAttachment> {
+        let Some(read) = self.read.clone() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        // 媒体文件在开回合时经 `media` 读（session-lifecycle.md §10.41）
+        for file in files.iter().filter(|file| !file.is_media()) {
+            if context.cancel.is_cancelled() {
+                break;
+            }
+            // 附上一个文件 = 提及整个文件（session-lifecycle.md §10.14）：没有行号范围。
+            let mention = Mention {
+                filename: file.path.clone(),
+                offset: None,
+                limit: None,
+            };
+            if let Some(attachment) = self.mention(read.as_ref(), mention, &context).await {
+                out.push(attachment);
+            }
+        }
+        out
+    }
+
+    /// 本机的媒体文件先过判决链的 deny 规则（同 `@` 提及，§10.14），再与上传的文件一起解析（session-lifecycle.md §10.41）。
+    async fn media(
+        &self,
+        files: &[AttachedFile],
+        uploads: &[UploadedFile],
+        context: ToolUseContext,
+    ) -> AttachedMedia {
+        let mut allowed = Vec::new();
+        if let Some(read) = &self.read {
+            for file in files.iter().filter(|file| file.is_media()) {
+                let input = json!({ "file_path": file.path });
+                if !self.denied(read.as_ref(), &input, &context).await {
+                    allowed.push(file.clone());
+                }
+            }
+        }
+        crate::attachment_media::resolve(&allowed, uploads, &context).await
     }
 
     async fn bash(

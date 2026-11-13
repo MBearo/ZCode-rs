@@ -31,9 +31,11 @@ pub(crate) async fn diff(
     machine: MachineEnv,
     workspace: Workspace,
     cwd: String,
+    numstat_only: bool,
 ) -> Result<Reply, WireError> {
     let request = GitDiffRequest {
         cwd: input::path(cwd),
+        numstat_only,
     };
     let diff = machine
         .git()

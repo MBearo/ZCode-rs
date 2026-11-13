@@ -220,7 +220,7 @@ pub fn setup_with(fake: Option<Arc<FakeMachines>>, lang: &'static str) -> Setup 
 
 pub async fn ready(ui: &mut Ui) -> String {
     ui.wait("the composer", |s| {
-        s.contains("? keys") || s.contains("? 按键")
+        s.contains("? keys") || s.contains("? 快捷键")
     })
     .await
 }
@@ -255,12 +255,7 @@ async fn without_machines_the_screen_is_unchanged() {
 /// 名字与这一步；快照变了马上重画，都不在变时没有这一行。以前是状态栏下面常驻的一行，从 `● local` 起列出每台（§21.5）。
 /// 画面最后一行非空的字（状态栏）。
 fn status_bar(screen: &str) -> &str {
-    screen
-        .lines()
-        .rev()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or("")
-        .trim_end()
+    super::support::status_row(screen)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -274,7 +269,8 @@ async fn the_dock_shows_the_changing_machines_and_follows_changes() {
             let line =
                 "○ gpu-1  reconnecting · attempt 2  ✗ ci-3  couldn't connect · /machines shows why";
             let screen = ui.wait_for(line).await;
-            // 板上面（输入框与状态栏在它下面）；就绪与没连的不写。就绪的写在状态栏的末尾（Puffin `machine_rows::where_`）。
+            // 板上面（输入框与状态栏在它下面）；就绪与没连的不写。就绪的写在状态栏左边的末尾、模式之后（Puffin
+            // `machine_rows::where_`；右边是数与模型，tui-display.md §2.6）。
             assert!(
                 row_of(&screen, line) < row_of(&screen, "Ask before changes"),
                 "{screen}"
@@ -283,14 +279,17 @@ async fn the_dock_shows_the_changing_machines_and_follows_changes() {
                 !screen.contains("○ dev-a") && !screen.contains("old"),
                 "{screen}"
             );
-            assert!(status_bar(&screen).ends_with("@dev-a"), "{screen}");
+            assert!(status_bar(&screen).contains("⇧⇥ · @dev-a   "), "{screen}");
             control.set("gpu-1", MachineStatus::Ready);
             let screen = ui
                 .wait("gpu-1 to leave the dock", |s| {
                     s.contains("✗ ci-3  couldn't connect") && !s.contains("○ gpu-1")
                 })
                 .await;
-            assert!(status_bar(&screen).ends_with("@dev-a +1"), "{screen}");
+            assert!(
+                status_bar(&screen).contains("⇧⇥ · @dev-a +1   "),
+                "{screen}"
+            );
             control.update(Vec::clear);
             ui.wait("the dock to go", |s| !s.contains("ci-3")).await;
         },

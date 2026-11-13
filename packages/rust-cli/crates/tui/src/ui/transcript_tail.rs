@@ -2,7 +2,9 @@
 //! `caret_entry`、`retry_entry`、`outgoing_entries`）：回合的活的状态在 transcript 的末尾，不在底部。
 //!
 //! - **工作光标**：回合在跑、没有请求等你时有它。笔骑在流式的回答末尾时就在那里（`markdown::streaming`，手停住之后是点阵）；否则单独一行，
-//!   第 3 列，在下一块要来的位置。手停住之后 15 个 tick 里是呼吸的笔尖，之后是 kit `lattice::line` 的 `⋮⋮⋮ Working  7s`。
+//!   第 3 列，在下一块要来的位置。手停住之后 15 个 tick 里是呼吸的笔尖，之后是 kit `lattice::line` 的 `⋮⋮⋮ Working`。
+//! - **回合的页脚**（2026-11-13）：回合在跑时尾巴最后总是 `✻ Cooking for 2m 5s`，结束那一行的现在时，上面空一行；`✻` 借
+//!   光标的呼吸。回合结束时结束那一行在同一个位置换上（`cells::duration`）。
 //! - **重试行**：一段重试持续 1 秒（30 个 tick）之后代替单独一行的光标（笔也不再骑在回答末尾）。
 //! - **发出的消息**：插进这一回合的消息（`Delivery::Steer`）与建会话期间留下的输入画成你的回合，最后一条下面 fg3 的
 //!   `Queued. …`。等下一轮的（`Delivery::Queue`）在板上的栈里。
@@ -24,6 +26,8 @@ use crate::ui::i18n::Lang;
 
 /// 尾巴的块的键（与行 id、会话头、本地块的键都不重）。
 const TAIL_KEY: u64 = u64::MAX - (1 << 32);
+/// 回合的页脚的键（尾巴的别的块都在 [`TAIL_KEY`] 以下）。
+const FOOTER_KEY: u64 = TAIL_KEY + 1;
 
 /// 尾巴的时钟（存在排版缓存里，帧与帧之间留着）：手停住的那个 tick 与这一串重试开始的 tick（Puffin `wait_since`、
 /// `retry_since`）。
@@ -36,11 +40,14 @@ pub struct Clocks {
     caret_was: bool,
 }
 
-/// 这一帧的尾巴怎样画：笔（回合的工作光标在不在）、重试行要说的（显示时）、回合在不在跑。
+/// 这一帧的尾巴怎样画：笔（回合的工作光标在不在）、重试行要说的（显示时）、回合在不在跑、回合开始到现在的毫秒与回合的
+/// 页脚挑动词的种子。
 pub struct Tail {
     pub pen: Option<Pen>,
     retry: Option<(String, String, Option<String>)>,
     turn: bool,
+    elapsed: u64,
+    seed: String,
 }
 
 impl Tail {
@@ -65,17 +72,28 @@ fn turn(app: &App) -> bool {
     }
 }
 
-/// 回合开始到现在的毫秒（工作行写的时间）：主会话按回合开始的时刻，查看子代理时按它的用时。
-fn turn_ms(app: &App, now_ms: u64) -> f64 {
+/// 回合开始到现在的毫秒（回合的页脚写的时间）：主会话按回合开始的时刻，查看子代理时按它的用时。
+fn turn_ms(app: &App, now_ms: u64) -> u64 {
     match &app.viewing {
-        Some(_) => app.viewed_entry().map_or(0.0, |entry| {
-            crate::ui::agents::elapsed_ms(&app.snapshots.agents, entry) as f64
+        Some(_) => app.viewed_entry().map_or(0, |entry| {
+            crate::ui::agents::elapsed_ms(&app.snapshots.agents, entry)
         }),
         None => app
             .view
             .turn_started_ms()
-            .map_or(0.0, |at| now_ms.saturating_sub(at) as f64),
+            .map_or(0, |at| now_ms.saturating_sub(at)),
     }
+}
+
+/// 回合的页脚挑动词的种子：主会话是回合 ID（同结束那一行），查看子代理时是它的 ID。
+fn seed(app: &App) -> String {
+    match &app.viewing {
+        Some(_) => app
+            .viewed_entry()
+            .map(|entry| entry.agent.as_str().to_owned()),
+        None => app.view.turn_id().map(|turn| turn.as_str().to_owned()),
+    }
+    .unwrap_or_default()
 }
 
 /// 帧开始时定下尾巴：重试这一串从哪个 tick 起（满 [`RETRY_GRACE_TICKS`] 才显示）、笔在不在。手停了多久在排完之后定
@@ -95,13 +113,16 @@ pub fn begin(app: &App, clocks: &mut Clocks, tick: i64, now_ms: u64, typing: boo
     let pen = ((turn || typing) && !asking(app)).then(|| Pen {
         theme: app.ink.theme,
         frame: tick,
-        still: clocks.wait_since.map(|w| Still {
-            age: tick - w,
-            turn_ms: turn_ms(app, now_ms),
-        }),
+        still: clocks.wait_since.map(|w| Still { age: tick - w }),
         held: false,
     });
-    Tail { pen, retry, turn }
+    Tail {
+        pen,
+        retry,
+        turn,
+        elapsed: turn_ms(app, now_ms),
+        seed: seed(app),
+    }
 }
 
 /// 这一帧笔在不在定了之后（esc 停下时拿掉笔之后）：光标出现的那一帧呼吸从最亮开始（Puffin `post` 的 `state.frame = 0`，
@@ -124,10 +145,7 @@ pub fn settle(tail: &mut Tail, clocks: &mut Clocks, tick: i64, landed: i64) {
     let sign_on = tail.pen.is_some() && tail.retry.is_none();
     clocks.wait_since = sign_on.then(|| clocks.wait_since.unwrap_or(tick).max(landed));
     if let Some(pen) = tail.pen.as_mut() {
-        pen.still = clocks.wait_since.map(|w| Still {
-            age: tick - w,
-            turn_ms: pen.still.map_or(0.0, |s| s.turn_ms),
-        });
+        pen.still = clocks.wait_since.map(|w| Still { age: tick - w });
     }
 }
 
@@ -144,7 +162,8 @@ pub enum Last {
     Said,
 }
 
-/// 尾巴的块接在 `out` 后面：回合在跑时先是单独一行的光标（或重试行）再是发出的消息，否则反过来。`rode`：笔骑在回答末尾。
+/// 尾巴的块接在 `out` 后面：回合在跑时先是单独一行的光标（或重试行）、再是发出的消息、最后是回合的页脚，否则发出的消息在
+/// 光标前面、没有页脚。`rode`：笔骑在回答末尾。
 pub fn push(app: &App, out: &mut Layout, tail: &Tail, last: Last, rode: bool, ctx: &Ctx<'_>) {
     let theme = &ctx.ink.theme;
     let outgoing = outgoing(app);
@@ -188,6 +207,25 @@ pub fn push(app: &App, out: &mut Layout, tail: &Tail, last: Last, rode: bool, ct
     if tail.turn {
         push_alone(out);
         push_outgoing(app, out, &outgoing, true, last, ctx);
+        // 回合的页脚：`✻` 借光标的呼吸（同重试行的 `○`），光标不在（请求等你、按下了停止）时停住。
+        // 上面的间距与结束那一行相同（板的下沿之下 rich 主题不空），回合结束时它在同一行换上。
+        let star = free.map_or(theme.fg3, |p| p.caret());
+        let below_slab = if !outgoing.is_empty() {
+            true
+        } else if alone.is_some() {
+            false
+        } else {
+            !shells.is_empty() || last == Last::Slab
+        };
+        // 点阵在时它的亮光接着走过页脚的动词（tui-kit.md §4.0「尾巴」）。
+        let dots = free.and_then(|p| p.sign_age());
+        let lines = cells::turn_footer(&tail.seed, tail.elapsed, star, dots, ctx);
+        out.push_spaced(
+            FOOTER_KEY,
+            Rendered::new(lines),
+            None,
+            !below_slab || !theme.rich,
+        );
     } else {
         push_outgoing(app, out, &outgoing, false, last, ctx);
         push_alone(out);

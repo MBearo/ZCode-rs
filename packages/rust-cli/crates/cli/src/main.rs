@@ -9,6 +9,7 @@ mod config;
 mod consts;
 mod frontends;
 mod machines;
+mod plugin_admin;
 mod process;
 
 use std::process::ExitCode;

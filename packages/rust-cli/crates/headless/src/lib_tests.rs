@@ -34,6 +34,7 @@ fn kernel(model: ScriptedModel) -> Arc<dyn Kernel> {
             search_tools: false,
             task_tools: None,
             limits: Default::default(),
+            additional_directories: Vec::new(),
         },
     ))
 }
@@ -53,6 +54,7 @@ fn options() -> PrintOptions {
         stop: CancellationToken::new(),
         output: Output::default(),
         cancel: CancellationToken::new(),
+        ids: test_ids(),
     }
 }
 
@@ -116,6 +118,7 @@ async fn max_turns_writes_the_error_line() {
             search_tools: false,
             task_tools: None,
             limits: Default::default(),
+            additional_directories: Vec::new(),
         },
     ));
     let mut output = Vec::new();
@@ -154,6 +157,7 @@ async fn print_mode_waits_for_background_commands_and_their_notices() {
             search_tools: false,
             task_tools: None,
             limits: Default::default(),
+            additional_directories: Vec::new(),
         },
     ));
     let mut output = Vec::new();
@@ -191,6 +195,7 @@ async fn print_mode_answers_permission_asks_as_unavailable() {
             search_tools: false,
             task_tools: None,
             limits: Default::default(),
+            additional_directories: Vec::new(),
         },
     ));
     let mut output = Vec::new();
@@ -485,6 +490,7 @@ async fn a_stop_signal_interrupts_the_turn_and_prints_nothing() {
                 search_tools: false,
                 task_tools: None,
                 limits: Default::default(),
+                additional_directories: Vec::new(),
             },
         ));
         let (stop, cancel) = (CancellationToken::new(), CancellationToken::new());
@@ -523,4 +529,44 @@ async fn a_stop_signal_interrupts_the_turn_and_prints_nothing() {
 
 fn options_workspace() -> WorkspaceRef {
     options().workspace
+}
+
+/// K-A3（session-lifecycle.md §10.2）：`-p` 的命令 id 来自入口的 `Ids`（本机是 UUIDv7）。以前拼成 `<会话>:print:<消息数>`，
+/// 命令账本跨进程之后，下一个进程问同样多消息的会话时 id 重复。
+#[tokio::test]
+async fn the_prompt_command_id_comes_from_the_injected_ids() {
+    let store = Arc::new(MemoryStore::default());
+    let kernel: Arc<dyn Kernel> = Arc::new(LocalKernel::new(
+        Ports {
+            model: Arc::new(ScriptedModel::new(vec![text_response(&["ok"])])),
+            environments: environments(Arc::new(UnusedEnvironment)),
+            store: store.clone(),
+            artifacts: store.clone(),
+            clock: Arc::new(FixedClock(0)),
+            ids: Arc::new(SequentialIds::default()),
+        },
+        Defaults {
+            selection: selection().into(),
+            mode: PermissionMode::Default,
+            max_turns: None,
+            search_tools: false,
+            task_tools: None,
+            limits: Default::default(),
+            additional_directories: Vec::new(),
+        },
+    ));
+    let mut output = Vec::new();
+    let options = PrintOptions {
+        ids: Arc::new(SequentialIds::default()),
+        ..options()
+    };
+    run(kernel, options, &mut output).await.unwrap();
+    // 入口的 `Ids` 是新的一份：第一个命令 id 是 `cmd_1`。
+    let commands: Vec<String> = store
+        .batch_commands(&SessionId::new("sess_1"))
+        .into_iter()
+        .flatten()
+        .map(|id| id.as_str().to_owned())
+        .collect();
+    assert_eq!(commands, ["cmd_1"], "{commands:?}");
 }

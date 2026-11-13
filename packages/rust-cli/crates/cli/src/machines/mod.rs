@@ -255,7 +255,7 @@ fn options(connect: &Connect) -> ClientOptions {
     let instance = format!("{:016x}", rust_cli_base::random::u64());
     let mut options = ClientOptions::new(crate::VERSION, instance);
     if matches!(connect, Connect::Ssh { .. }) {
-        options.reconnect = crate::assemble::ssh_executor::RECONNECT;
+        options.reconnect = crate::assemble::remote_primary::RECONNECT;
     }
     options
 }

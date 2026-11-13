@@ -13,6 +13,10 @@
 //!
 //! 并发：不持锁跨 await。每次读取先取一个递增序号，只有序号更大的结果能覆盖已发布的快照，迟到的旧读取
 //! 不会盖掉新读取（与 net 的出口策略热替换同一规则）。
+//!
+//! 外部账号层（platform.md §12，App 的 v5 模式）：注入了它时账号输入只来自它的格子——不读 `credentials.json`、不查个人订阅
+//! 与团队，团队不平铺；格子的版本变了也要重读。格子里的一份依据的内置配置（摘要）与这里读到的不同时不用它：已发布过就沿用已发布的
+//! 那份，不发布「这份内置 + 别的内置上算的账号层」（22 §15.4，照 Node 的 basedOn 门）。
 
 pub(crate) mod catalog;
 pub(crate) mod resolve;
@@ -27,9 +31,11 @@ use std::time::{Duration, Instant};
 use std::collections::{BTreeMap, HashMap};
 
 use futures_util::future::{join, join_all};
+use rust_cli_base::hash::sha256_hex;
 use rust_cli_base::include_lf;
 use rust_cli_base::units;
 use rust_cli_fs::{ChangeGate, FileStamp};
+use rust_cli_kernel_api::external_accounts::ExternalAccounts;
 use rust_cli_kernel_api::model::ModelConnection;
 use rust_cli_kernel_api::provider::CatalogConnection;
 use rust_cli_paths::StoragePath;
@@ -70,14 +76,25 @@ pub(crate) struct Plans {
     pub teams: Arc<TeamPlans>,
 }
 
+/// 个人 provider 配置从哪来：本机的文件（TUI、`-p`、App），或者一份只在内存里的配置（serve 每一轮由握手给出，
+/// docs/specs/rust-cli/multi-tenant.md §6；不落盘，不随文件变化）。
+enum Personal {
+    File(StoragePath),
+    Inline(Arc<[u8]>),
+}
+
 pub(crate) struct Registry {
     builtin: Option<StoragePath>,
-    personal: StoragePath,
+    personal: Personal,
     credentials: CredentialStore,
     plans: Plans,
     gate: Mutex<ChangeGate>,
     published: Mutex<Published>,
     next_seq: AtomicU64,
+    /// 外部账号层（App 的 v5 模式）：有它时账号输入只来自它。
+    external: Option<ExternalAccounts>,
+    /// 上一次读成的那一轮用的外部账号层版本（与 `gate` 记的文件元数据同时记）：格子换代了就要重读。
+    read_layer: Mutex<Option<u64>>,
 }
 
 /// 读到的三份输入。
@@ -85,6 +102,10 @@ struct Inputs {
     builtin: Vec<u8>,
     personal: Vec<u8>,
     account: Value,
+    /// 这一轮用的外部账号层版本（没有外部账号层或格子还空着时为 None）。
+    layer: Option<u64>,
+    /// 格子里的一份依据的不是这份内置配置（摘要不同）：`account` 按没有账号层算；已发布过时不用这一轮（22 §15.4）。
+    mismatched: bool,
 }
 
 impl Registry {
@@ -96,7 +117,7 @@ impl Registry {
     ) -> Self {
         Self {
             builtin,
-            personal,
+            personal: Personal::File(personal),
             credentials,
             plans,
             gate: Mutex::new(ChangeGate::new(FULL_READ_EVERY)),
@@ -105,21 +126,50 @@ impl Registry {
                 current: Arc::new(Current::default()),
             }),
             next_seq: AtomicU64::new(1),
+            external: None,
+            read_layer: Mutex::new(None),
         }
+    }
+
+    /// 个人配置换成内存里的一份（serve）：之后不读个人配置文件。
+    #[must_use]
+    pub fn with_inline_personal(mut self, config: Vec<u8>) -> Self {
+        self.personal = Personal::Inline(config.into());
+        self
+    }
+
+    /// 注入外部账号层（platform.md §12）。
+    #[must_use]
+    pub fn with_external(mut self, accounts: ExternalAccounts) -> Self {
+        self.external = Some(accounts);
+        self
+    }
+
+    /// 格子的现版本（没有外部账号层时 None）。
+    fn layer_version(&self) -> Option<u64> {
+        self.external
+            .as_ref()
+            .and_then(ExternalAccounts::current)
+            .map(|facts| facts.version)
     }
 
     /// 当前快照；文件有变化时先重新读取。
     pub async fn current(&self) -> Arc<Current> {
-        let mut stamps = vec![
-            FileStamp::of(self.personal.as_path()).await,
-            FileStamp::of(self.credentials.file().as_path()).await,
-        ];
+        let mut stamps = Vec::new();
+        if let Personal::File(personal) = &self.personal {
+            stamps.push(FileStamp::of(personal.as_path()).await);
+        }
+        // 有外部账号层时不读凭据，也就不看它的元数据
+        if self.external.is_none() {
+            stamps.push(FileStamp::of(self.credentials.file().as_path()).await);
+        }
         if let Some(builtin) = &self.builtin {
             stamps.push(FileStamp::of(builtin.as_path()).await);
         }
         let now = Instant::now();
         let fresh = self.published.lock_unpoisoned().current.revision > 0;
-        if fresh && !self.gate.lock_unpoisoned().should_read(&stamps, now) {
+        let layer_moved = self.layer_version() != *self.read_layer.lock_unpoisoned();
+        if fresh && !layer_moved && !self.gate.lock_unpoisoned().should_read(&stamps, now) {
             return self.published.lock_unpoisoned().current.clone();
         }
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
@@ -131,10 +181,28 @@ impl Registry {
                 return self.published.lock_unpoisoned().current.clone();
             }
         };
-        self.gate.lock_unpoisoned().record(stamps, now);
+        // 修 bug（A3-DIGEST 的一致性场景查出）：以前读完就记下「已读到」的元数据与格子版本，再去解析（在阻塞线程上，有 await）。这段时间里
+        // 并发的另一次取用看到「没变」，拿到旧快照：Host 推了账号层（ACK 之后）马上发送时，缺省模型的重选与回合的取端点就是这样两次取用，
+        // 回合按旧组合取端点，刚授权的模型报不可用。现在这一轮的结果发布（或确认与已发布的相同）之后才记下；在这之前到的取用自己读，
+        // 发布照旧按序号（迟到的旧读取不覆盖新的）。
+        let layer = inputs.layer;
+        let settle = |current: Arc<Current>| {
+            self.gate.lock_unpoisoned().record(stamps, now);
+            *self.read_layer.lock_unpoisoned() = layer;
+            current
+        };
+        // 账号层依据的内置配置不是这一份（Host 换了 Active 而这里还读着旧的，或反过来，22 §15.5）：沿用已发布的那份整份，等文件或格子
+        // 再变（记下两者，不变就不再读）。还没发布过时照常发布这一轮（按没有账号层算），个人的 provider 照常可用。
+        if inputs.mismatched {
+            let published = self.published.lock_unpoisoned().current.clone();
+            if published.revision > 0 {
+                return settle(published);
+            }
+        }
         let signature = signature(&inputs);
-        if self.published.lock_unpoisoned().current.signature == signature {
-            return self.published.lock_unpoisoned().current.clone();
+        let unchanged = self.published.lock_unpoisoned().current.clone();
+        if unchanged.signature == signature {
+            return settle(unchanged);
         }
         let snapshot = match rust_cli_base::blocking(move || parse(&inputs)).await {
             Ok(Ok(snapshot)) => snapshot,
@@ -143,20 +211,24 @@ impl Registry {
                 Snapshot::default()
             }
             Err(error) => {
+                // 没有结果：不记下，下次照常重读
                 tracing::warn!(%error, "resolving the provider configuration failed");
                 return self.published.lock_unpoisoned().current.clone();
             }
         };
-        let mut published = self.published.lock_unpoisoned();
-        if seq > published.seq && published.current.signature != signature {
-            published.seq = seq;
-            published.current = Arc::new(Current {
-                revision: published.current.revision + 1,
-                snapshot,
-                signature,
-            });
-        }
-        published.current.clone()
+        let current = {
+            let mut published = self.published.lock_unpoisoned();
+            if seq > published.seq && published.current.signature != signature {
+                published.seq = seq;
+                published.current = Arc::new(Current {
+                    revision: published.current.revision + 1,
+                    snapshot,
+                    signature,
+                });
+            }
+            published.current.clone()
+        };
+        settle(current)
     }
 
     /// 已发布的快照，不比元数据、不重读（同步的模型上限查询用，修复线 F61）：配置的变化由下一次 [`Self::current`]
@@ -190,12 +262,43 @@ impl Registry {
 
     async fn read(&self) -> Result<Inputs, String> {
         let builtin = self.read_builtin().await?;
-        let personal = rust_cli_fs::read_optional(self.personal.as_path())
-            .await
-            .map_err(|error| format!("personal provider config: {error}"))?
-            .unwrap_or_else(|| EMPTY_PERSONAL.to_vec());
+        let personal = match &self.personal {
+            Personal::File(path) => rust_cli_fs::read_optional(path.as_path())
+                .await
+                .map_err(|error| format!("personal provider config: {error}"))?
+                .unwrap_or_else(|| EMPTY_PERSONAL.to_vec()),
+            Personal::Inline(config) => config.to_vec(),
+        };
         if builtin.len() > MAX_CONFIG_BYTES || personal.len() > MAX_CONFIG_BYTES {
             return Err("provider config exceeds 8 MiB".to_owned());
+        }
+        if let Some(external) = &self.external {
+            // 账号层以 Host 为准（platform.md §12.2）：不读凭据、不联网，团队不平铺。只用依据这份内置配置算的那一份（摘要相同）
+            let facts = external.current();
+            let digest = sha256_hex(&builtin);
+            let mismatched = facts
+                .as_ref()
+                .is_some_and(|facts| facts.layer.builtin_digest != digest);
+            if let Some(facts) = facts.as_ref().filter(|_| mismatched) {
+                // 只在文件或格子变了之后的那一次读取里出现，不是消息流
+                tracing::info!(
+                    builtin = %digest,
+                    layer = %facts.layer.builtin_digest,
+                    "the account layer was computed from another builtin config"
+                );
+            }
+            let layer = facts
+                .as_ref()
+                .filter(|_| !mismatched)
+                .map(|facts| account::external_overlay(&facts.layer.grants))
+                .unwrap_or_default();
+            return Ok(Inputs {
+                builtin,
+                personal,
+                account: json!({"providers": layer.providers, "states": layer.states}),
+                layer: facts.map(|facts| facts.version),
+                mismatched,
+            });
         }
         let builtin_value: Value = serde_json::from_slice(&builtin).unwrap_or(Value::Null);
         let builtin_config = &builtin_value["config"];
@@ -255,6 +358,8 @@ impl Registry {
             builtin,
             personal,
             account,
+            layer: None,
+            mismatched: false,
         })
     }
 }
@@ -278,6 +383,10 @@ impl Registry {
         provider: Option<&str>,
         team: Option<&ModelConnection>,
     ) -> Option<String> {
+        // 有外部账号层时团队的状态归 Host（它的界面给提示），这里不读凭据
+        if self.external.is_some() {
+            return None;
+        }
         let builtin = self.builtin_config().await.ok()?;
         let credentials = self.account_credentials().await;
         account::team_accounts(&builtin, credentials.as_ref())
@@ -330,12 +439,11 @@ fn parse(inputs: &Inputs) -> Result<Snapshot, String> {
     if builtin["schemaVersion"] != 1 || personal["schemaVersion"] != 1 {
         return Err("unsupported provider config schema".to_owned());
     }
+    let object = |key: &str| inputs.account[key].as_object().cloned().unwrap_or_default();
+    // 只有外部账号层给 `states`（当前连接，platform.md §12.2）；自己算的 overlay 不写它（F49）
     let layer = resolve::AccountLayer {
-        providers: inputs.account["providers"]
-            .as_object()
-            .cloned()
-            .unwrap_or_default(),
-        states: serde_json::Map::new(),
+        providers: object("providers"),
+        states: object("states"),
     };
     let connections: HashMap<String, Vec<CatalogConnection>> =
         serde_json::from_value(inputs.account["connections"].clone()).unwrap_or_default();

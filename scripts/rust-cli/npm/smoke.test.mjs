@@ -25,7 +25,7 @@ const CRLF_0001 = "128ee35d36193fb3bd6b107c91592ebfcc8e9ca3a95057d443c51befb78ff
 
 test("the expected checksums are the Node ledger and match the embedded SQL by the Node rule", async () => {
   const expected = expectedLedger(await readFile(LEDGER_TABLE, "utf8"));
-  assert.equal(expected.size, 24);
+  assert.equal(expected.size, 25);
   assert.equal(expected.get("0001_base_session_store"), NODE_0001);
   const folder = join(dirname(LEDGER_TABLE), "migrations");
   const sql = (await readdir(folder)).filter((file) => file.endsWith(".sql")).sort();

@@ -41,6 +41,7 @@ const policy = {
     cli: "*",
   },
   THIRD_PARTY_OWNERS: { rusqlite: ["node-store"] },
+  OWN_TASK_LIBRARIES: { rmcp: ["tools"] },
   TEST_ONLY: ["tempfile"],
   PURE: ["serde", "tokio"],
   TOKIO_IO_FEATURES: { fs: ["fs"], process: [], net: [], "io-std": [], signal: [], full: [] },
@@ -99,6 +100,7 @@ function packages() {
       manifest: "crates/tools/Cargo.toml",
       dependencies: [
         dep("rust-cli-kernel-api"),
+        dep("rmcp"),
         // 测试依赖的 tokio 特性不受限制。
         dep("tokio", { kind: "dev", features: ["net", "process"] }),
       ],
@@ -239,6 +241,16 @@ test("依赖图：path 依赖离开 packages/rust-cli", () => {
 test("第三方：IO 库只能由归属的 crate 依赖", () => {
   const list = edit(packages(), "tools", (deps) => [...deps, dep("rusqlite")]);
   expectOnly(graph(list), /only node-store may depend on rusqlite/);
+});
+
+test("第三方：自己起任务的库只能由登记的 crate 依赖，登记了却不依赖是死项", () => {
+  const list = edit(packages(), "node-store", (deps) => [...deps, dep("rmcp")]);
+  expectOnly(graph(list), /only tools may depend on rmcp \(spawns its own tasks/);
+  // 测试依赖不受限制（测试可以直接起 rmcp 的服务）。
+  const list2 = edit(packages(), "node-store", (deps) => [...deps, dep("rmcp", { kind: "dev" })]);
+  assert.deepEqual(graph(list2), []);
+  const list3 = edit(packages(), "tools", (deps) => deps.filter((entry) => entry.name !== "rmcp"));
+  expectOnly(graph(list3), /OWN_TASK_LIBRARIES\.rmcp: tools does not depend on it/);
 });
 
 test("第三方：没归类的库报错", () => {

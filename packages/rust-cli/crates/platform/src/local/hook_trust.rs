@@ -84,15 +84,16 @@ fn non_empty(text: &str) -> bool {
     !text.trim().is_empty()
 }
 
-fn sha256_hex(text: &str) -> bool {
+/// 64 位小写十六进制（zod `/^[a-f0-9]{64}$/`）；工作区 MCP 的记录也用它（`mcp_trust.rs`）。
+pub(super) fn sha256_hex(text: &str) -> bool {
     text.len() == SHA256_HEX_LEN
         && text
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// zod `z.string().datetime()`：`YYYY-MM-DDTHH:MM:SS[.小数]Z`。
-fn datetime(text: &str) -> bool {
+/// zod `z.string().datetime()`：`YYYY-MM-DDTHH:MM:SS[.小数]Z`（工作区 MCP 的记录也用它）。
+pub(super) fn datetime(text: &str) -> bool {
     let bytes = text.as_bytes();
     let digits = |range: std::ops::Range<usize>| {
         bytes
